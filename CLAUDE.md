@@ -111,6 +111,7 @@ src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me)
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
+src/laudos-prazos.jsx       Gerência › Vistoria › Prazos dos laudos: todo laudo pendente pós-vistoria, por técnico
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
 ```
 
@@ -194,6 +195,21 @@ crédito colocado em cada empresa (OpenAI e Anthropic) com gasto e restante **es
 fica no painel delas, e a tela diz isso —, o gasto do mês por recurso e por pessoa, o limite padrão de
 gravação dos técnicos, o limite próprio de cada um (padrão, próprio em min/dia ou min/mês, sem limite) e
 os preços de tabela usados na conta. Tudo num `GET /api/financeiro/ia-creditos` e salvo num `PUT`.
+
+## Prazos dos laudos (Gerência)
+
+Pedido da Gerência (10/12/2026): ver todos os laudos pendentes de todos os técnicos, com prazo
+contado da vistoria, para enxergar de quem é cada atraso. Menu lateral → Vistoria → **Prazos dos
+laudos** (`AbaLaudosPrazos`, `src/laudos-prazos.jsx`, sub `laudos-prazos`). Só lê
+`GET /api/laudos/prazos`; a conta toda é do servidor (`src/laudos-prazo.js` no backend).
+
+- Três etapas: técnico sem enviar, devolvido (técnico corrigindo) e aguardando a Gerência.
+- Cada linha mostra situação (atrasado / vence hoje / amanhã / no prazo), prazo final e a barra
+  **técnico × Gerência** com os dias de cada um — é a "defesa do atraso".
+- Resumo por técnico (clique filtra), filtros, e **Planilha** (CSV com `;` e BOM, para o Excel).
+- Os dois prazos (técnico e total, dias corridos) se ajustam no botão **Prazos**
+  (`PUT /api/laudos/prazos/config`). Padrão 2 e 5.
+- A aprovação continua em Visão geral › Laudos aguardando aprovação; esta aba não age no laudo.
 
 ## Laudo pelo WhatsApp
 
