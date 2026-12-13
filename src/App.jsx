@@ -14,6 +14,7 @@ import AbaCreditosIA from "./ia-creditos.jsx";
 import { BotaoWhatsappLaudo, AbaEnvioLaudo } from "./laudo-whatsapp.jsx";
 import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos, useCustosOperacionais, useFolhaEmAberto } from "./controle-financeiro.jsx";
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
+import { SecaoRevistoriaCliente } from "./revistoria-equipe.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
 import {
@@ -4359,7 +4360,8 @@ function AppInterno({ session, onLogout }) {
         )}
         {abaTop === "clientes" && (
           <AbaClientesComercial clientes={clientesAtivos} carregando={clientesCarregando} atualizarCliente={updCliente} excluirCliente={delCliente}
-            resetarSenhaCliente={resetarSenhaCliente} notify={notify} docs={docs} perfil={perfil} token={token} />
+            resetarSenhaCliente={resetarSenhaCliente} notify={notify} docs={docs} perfil={perfil} token={token}
+            recarregarClientes={() => carregarClientes({ silencioso: true })} />
         )}
         {abaTop === "qualidade" && (
           <AbaQualidade sub={abaQualidade} setSub={setAbaQualidade} token={token} avaliacoes={avaliacoes} carregando={avaliacoesCarregando} docs={docs} docsCarregando={docsCarregando} aprovarAvaliacao={aprovarAvaliacao}
@@ -5239,7 +5241,7 @@ function ModalResetarSenhaCliente({ cliente, resetarSenhaCliente, notify, onFech
   );
 }
 
-function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirCliente, resetarSenhaCliente, notify, docs = [], perfil, token }) {
+function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirCliente, resetarSenhaCliente, notify, docs = [], perfil, token, recarregarClientes }) {
   const [busca, setBusca] = useState("");
   const [editando, setEditando] = useState(null); // cópia do cliente em edição
   const [visualizacao, setVisualizacao] = useState("kanban"); // "kanban" | "tabela"
@@ -5447,6 +5449,17 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
               <button className="icon-btn" onClick={() => setEditando(null)}><X size={16} /></button>
             </div>
             <CamposCadastroCliente dados={editando} onChange={setEditando} />
+            {/* Revistoria pela equipe (src/revistoria-equipe.jsx): só aparece com laudo entregue.
+                Retorno ao imóvel vira cadastro de revistoria — marcado aqui, no cadastro que já tem
+                laudo, o técnico via "Concluída" e não conseguia enviar o laudo novo (dez/2026).
+                Depois de agendar, a ficha fecha e a lista recarrega: ela ainda mostrava a data que o
+                servidor acabou de devolver para a do laudo, e a revistoria nova não estava na lista. */}
+            {token && (perfil === "atendimento" || perfil === "gerencia") && (
+              <div style={{ marginTop: 14 }}>
+                <SecaoRevistoriaCliente token={token} apiFetch={apiFetch} notify={notify} cadastroId={editando.id}
+                  aoAgendar={() => { setEditando(null); recarregarClientes?.(); }} />
+              </div>
+            )}
             {/* A seção "Contratos" da ficha: gerar, abrir e acompanhar os contratos deste cliente
                 (src/contratos.jsx). Só Atendimento e Gerência — é quem o servidor deixa. */}
             {token && (perfil === "atendimento" || perfil === "gerencia") && (

@@ -110,6 +110,7 @@ src/clube-fn.jsx            FN Clube: ramos, vitrine com desconto, Casa Pronta e
 src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me) e a aba "Envio de laudo" do Atendimento
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
+src/revistoria-equipe.jsx   seção "Revistoria" da ficha do cliente: a equipe agenda o retorno ao imóvel
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
 ```
@@ -269,6 +270,12 @@ cliente e em pastas separadas no Drive.
 
 - `PainelCliente` → `ModalPedirRevistoria`: o botão só aparece quando o servidor manda
   `podePedirRevistoria` (laudo entregue e nenhuma revistoria em andamento).
+- **A equipe também agenda** (`src/revistoria-equipe.jsx`, `SecaoRevistoriaCliente`, dez/2026): seção
+  "Revistoria" no modal "Editar cliente" da aba Clientes (Atendimento e Gerência), só com laudo entregue
+  (`GET/POST /api/clientes/:id/agendar-revistoria`). Técnico, data, horário e o que rever; já entra na agenda
+  do técnico. Quando o retorno estava marcado no próprio cadastro (data depois da do laudo), a seção avisa em
+  âmbar e oferece "Voltar este cadastro para a data do laudo" — era o que deixava a vistoria "Concluída" para o
+  técnico e travava o laudo novo. Depois de agendar, a ficha fecha e a lista recarrega.
 - Técnico: a sub-aba **Laudo anterior** (`AbaLaudoAnterior`) só existe quando o cadastro
   aberto é revistoria; é somente leitura, de propósito — nada é copiado para o laudo novo.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
