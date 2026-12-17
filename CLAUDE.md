@@ -112,6 +112,7 @@ src/links-publicos.js       endereços que vão para o cliente: Área do Cliente
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
+src/plano-reforma.jsx       Plano de Reforma (NBR 16280): escolha das reformas (cadastro e portal), "Plano de Reforma" no portal, aba "Planos de reforma" da equipe (lista e editor) e a faixa do plano no card da ART/TRT
 ```
 
 Para achar algo no `App.jsx`, procure pela definição da componente
@@ -130,10 +131,11 @@ O papel vem do backend no login, nunca é escolhido na tela. `App()` despacha po
   `vistoriador` (laudos, loja FN Home, despesas), `documentacao`, `atendimento` (clientes, agendamento, documentação,
   envio de laudo pelo WhatsApp, parceiros), `qualidade` (agendamento, só leitura), `vendas` (parceiros), `gerencia` (tudo).
 
-**Aba Documentação (Atendimento e Documentação):** duas sub-abas — **TRTs de reforma**
+**Aba Documentação (Atendimento e Documentação):** três sub-abas — **TRTs de reforma**
 (`AbaDocumentacao`, os cadastros de "Documentação ART/TRT" com os dois anexos, pagamento e o
-controle de produção) e **ARTs de vistoria** (`AbaArtsVistoria`, módulo `arts`). "arts" não tem
-aba própria na barra de cima: `abaTop === "arts"` acende a aba Documentação. A Gerência chega às
+controle de produção), **ARTs de vistoria** (`AbaArtsVistoria`, módulo `arts`) e **Planos de
+reforma** (`AbaPlanosReforma`, módulo `planos-reforma`, ver a seção própria). "arts" e
+"planos-reforma" não têm aba própria na barra de cima: os dois acendem a aba Documentação. A Gerência chega às
 duas pelo menu lateral, como antes. O Atendimento recebe de `/api/docs` **só os registros de
 documentação** (o servidor filtra; os de vistoria continuam fora e as telas dele seguem no
 `temLaudo`), e o servidor recusa que ele altere registro de vistoria.
@@ -194,6 +196,47 @@ crédito colocado em cada empresa (OpenAI e Anthropic) com gasto e restante **es
 fica no painel delas, e a tela diz isso —, o gasto do mês por recurso e por pessoa, o limite padrão de
 gravação dos técnicos, o limite próprio de cada um (padrão, próprio em min/dia ou min/mês, sem limite) e
 os preços de tabela usados na conta. Tudo num `GET /api/financeiro/ia-creditos` e salvo num `PUT`.
+
+## Plano de Reforma (NBR 16280)
+
+`src/plano-reforma.jsx` (dez/2026). Pedido da Gerência: vender o Plano de Reforma montado com o
+"Atlas Visual do Plano de Reforma" (50 fichas em 7 seções, cada uma com o nível — Simples, Pede
+análise técnica, Chame o especialista —, o que verificar na visita, os documentos, quem assina, a
+frase pronta para o plano e o erro que faz o condomínio devolver). Backend em `src/plano-reforma.js`;
+as fichas e as regras moram em `src/plano-reforma-catalogo.js` de lá — a tela só lê.
+
+- **O plano é uma entrega a mais do pedido de ART/TRT de reforma**, não um serviço novo: o mesmo
+  cadastro de "Documentação ART/TRT" ganha `planoReforma` (e `planoReformaValor`, o valor da
+  configuração no dia do pedido, em `mapClienteDaApi`). Um plano por cadastro. O pedido só vira
+  "Documentação pronta" com os dois anexos **e** o plano emitido (o servidor decide).
+- **Cliente:** `PedidoPlanoReforma` aparece no "Cadastre-se" (`AbaCliente`, quando o serviço é a
+  ART/TRT de reforma) e no "Vai reformar?" (`CardDocumentacaoReforma`): marca as reformas (busca sem
+  acento, seções, cômodo, "mesma reforma em outro cômodo") e vê o que vai precisar juntar. Vai no
+  corpo como `planoReforma: { itens: [{ ficha, comodo }], observacao }` — só quando pedido e com
+  reforma marcada. No portal, `MeusPlanosReforma` (depois de Minhas ARTs): Recebido / Em elaboração /
+  Em revisão / Pronto, "Mudar as reformas" só enquanto Recebido, "Baixar o plano (PDF)" e, para pedido
+  de ART/TRT em andamento sem plano, "Inclua o Plano de Reforma". Some sem plano nem pedido elegível,
+  e a oferta toda some quando a Gerência desliga ("Oferecer o plano aos clientes").
+- **Equipe** (Gerência, Documentação e Atendimento): `AbaPlanosReforma` lista (filtros, busca, "Novo
+  plano" para pedido de ART/TRT sem plano) e abre `EditorPlanoReforma`, com as seções do modelo do
+  Atlas: **Serviços** (a frase da ficha com os colchetes virando campos — `partesDaFrase`/`fraseDoItem`,
+  iguais às do servidor —, ou texto à mão; o "erro que faz o plano voltar" e a ficha completa),
+  **Imóvel e responsáveis** (um quadro por responsável técnico — TRT, ART ou RRT —, puxando da equipe
+  quem tem registro), **Sistemas e anexos** (os sistemas sugeridos pelas fichas vêm marcados até a
+  equipe decidir), **Obra** (materiais, cronograma, resíduos, segurança), **Visita técnica** (o
+  "verificar na visita" de todas as fichas, só no sistema, não vai para o PDF) e **Revisar e emitir**.
+  Salvar manda `atualizadoEm`: dois editando ao mesmo tempo → 409, sem sobrescrever.
+- **Emitir** só sem pendência obrigatória (vermelho; o amarelo avisa e deixa emitir). O PDF emitido não
+  muda: corrigir é alterar e salvar (o plano volta para revisão, o cliente fica com a versão anterior
+  à mão) e emitir a versão nova. Emitido e sem mudança não oferece "emitir de novo" (o servidor recusa).
+  "Avisar o cliente pelo WhatsApp" é um `wa.me` com a mensagem pronta, como o laudo.
+- **Card da ART/TRT de reforma** (`CardDocumentosArt`, prop `extra`): `FaixaPlanoNoPedido` mostra o plano
+  ("Abrir plano") ou "Incluir Plano de Reforma" — para o cliente que pediu por telefone.
+- **Cobrança:** `fichaFinanceira` soma `planoReformaValor` ao preço de tabela da documentação, e a
+  `LinhaCobranca` diz quanto é de cada um. Plano pedido sem valor configurado não soma nada: o
+  Atendimento lança o combinado.
+- **Configurações** (só Gerência, na própria aba): valor do plano, responsável técnico que já vem no
+  plano e se o plano é oferecido aos clientes.
 
 ## Laudo pelo WhatsApp
 
