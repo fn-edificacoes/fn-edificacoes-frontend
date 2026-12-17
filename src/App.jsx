@@ -16,6 +16,7 @@ import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
+import AbaPlanosReforma, { PedidoPlanoReforma, PEDIDO_PLANO_VAZIO, pedidoPlanoParaEnvio, MeusPlanosReforma, usePlanosReforma, FaixaPlanoNoPedido } from "./plano-reforma.jsx";
 import {
   FileText, Plus, Trash2, Camera, X, Printer, Save, FolderOpen,
   Building2, User, ClipboardList, ChevronDown, ChevronRight, ChevronLeft, Check,
@@ -231,6 +232,10 @@ function mapClienteDaApi(c) {
     /* Quando o cadastro chegou. Faltava aqui, e o cartão da fila mostrava sempre "Cadastrado em —";
        agora também diz há quantos dias o cliente espera agendamento (tempoNaFila). */
     criadoEm: c.criado_em || null,
+    /* O pedido de ART/TRT de reforma inclui o Plano de Reforma (src/plano-reforma.jsx), e o valor do
+       plano no dia do pedido — que a ficha financeira soma ao preço da documentação. */
+    planoReforma: !!c.plano_reforma,
+    planoReformaValor: c.plano_reforma_valor == null ? null : Number(c.plano_reforma_valor),
   };
 }
 /* O laudo (registro em "docs") de um cadastro. O vínculo é o cliente_id: casar por CPF
@@ -605,16 +610,18 @@ const STATUS_INTERNO_OPCOES = ["Agendado", "Em vistoria", "Laudo em elaboração
    libera a tela. */
 /* "loja" é a Loja FN Home para o técnico mostrar ao cliente na vistoria (nov/2026): só leitura,
    com o link para mandar pelo WhatsApp — nada de cadastro de produto. */
+/* "planos-reforma" (dez/2026): o Plano de Reforma NBR 16280, entrega a mais da ART/TRT de reforma
+   (src/plano-reforma.jsx). Sub-aba de Documentação, ao lado das TRTs de reforma: é a mesma equipe. */
 const MODULOS_POR_PERFIL = {
   /* "meus-documentos" (nov/2026): carteira do conselho e acervo técnico, que vão sozinhos para a
      construtora antes da vistoria — ver src/documentacao-construtora.jsx. */
   vistoriador: ["laudos", "meus-documentos", "loja", "despesas"],
-  documentacao: ["documentacao", "arts", "despesas"],
+  documentacao: ["documentacao", "arts", "planos-reforma", "despesas"],
   /* "contratos" (nov/2026): o Atendimento gera, confere e libera o contrato e valida o PDF que volta
      do GOV.BR — ver src/contratos.jsx. */
-  atendimento: ["clientes", "contratos", "envio-laudo", "qualidade", "documentacao", "arts", "faq", "marketing", "vendas", "despesas"],
+  atendimento: ["clientes", "contratos", "envio-laudo", "qualidade", "documentacao", "arts", "planos-reforma", "faq", "marketing", "vendas", "despesas"],
   vendas: ["vendas", "despesas"],
-  gerencia: ["laudos", "documentacao", "arts", "gerencia", "usuarios", "clientes", "contratos", "qualidade", "faq", "marketing", "nacional", "mapa"],
+  gerencia: ["laudos", "documentacao", "arts", "planos-reforma", "gerencia", "usuarios", "clientes", "contratos", "qualidade", "faq", "marketing", "nacional", "mapa"],
   /* FN Nacional por regional: só a Rede Nacional, filtrada pelo servidor às regionais dele. */
   gestor_regional: ["nacional", "despesas"],
 };
@@ -2630,6 +2637,7 @@ const GERENCIA_MENU_LATERAL = [
   { titulo: "Documentação", itens: [
     { aba: "documentacao", label: "Documentação", Icon: ClipboardCheck },
     { aba: "arts", label: "ARTs de vistoria", Icon: FileCheck },
+    { aba: "planos-reforma", label: "Planos de reforma", Icon: HardHat },
   ] },
   { titulo: "Atendimento", itens: [
     { aba: "clientes", label: "Clientes", Icon: Users },
@@ -2741,6 +2749,8 @@ function AppInterno({ session, onLogout }) {
     return () => { document.body.style.overflow = anterior; };
   }, [telaEstreita, menuLateralAberto]);
   const [abaTop, setAbaTop] = useState("laudos"); // "laudos" | "documentacao" | "gerencia"
+  /* O plano de reforma a abrir quando se chega pelo card da ART/TRT de reforma ("Abrir plano"). */
+  const [planoReformaParaAbrir, setPlanoReformaParaAbrir] = useState(null);
   // Vistoriador começa na agenda (é de lá que ele inicia a vistoria, já com os dados
   // preenchidos); os demais caem direto na vistoria.
   const [aba, setAba] = useState("itens");
@@ -4199,7 +4209,7 @@ function AppInterno({ session, onLogout }) {
             {[["laudos", "Laudos", FileText], ["clientes", "Clientes", Users], ["contratos", "Contratos", FileSignature], ["envio-laudo", "Envio de laudo", Send], ["qualidade", "Agendamento", Star], ["documentacao", "Documentação", ClipboardCheck], ["faq", "FAQ", HelpCircle], ["marketing", "Marketing", Megaphone], ["vendas", "Fornecedores", Wrench], ["meus-documentos", "Meus documentos", User], ["loja", "Loja FN Home", ShoppingBag], ["despesas", "Despesas", Receipt], ["gerencia", "Gerência", BarChart3], ["usuarios", "Usuários", UserCog], ["nacional", "Rede Nacional", Landmark], ["mapa", "Mapa de atuação", IconeMapa]]
               .filter(([k]) => modulosPermitidos.includes(k))
               .map(([k, label, Icon]) => {
-                const ativa = abaTop === k || (k === "documentacao" && abaTop === "arts");
+                const ativa = abaTop === k || (k === "documentacao" && (abaTop === "arts" || abaTop === "planos-reforma"));
                 return (
                   <button key={k} onClick={() => setAbaTop(k)} className="tab" style={{ borderBottomColor: ativa ? "#fff" : "transparent", color: ativa ? "#fff" : "rgba(255,255,255,.55)", whiteSpace: "nowrap", flexShrink: 0 }}>
                     <Icon size={15} /> {label}
@@ -4218,9 +4228,10 @@ function AppInterno({ session, onLogout }) {
         {/* Sub-navegação do módulo Documentação: TRTs de reforma (os cadastros de Documentação
             ART/TRT, com os dois anexos) e ARTs de vistoria (ART múltipla por empreendimento).
             Ficam juntas porque quem organiza uma organiza a outra. */}
-        {perfil !== "gerencia" && (abaTop === "documentacao" || abaTop === "arts") && modulosPermitidos.includes("arts") && (
+        {perfil !== "gerencia" && (abaTop === "documentacao" || abaTop === "arts" || abaTop === "planos-reforma") && modulosPermitidos.includes("arts") && (
           <nav style={{ maxWidth: 1080, margin: "0 auto", padding: "0 18px", display: "flex", gap: 4, background: "rgba(0,0,0,.12)", overflowX: "auto" }}>
-            {[["documentacao", "TRTs de reforma", ClipboardCheck], ["arts", "ARTs de vistoria", FileCheck]].map(([k, label, Icon]) => (
+            {[["documentacao", "TRTs de reforma", ClipboardCheck], ["arts", "ARTs de vistoria", FileCheck], ["planos-reforma", "Planos de reforma", HardHat]]
+              .filter(([k]) => modulosPermitidos.includes(k)).map(([k, label, Icon]) => (
               <button key={k} onClick={() => setAbaTop(k)} className="tab" style={{ borderBottomColor: abaTop === k ? AZUL_MEDIO : "transparent", color: abaTop === k ? "#fff" : "rgba(255,255,255,.6)", fontSize: 13, whiteSpace: "nowrap", flexShrink: 0 }}>
                 <Icon size={15} /> {label}
               </button>
@@ -4350,7 +4361,15 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "documentacao" && (
           <AbaDocumentacao docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={docsCarregando} notify={notify} clientes={clientesAtivos} updCliente={updCliente} excluirCliente={delCliente} perfil={perfil}
             documentosArt={documentosArt} enviarDocumentoArt={enviarDocumentoArt} excluirDocumentoArt={excluirDocumentoArt} precos={precos}
-            converterParaVistoria={converterParaVistoria} />
+            converterParaVistoria={converterParaVistoria}
+            token={modulosPermitidos.includes("planos-reforma") ? token : null}
+            onAbrirPlano={(id) => { setPlanoReformaParaAbrir(id); setAbaTop("planos-reforma"); }}
+            aoMudarPlanos={() => carregarClientes({ silencioso: true })} />
+        )}
+        {abaTop === "planos-reforma" && (
+          <AbaPlanosReforma token={token} apiFetch={apiFetch} apiUrl={API_URL} notify={notify} perfil={perfil} clientes={clientesAtivos}
+            abrirPlanoId={planoReformaParaAbrir} aoConsumirAbertura={() => setPlanoReformaParaAbrir(null)}
+            aoMudarPlanos={() => carregarClientes({ silencioso: true })} />
         )}
         {abaTop === "arts" && (
           <AbaArtsVistoria token={token} apiFetch={apiFetch} notify={notify} perfil={perfil} clientes={clientesAtivos}
@@ -5692,6 +5711,9 @@ function indexarPrecos(precos = []) {
    Documentação ART/TRT). */
 function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, podeAgir, onSalvar, cobranca = null, gerarLink, compacto = false }) {
   const lancado = cliente.valorCobrado != null;
+  /* Pedido de ART/TRT com Plano de Reforma: a tabela soma o valor do plano (fichaFinanceira), e a
+     linha diz quanto é de cada um — "Tabela do empreendimento: R$ 350" escondia que era só o plano. */
+  const planoNaTabela = cliente.planoReforma ? Number(cliente.planoReformaValor) || 0 : 0;
   const textoSugerido = sugerido > 0 ? String(sugerido) : "";
   const [valor, setValor] = useState(lancado ? String(cliente.valorCobrado) : textoSugerido);
   /* A sugestão pode chegar depois da linha: a tabela de preços e os registros carregam em
@@ -5840,7 +5862,11 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
           {/* De onde vem o número: é o mesmo que o Financeiro está contando enquanto ninguém lança. */}
           {sugerido > 0 && (
             <span style={{ fontSize: 11.5, color: "#8593a8" }}>
-              {origemSugestao === "registro" ? "Registro da vistoria" : "Tabela do empreendimento"}: {fmtReal(sugerido)}
+              {origemSugestao === "tabela" && planoNaTabela > 0
+                ? (sugerido > planoNaTabela
+                  ? `Tabela: ${fmtReal(sugerido - planoNaTabela)} da documentação + ${fmtReal(planoNaTabela)} do Plano de Reforma`
+                  : `Só o Plano de Reforma (${fmtReal(planoNaTabela)}): a documentação não tem preço na tabela`)
+                : `${origemSugestao === "registro" ? "Registro da vistoria" : "Tabela do empreendimento"}: ${fmtReal(sugerido)}`}
             </span>
           )}
           {!(sugerido > 0) && !lancado && (
@@ -8996,7 +9022,7 @@ function DadosParaDocumentacao({ cliente, notify }) {
 /* sugestao: o valor da documentação que o Financeiro já conta enquanto ninguém lança
    (sugestaoDeCobranca — tabela do empreendimento, pelo nome normalizado). onSalvarCobranca:
    { salvar(id, patch), notify }, o mesmo contrato da LinhaCobranca do Setor de cobrança. */
-function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
+function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null, extra = null }) {
   const [enviandoTipo, setEnviandoTipo] = useState(null);
   const [convertendo, setConvertendo] = useState(false);
   const converter = async () => {
@@ -9146,12 +9172,27 @@ function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, or
           </button>
         </div>
       )}
+
+      {/* O Plano de Reforma deste pedido (src/plano-reforma.jsx), ou o botão de incluir. */}
+      {extra}
     </div>
   );
 }
 
-function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, precos = [], converterParaVistoria = null }) {
+function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, precos = [], converterParaVistoria = null, token = null, onAbrirPlano = null, aoMudarPlanos = null }) {
   const [removendoCliente, setRemovendoCliente] = useState(null); // cadastro (clientes) do pedido a apagar
+  /* Plano de Reforma (src/plano-reforma.jsx): cada pedido mostra o plano dele, ou o botão de incluir.
+     Sem token (perfil sem o módulo), nada muda nesta tela. */
+  const planosReforma = usePlanosReforma(apiFetch, token, !!token);
+  const incluirPlano = async (cli) => {
+    try {
+      const r = await apiFetch("/api/planos-reforma", { method: "POST", token, body: { clienteId: cli.id } });
+      notify(`Plano de Reforma ${r.plano.numero} incluído ✓`);
+      await planosReforma.recarregar();
+      aoMudarPlanos?.();
+      onAbrirPlano?.(r.plano.id);
+    } catch (e) { notify(e.message); }
+  };
 
   /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
      Agendamento, porque não têm vistoria). É aqui que a equipe anexa os dois documentos. */
@@ -9184,7 +9225,11 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
                 empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}
                 notify={notify}
                 onExcluirCadastro={perfil === "gerencia" ? setRemovendoCliente : null}
-                onConverterParaVistoria={converterParaVistoria} />
+                onConverterParaVistoria={converterParaVistoria}
+                extra={token && planosReforma.carregado ? (
+                  <FaixaPlanoNoPedido cliente={c} plano={planosReforma.porCliente[c.id]}
+                    onAbrir={(p) => onAbrirPlano?.(p.id)} onIncluir={incluirPlano} />
+                ) : null} />
             ))}
           </div>
         </Card>
@@ -9552,7 +9597,10 @@ function fichaFinanceira(cliente, doc, precoPorChave = {}) {
   const lancado = cliente?.valorCobrado != null ? Number(cliente.valorCobrado) || 0 : null;
   const noRegistro = (Number(docProprio?.valorVistoria) || 0) + (Number(docProprio?.valorTrt) || 0);
   const precoDoEmp = precoPorChave[normalizarChaveEmpreendimento(cliente?.empreendimento || "")];
-  const tabela = documentacao ? Number(precoDoEmp?.precoDocumentacao) || 0
+  /* Pedido de ART/TRT com Plano de Reforma: o valor do plano (o da configuração no dia do pedido) se
+     soma ao preço da documentação. Só vale para a tabela — valor lançado ou do registro manda. */
+  const adicionalPlano = documentacao && cliente?.planoReforma ? Number(cliente?.planoReformaValor) || 0 : 0;
+  const tabela = documentacao ? (Number(precoDoEmp?.precoDocumentacao) || 0) + adicionalPlano
     : vistoria ? Number(precoDoEmp?.precoVistoria) || 0 : 0;
   const valor = lancado != null ? lancado : noRegistro > 0 ? noRegistro : tabela;
   const origemValor = lancado != null ? "lancado" : noRegistro > 0 ? "registro" : tabela > 0 ? "tabela" : "sem valor";
@@ -18679,6 +18727,9 @@ const OUTROS = "__outros__";
 function AbaCliente({ notify, onLogin }) {
   const [form, setForm] = useState(novoCadastroCliente());
   const [enviando, setEnviando] = useState(false);
+  /* Plano de Reforma (src/plano-reforma.jsx): quem pede a ART/TRT de reforma pode pedir junto o plano
+     NBR 16280, já escolhendo as reformas. Fica fora do form porque só vai no corpo quando foi pedido. */
+  const [pedidoPlano, setPedidoPlano] = useState(PEDIDO_PLANO_VAZIO);
 
   const [refEmpreendimentos, setRefEmpreendimentos] = useState([]);
   const [refTipologias, setRefTipologias] = useState([]);
@@ -18747,6 +18798,8 @@ function AbaCliente({ notify, onLogin }) {
     if (!form.aceiteAnexoArt) { notify("Marque o aceite do anexo da ART/TRT múltipla para continuar"); return; }
     if (form.dataDesejada && form.dataDesejada < paraChaveISO(new Date())) { notify("A data desejada precisa ser de hoje em diante — confira o ano"); return; }
     if (form.dataDesejada && !confirmarDataDistante(form.dataDesejada)) return;
+    const comPlano = form.servico === SERVICO_DOCUMENTACAO && pedidoPlano.quer;
+    if (comPlano && !pedidoPlano.itens.length) { notify("Marque as reformas do Plano de Reforma — ou desmarque o plano para seguir só com a ART/TRT"); return; }
     const construtoraFinal = construtoraSel === OUTROS ? construtoraOutros.trim() : construtoraSel;
     const empreendimentoFinal = empreendimentoSel === OUTROS ? empreendimentoOutros.trim() : empreendimentoSel;
     const precisaCadastroEmpreendimento = construtoraSel === OUTROS || empreendimentoSel === OUTROS;
@@ -18759,10 +18812,12 @@ function AbaCliente({ notify, onLogin }) {
           construtora: construtoraFinal.toUpperCase(), empreendimento: empreendimentoFinal.toUpperCase(),
           precisaCadastroEmpreendimento, aceiteVersao: VERSAO_POLITICA_PRIVACIDADE,
           aceiteAnexoArtVersao: VERSAO_ANEXO_ART_MULTIPLA,
+          planoReforma: comPlano ? pedidoPlanoParaEnvio(pedidoPlano) : undefined,
         },
       });
       setCadastroRealizado(form.servico);
       setForm(novoCadastroCliente());
+      setPedidoPlano(PEDIDO_PLANO_VAZIO);
       setConstrutoraSel(""); setEmpreendimentoSel(""); setConstrutoraOutros(""); setEmpreendimentoOutros("");
       // Já criou senha no cadastro: entra direto no portal, sem precisar logar de novo.
       if (r.token && onLogin) {
@@ -18803,6 +18858,11 @@ function AbaCliente({ notify, onLogin }) {
           <div style={cell(true)}>
             <label style={lab}>Qual serviço você precisa?</label>
             <EscolhaDeServico valor={form.servico} onChange={(v) => setF("servico", v)} />
+            {form.servico === SERVICO_DOCUMENTACAO && (
+              <div style={{ marginTop: 10 }}>
+                <PedidoPlanoReforma apiFetch={apiFetch} valor={pedidoPlano} onChange={setPedidoPlano} />
+              </div>
+            )}
           </div>
           <Field label="Nome completo" value={form.nome} onChange={(v) => setF("nome", somenteLetras(v))} full />
           <div style={cell(false)}>
@@ -21002,7 +21062,14 @@ const ENTREGAS_DOCUMENTACAO_REFORMA = [
   "Placa de identificação de obra",
   "Os dois arquivos ficam aqui no portal para você baixar",
 ];
-function CardDocumentacaoReforma({ imovel, onSolicitar, solicitando }) {
+function CardDocumentacaoReforma({ imovel, onSolicitar, solicitando, notify }) {
+  /* O Plano de Reforma (src/plano-reforma.jsx) pode ir junto do pedido: some sozinho se a Gerência
+     não estiver oferecendo o plano. */
+  const [pedidoPlano, setPedidoPlano] = useState(PEDIDO_PLANO_VAZIO);
+  const solicitar = () => {
+    if (pedidoPlano.quer && !pedidoPlano.itens.length) { notify?.("Marque as reformas do Plano de Reforma — ou desmarque o plano para pedir só a ART/TRT."); return; }
+    onSolicitar(pedidoPlano.quer ? pedidoPlanoParaEnvio(pedidoPlano) : undefined);
+  };
   return (
     <section style={{ borderRadius: 14, overflow: "hidden", border: `1px solid ${CINZA_BORDA}`, background: "#fff", minWidth: 0 }}>
       <div style={{ color: "#fff", padding: "18px 20px", background: "radial-gradient(420px 220px at 100% 0%, rgba(44,117,181,.45), transparent 70%), linear-gradient(160deg, #12335B, #0B2140)" }}>
@@ -21031,8 +21098,11 @@ function CardDocumentacaoReforma({ imovel, onSolicitar, solicitando }) {
             </div>
           ))}
         </div>
-        <button className="btn-solid" onClick={onSolicitar} disabled={solicitando}>
-          {solicitando ? <Loader2 size={15} className="spin" /> : <Plus size={15} />} Solicitar a documentação da reforma
+        <div style={{ marginBottom: 14 }}>
+          <PedidoPlanoReforma apiFetch={apiFetch} valor={pedidoPlano} onChange={setPedidoPlano} compacto />
+        </div>
+        <button className="btn-solid" onClick={solicitar} disabled={solicitando}>
+          {solicitando ? <Loader2 size={15} className="spin" /> : <Plus size={15} />} {pedidoPlano.quer ? "Solicitar a documentação e o plano" : "Solicitar a documentação da reforma"}
         </button>
       </div>
     </section>
@@ -21309,11 +21379,11 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
      preencher o cadastro de novo — os dados vêm do cadastro já existente. */
   const [solicitandoDoc, setSolicitandoDoc] = useState(false);
   const jaTemDocumentacao = resultados.some((r) => r.servico === SERVICO_DOCUMENTACAO);
-  const solicitarDocumentacao = async () => {
+  const solicitarDocumentacao = async (planoReforma) => {
     setSolicitandoDoc(true);
     try {
-      await apiFetch("/api/clientes/nova-solicitacao", { method: "POST", token: session.token });
-      notify("Solicitação enviada ✓ Nossa equipe já foi avisada.");
+      await apiFetch("/api/clientes/nova-solicitacao", { method: "POST", token: session.token, body: planoReforma ? { planoReforma } : undefined });
+      notify(planoReforma ? "Solicitação enviada ✓ A documentação e o Plano de Reforma já estão com a nossa equipe." : "Solicitação enviada ✓ Nossa equipe já foi avisada.");
       await carregar();
     } catch (e) { notify(`Não foi possível solicitar: ${e.message}`); }
     setSolicitandoDoc(false);
@@ -21451,6 +21521,11 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <strong style={{ fontSize: 14 }}>{d.servico || "Atendimento"}</strong>
+                        {d.planoReforma && (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#FBF3DD", color: "#7A5B12", borderRadius: 20, padding: "2px 9px", fontSize: 11.5, fontWeight: 700 }}>
+                            <HardHat size={12} /> + Plano de Reforma
+                          </span>
+                        )}
                         {d.revistoriaSeq > 1 && <SeloRevistoria seq={d.revistoriaSeq} />}
                       </div>
                       {d.status && <Selo valor={d.status} />}
@@ -21518,6 +21593,10 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
         {/* Minha ART (nov/2026): a coletiva em que a pessoa está ou a individual dela, sempre à mão.
             Só aparece com o PDF anexado pelo Atendimento (src/documentacao-construtora.jsx). */}
         <MinhasArts token={session.token} apiFetch={apiFetch} notify={notify} />
+
+        {/* Plano de Reforma (dez/2026): acompanhar, mudar as reformas enquanto "Recebido" e baixar o PDF.
+            Só aparece para quem tem plano ou um pedido de ART/TRT em andamento (src/plano-reforma.jsx). */}
+        <MeusPlanosReforma key={resultados.length} token={session.token} apiFetch={apiFetch} apiUrl={API_URL} notify={notify} />
 
         {!leadsCarregando && leads.length > 0 && (
           <Card icon={FileText} titulo="Meus orçamentos">
@@ -21638,7 +21717,7 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
         {mostraDocumentacao && (
           <div id="documentacao-reforma" style={{ display: "grid", minWidth: 0 }}>
             <CardDocumentacaoReforma imovel={imoveis.length === 1 ? imoveis[0] : ""}
-              onSolicitar={solicitarDocumentacao} solicitando={solicitandoDoc} />
+              onSolicitar={solicitarDocumentacao} solicitando={solicitandoDoc} notify={notify} />
           </div>
         )}
 
