@@ -9201,7 +9201,27 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
      os poucos pedidos que a equipe tem para fazer. Fica a um clique. */
   const [verBaseAntiga, setVerBaseAntiga] = useState(false);
   const quantosAntigos = pedidos.filter((p) => p.antigo).length;
-  const lista = filtrados ? filtrados.lista : pedidos.filter((p) => verBaseAntiga || !p.antigo);
+  const listaBase = filtrados ? filtrados.lista : pedidos.filter((p) => verBaseAntiga || !p.antigo);
+
+  /* Filtro de pagamento (pedido da Gerência, 20/12/2026: "pagas, não pagas, comprovantes
+     anexados"). Soma com o número tocado no indicador. "Pago" é só o que está quitado no cadastro —
+     a mesma régua do Financeiro; o parcial conta como não pago. O comprovante é o do Pix anexado no
+     pagamento (useRecebimentos), que só a Gerência e o Atendimento carregam: sem a lista, os dois
+     botões de comprovante não aparecem, para ninguém ler "sem comprovante" onde só falta carregar. */
+  const rec = useRecebimentos();
+  const [filtroPagamento, setFiltroPagamento] = useState("");
+  const temComprovante = (p) => rec.comprovantesDe(p.cliente.id).length > 0;
+  const FILTROS_PAGAMENTO = [
+    ["", "Todos", () => true],
+    ["pagos", "Pagos", (p) => p.cliente.pagamento === "Pago"],
+    ["nao-pagos", "Não pagos", (p) => p.cliente.pagamento !== "Pago"],
+    ...(rec.carregado ? [
+      ["com-comprovante", "Com comprovante anexado", temComprovante],
+      ["pago-sem-comprovante", "Pagos sem comprovante", (p) => p.cliente.pagamento === "Pago" && !temComprovante(p)],
+    ] : []),
+  ];
+  const regraPagamento = (FILTROS_PAGAMENTO.find(([k]) => k === filtroPagamento) || FILTROS_PAGAMENTO[0])[2];
+  const lista = listaBase.filter(regraPagamento);
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
@@ -9225,6 +9245,22 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
                 <input type="checkbox" checked={verBaseAntiga} onChange={(e) => setVerBaseAntiga(e.target.checked)} />
                 {quantosAntigos === 1 ? "Mostrar também o da base antiga, já entregue" : `Mostrar também os ${quantosAntigos} da base antiga, já entregues`}
               </label>
+            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", margin: "0 0 14px" }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: "#4a5a70", marginRight: 2 }}>Pagamento:</span>
+              {FILTROS_PAGAMENTO.map(([chave, rotulo, regra]) => {
+                const ativo = filtroPagamento === chave;
+                return (
+                  <button key={chave || "todos"} type="button" aria-pressed={ativo} onClick={() => setFiltroPagamento(chave)}
+                    style={{ border: `1px solid ${ativo ? AZUL_MEDIO : CINZA_BORDA}`, background: ativo ? "#EAF2FB" : "#fff", color: ativo ? AZUL_MARINHO : "#4a5a70",
+                      fontWeight: ativo ? 700 : 500, fontSize: 12.5, borderRadius: 999, padding: "5px 11px", cursor: "pointer", fontFamily: "inherit" }}>
+                    {rotulo} ({listaBase.filter(regra).length})
+                  </button>
+                );
+              })}
+            </div>
+            {lista.length === 0 && (
+              <p style={{ fontSize: 13.5, color: "#8593a8", margin: "0 0 4px" }}>Nenhum pedido com esse filtro.</p>
             )}
             <div style={{ display: "grid", gap: 12 }}>
               {lista.map((p) => (
