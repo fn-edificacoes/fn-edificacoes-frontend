@@ -105,11 +105,13 @@ src/voz-fila-offline.js     patologia por voz: gravações guardadas no celular 
 src/ia-creditos.jsx         Financeiro › Créditos de IA: gasto estimado da IA e limite de gravação por técnico
 src/fn-home-mercadolivre.jsx FN Home: produtos do Mercado Livre (cadastro da Gerência e vitrine)
 src/fn-home-importar-planilha.jsx FN Home: importar planilha (.xlsx/.csv) de produtos do Mercado Livre
+src/importar-trt.jsx           Gerência › Importar base › PDFs de TRT: solta os PDFs, confere a prévia, importa e desfaz
 src/fn-home-financeiro.jsx  FN Home: vendas, comissão da FN, repasses, mais vendidos e cliques
 src/clube-fn.jsx            FN Clube: ramos, vitrine com desconto, Casa Pronta e o aviso da Gerência
 src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me) e a aba "Envio de laudo" do Atendimento
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
+src/indicador-documentacao.jsx Documentação › TRTs de reforma: o que falta fazer, entregas por mês, tempo e a receber
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
 ```
@@ -137,6 +139,20 @@ aba própria na barra de cima: `abaTop === "arts"` acende a aba Documentação. 
 duas pelo menu lateral, como antes. O Atendimento recebe de `/api/docs` **só os registros de
 documentação** (o servidor filtra; os de vistoria continuam fora e as telas dele seguem no
 `temLaudo`), e o servidor recusa que ele altere registro de vistoria.
+
+**Indicadores da documentação** (`src/indicador-documentacao.jsx`, no topo de TRTs de reforma; pedido da
+Gerência em 20/12/2026). **Para fazer**: em aberto, esperando há 3 dias ou mais (o limite da Fila de espera)
+e qual dos dois documentos falta. **Resultado**: entregas por mês, tempo médio até entregar (90 dias) e a
+receber. Tocar num número filtra a lista de pedidos; quem já estava nela fica até o filtro mudar, para dar
+tempo de lançar o pagamento depois de anexar o último documento.
+
+- `documentacaoEmAberto` (App.jsx) é a regra única de pedido em aberto: o sino e o indicador usam a mesma.
+- O dia da entrega é `documentacaoProntaEm`, gravado pelo servidor na primeira vez em que os dois documentos
+  ficam anexados. Não use a data dos anexos: trocar um arquivo levaria a entrega para outro mês.
+- A base antiga (`ehHistorico`) só conta nas entregas, no mês do serviço: não tem data de pedido, e a placa
+  ou o valor que falta nela não é trabalho de ninguém aqui.
+- "A receber" é o `aReceber` da `fichaFinanceira`, o mesmo da Conferência de pagamentos. Entregue sem valor
+  lançado nem preço de tabela entra na contagem como "sem valor lançado", nunca como dinheiro.
 
 A tela de login é uma só para os três públicos — equipe, cliente e parceiro/filiado.
 Cliente novo se cadastra pela página principal; cliente sem senha usa "Esqueci minha senha"; parceiro se cadastra pelo botão do rodapé, que
@@ -773,6 +789,19 @@ para quem mexe aqui:
   `/api/laudos/:docId/conteudo` quando alguém abre uma linha. Com o conteúdo na lista, uma
   abertura de tela baixava 62 MB — foi o que consumiu a banda mensal da hospedagem e
   suspendeu o serviço.
+
+## Importar base: PDFs de TRT
+
+`src/importar-trt.jsx` (dez/2026). A tela só solta, confere e manda; quem lê o PDF e decide o destino é o
+servidor (ver "Importar base: PDFs de TRT" no CLAUDE.md do backend).
+
+- Nada é gravado antes do "Sim, gravar". Os bytes ficam na memória e vão de novo na gravação, em grupos de
+  até 8 arquivos e 6 MB, **um grupo por vez e na ordem das datas** (a renovação precisa achar o cadastro do mês anterior).
+- A tela cria o `lote` e o repete em todos os grupos. Mandar de novo o mesmo TRT no mesmo lote é seguro: o
+  servidor responde "importado" sem gravar outra vez. É isso que faz o "Tentar de novo" funcionar.
+- Elementos que surgem ao responder uma pergunta empurram os botões e o clique seguinte cai em outra resposta:
+  por isso o cartão "TRTs que não entram" fica sempre na tela, mesmo zerado.
+- A base antiga (`ehHistorico`) não conta no sino da Documentação e, na aba Documentação, fica atrás de uma caixa de seleção.
 
 ## Documentação para a construtora
 

@@ -16,6 +16,8 @@ import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
+import ImportarTrts from "./importar-trt.jsx";
+import IndicadorDocumentacao, { lerPedidos, usePedidosFiltrados, PrazoDoPedido } from "./indicador-documentacao.jsx";
 import {
   FileText, Plus, Trash2, Camera, X, Printer, Save, FolderOpen,
   Building2, User, ClipboardList, ChevronDown, ChevronRight, ChevronLeft, Check,
@@ -231,6 +233,8 @@ function mapClienteDaApi(c) {
     /* Quando o cadastro chegou. Faltava aqui, e o cartão da fila mostrava sempre "Cadastrado em —";
        agora também diz há quantos dias o cliente espera agendamento (tempoNaFila). */
     criadoEm: c.criado_em || null,
+    /* ART/TRT: o dia em que os dois documentos ficaram anexados. Trocar um arquivo depois não muda. */
+    documentacaoProntaEm: c.documentacao_pronta_em || null,
   };
 }
 /* O laudo (registro em "docs") de um cadastro. O vínculo é o cliente_id: casar por CPF
@@ -724,6 +728,12 @@ const EXPLICACAO_SERVICO = {
 };
 const rotuloServico = (s) => ROTULO_SERVICO[s] || s;
 const ehServicoDocumentacao = (c) => c?.servico === SERVICO_DOCUMENTACAO;
+/* Pedido de ART/TRT que a Documentação ainda tem de entregar. O sino e o indicador da aba contam por
+   esta mesma regra. Quem diz que está pronto é o servidor, que refaz o status a cada documento
+   anexado ou removido. A base antiga fica de fora: é serviço entregue, e ninguém vai anexar a placa
+   de obra de 2024. */
+const documentacaoEmAberto = (c) => ehServicoDocumentacao(c) && !ehHistorico(c)
+  && ![STATUS_DOC_CONCLUIDA, "Cancelado", "Cancelamento solicitado"].includes(c.status);
 /* Revistoria: retorno ao mesmo imóvel, pedido pelo cliente depois do laudo entregue. Não
    aparece em SERVICO_OPCOES porque ninguém escolhe isso no cadastro — ela nasce do botão no
    portal do cliente (POST /api/clientes/revistoria), já com os dados do atendimento antigo.
@@ -1595,7 +1605,7 @@ function diasDesde(quando) {
   return (Date.now() - d.getTime()) / 86400000;
 }
 
-function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], avaliacoes = [], documentosArt = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], usuarioAtualId = null }) {
+function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], avaliacoes = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], usuarioAtualId = null }) {
   const itens = [];
   const hojeISO = paraChaveISO(new Date());
 
@@ -1760,15 +1770,11 @@ function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], ava
 
   // --- Documentação: ART/TRT sem os dois anexos (o Atendimento também organiza as TRTs de reforma) ---
   if (perfil === "documentacao" || perfil === "gerencia" || perfil === "atendimento") {
-    const art = clientes.filter((c) => ehServicoDocumentacao(c) && c.status !== "Cancelado");
-    const incompletos = art.filter((c) => {
-      const meus = documentosArt.filter((d) => d.clienteId === c.id);
-      return !TIPOS_DOCUMENTO_ART.every((t) => meus.some((d) => d.tipo === t));
-    });
-    if (incompletos.length) {
+    const pendentes = clientes.filter(documentacaoEmAberto).length;
+    if (pendentes) {
       itens.push({
         id: "art", urgente: true,
-        texto: `${incompletos.length} documentação(ões) ART/TRT pendente(s)`,
+        texto: `${pendentes} documentação(ões) ART/TRT pendente(s)`,
         onde: { aba: "documentacao" },
       });
     }
@@ -2910,6 +2916,9 @@ function AppInterno({ session, onLogout }) {
       return null;
     }
   };
+  /* Importar base → PDFs de TRT mexe em tudo isto de uma vez: cadastros, registros de vistoria,
+     documentos anexados e despesas. */
+  const recarregarBase = () => Promise.all([carregarClientes(), carregarDocs(), carregarDocumentosArt(), fin.carregar()]);
   /* Manutenção da lista oficial de empreendimentos (só Gerência). */
   const adicionarEmpreendimento = async (empreendimento, construtora) => {
     try {
@@ -2955,11 +2964,13 @@ function AppInterno({ session, onLogout }) {
 
   /* ---- Documentação ART/TRT: os dois arquivos finais de cada cliente (ficam no Drive) ---- */
   const [documentosArt, setDocumentosArt] = useState([]);
+  const [documentosArtProntos, setDocumentosArtProntos] = useState(false); // a primeira carga terminou
   const carregarDocumentosArt = async () => {
     if (!["documentacao", "gerencia", "atendimento"].includes(perfil)) return;
     try {
       const r = await apiFetch("/api/documentos-art", { token });
       setDocumentosArt(r.documentos || []);
+      setDocumentosArtProntos(true);
     } catch (e) { notify(`Não foi possível carregar documentos: ${e.message}`); }
   };
   useEffect(() => { carregarDocumentosArt(); }, []);
@@ -4137,7 +4148,7 @@ function AppInterno({ session, onLogout }) {
               <div style={{ opacity: 0.7 }}>{PERFIL_LABEL[perfil] || perfil}</div>
             </div>
             <SinoNotificacoes
-              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, laudosPendentes, avaliacoes, documentosArt, agendaVistoriador, meusLaudos, parceiros, usuarioAtualId: session.usuario.id })}
+              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, laudosPendentes, avaliacoes, agendaVistoriador, meusLaudos, parceiros, usuarioAtualId: session.usuario.id })}
               onIr={({ aba, sub }) => {
                 if (aba) setAbaTop(aba);
                 if (sub && aba === "qualidade") setAbaQualidade(sub);
@@ -4273,7 +4284,6 @@ function AppInterno({ session, onLogout }) {
           <CardPuxarCliente clientes={clientesAtivos} usuarios={usuarios} usuarioAtualId={session.usuario.id}
             ehGerencia={perfil === "gerencia"} preencherComCliente={preencherComCliente} style={{ marginBottom: 18 }} />
         )}
-        {abaTop === "documentacao" && <FaixaIndicadoresGerais docs={docs} clientes={clientesAtivos} modo="art" style={{ marginBottom: 18 }} />}
 
         {/* A vistoria que existe no servidor e não existe nesta tela. Aparece só quando o
             editor está vazio — recuperar nunca passa por cima de trabalho em andamento. */}
@@ -4350,7 +4360,7 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "documentacao" && (
           <AbaDocumentacao docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={docsCarregando} notify={notify} clientes={clientesAtivos} updCliente={updCliente} excluirCliente={delCliente} perfil={perfil}
             documentosArt={documentosArt} enviarDocumentoArt={enviarDocumentoArt} excluirDocumentoArt={excluirDocumentoArt} precos={precos}
-            converterParaVistoria={converterParaVistoria} />
+            clientesProntos={clientesJaCarregados.current} documentosArtProntos={documentosArtProntos} converterParaVistoria={converterParaVistoria} />
         )}
         {abaTop === "arts" && (
           <AbaArtsVistoria token={token} apiFetch={apiFetch} notify={notify} perfil={perfil} clientes={clientesAtivos}
@@ -4400,7 +4410,7 @@ function AppInterno({ session, onLogout }) {
           <AbaGerencia sub={abaGerencia} fin={fin} usuarioAtual={session.usuario} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
             aoAbrirFnHome={() => setAbaGerencia("fn-home-financeiro")}
             aoAbrirFolha={() => setAbaGerencia("fin-folha")}
-            importarClientesHistorico={importarClientesHistorico}
+            importarClientesHistorico={importarClientesHistorico} recarregarBase={recarregarBase}
             prospeccaoParceiros={prospeccaoParceiros} prospeccaoParceirosCarregando={prospeccaoParceirosCarregando}
             atualizarProspeccaoParceiro={atualizarProspeccaoParceiro} adicionarEmpresaProspeccao={adicionarEmpresaProspeccao}
             importarEmpresasProspeccao={importarEmpresasProspeccao} removerEmpresaProspeccao={removerEmpresaProspeccao}
@@ -8996,7 +9006,7 @@ function DadosParaDocumentacao({ cliente, notify }) {
 /* sugestao: o valor da documentação que o Financeiro já conta enquanto ninguém lança
    (sugestaoDeCobranca — tabela do empreendimento, pelo nome normalizado). onSalvarCobranca:
    { salvar(id, patch), notify }, o mesmo contrato da LinhaCobranca do Setor de cobrança. */
-function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
+function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
   const [enviandoTipo, setEnviandoTipo] = useState(null);
   const [convertendo, setConvertendo] = useState(false);
   const converter = async () => {
@@ -9064,6 +9074,7 @@ function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, or
               )}
             </div>
           )}
+          <PrazoDoPedido pedido={pedido} />
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           {/* O valor lançado manda; sem ele, o fixado pela Gerência para o empreendimento (o mesmo
@@ -9150,12 +9161,9 @@ function CardDocumentosArt({ cliente, documentos = [], sugestao = { valor: 0, or
   );
 }
 
-function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, precos = [], converterParaVistoria = null }) {
+function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
   const [removendoCliente, setRemovendoCliente] = useState(null); // cadastro (clientes) do pedido a apagar
 
-  /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
-     Agendamento, porque não têm vistoria). É aqui que a equipe anexa os dois documentos. */
-  const clientesArt = clientes.filter((c) => ehServicoDocumentacao(c) && c.status !== "Cancelado");
   /* Cobrança da ART/TRT pela mesma regra da vistoria: sugestão da ficha (tabela de documentação
      do empreendimento), e o lançamento grava valor, situação, data e forma no cadastro — é dali
      que Receitas, Indicadores e o MEI leem. */
@@ -9165,29 +9173,74 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
     if (ok) notify("Pagamento lançado ✓ — já entrou no Financeiro");
   };
 
+  /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
+     Agendamento, porque não têm vistoria). É aqui que a equipe anexa os dois documentos. Deste
+     retrato saem os números do indicador, o filtro da lista e o prazo escrito em cada cartão. */
+  const hoje = hojeLocal();
+  const pedidos = useMemo(() => lerPedidos({
+    clientes: clientes.filter((c) => ehServicoDocumentacao(c) && c.status !== "Cancelado"),
+    documentos: documentosArt, tipos: TIPOS_DOCUMENTO_ART, emAberto: documentacaoEmAberto, ehAntigo: ehHistorico,
+    ficha: (c) => fichaFinanceira(c, docDoCliente(c, docs), precoPorChave), diaLocal: diaLocalDe, hoje,
+  }), [clientes, documentosArt, docs, precoPorChave, hoje]);
+
+  /* Tocar num número do indicador mostra só aqueles pedidos. */
+  const [filtro, setFiltro] = useState(null);
+  const filtrados = usePedidosFiltrados(pedidos, filtro);
+  const listaRef = useRef(null);
+  const filtrar = (chave) => {
+    setFiltro(chave);
+    /* No celular a lista fica abaixo da tela: sem descer até ela, o toque parece não ter feito nada.
+       Desconta o cabeçalho fixo, que lá tem três linhas (a mesma conta do portal do cliente). */
+    if (chave) requestAnimationFrame(() => {
+      const topo = listaRef.current?.getBoundingClientRect().top;
+      const folga = (document.querySelector("header")?.offsetHeight || 0) + 12;
+      if (topo > window.innerHeight * 0.7) window.scrollTo({ top: topo + window.scrollY - folga, behavior: "smooth" });
+    });
+  };
+  /* A base antiga (planilha ou PDFs de TRT) é serviço entregue: centenas de cartões dela esconderiam
+     os poucos pedidos que a equipe tem para fazer. Fica a um clique. */
+  const [verBaseAntiga, setVerBaseAntiga] = useState(false);
+  const quantosAntigos = pedidos.filter((p) => p.antigo).length;
+  const lista = filtrados ? filtrados.lista : pedidos.filter((p) => verBaseAntiga || !p.antigo);
+
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      {clientesArt.length > 0 && (
-        <Card icon={ClipboardList} titulo={`Documentação ART/TRT (${clientesArt.length})`}>
-          <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-            Clientes que pediram Documentação ART/TRT pelo portal — vêm direto pra cá, sem passar pelo Agendamento (não têm vistoria).
-            Anexe os dois documentos finais: eles ficam guardados no Drive e o cliente baixa pelo portal informando CPF e e-mail.
-          </p>
-          <div style={{ display: "grid", gap: 12 }}>
-            {clientesArt.map((c) => (
-              <CardDocumentosArt key={c.id} cliente={c}
-                documentos={documentosArt.filter((d) => d.clienteId === c.id)}
-                sugestao={sugestaoDeCobranca(c, docDoCliente(c, docs), precoPorChave)}
-                enviarDocumento={enviarDocumentoArt} excluirDocumento={excluirDocumentoArt}
-                onSalvarCobranca={updCliente ? { salvar: salvarCobranca, notify } : null}
-                atualizarEmpreendimento={(id, empreendimento) => updCliente(id, { empreendimento })}
-                empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}
-                notify={notify}
-                onExcluirCadastro={perfil === "gerencia" ? setRemovendoCliente : null}
-                onConverterParaVistoria={converterParaVistoria} />
-            ))}
-          </div>
-        </Card>
+      <IndicadorDocumentacao pedidos={pedidos} hoje={hoje} filtro={filtro} aoFiltrar={filtrar} pronto={clientesProntos} documentosProntos={documentosArtProntos} />
+
+      {pedidos.length > 0 && (
+        <div ref={listaRef} style={{ minWidth: 0 }}>
+          <Card icon={ClipboardList} titulo={filtrados ? `${filtrados.rotulo} (${filtrados.quantos})` : `Documentação ART/TRT (${lista.length})`}>
+            {filtrados ? (
+              <button className="btn-ghost" style={{ color: AZUL_MEDIO, background: CINZA_CLARO, marginBottom: 14 }} onClick={() => setFiltro(null)}>
+                <X size={14} /> Ver todos os pedidos
+              </button>
+            ) : (
+              <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
+                Clientes que pediram Documentação ART/TRT pelo portal — vêm direto pra cá, sem passar pelo Agendamento (não têm vistoria).
+                Anexe os dois documentos finais: eles ficam guardados no Drive e o cliente baixa pelo portal informando CPF e e-mail.
+              </p>
+            )}
+            {!filtrados && quantosAntigos > 0 && (
+              <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, color: "#4a5a70", margin: "0 0 14px", cursor: "pointer" }}>
+                <input type="checkbox" checked={verBaseAntiga} onChange={(e) => setVerBaseAntiga(e.target.checked)} />
+                {quantosAntigos === 1 ? "Mostrar também o da base antiga, já entregue" : `Mostrar também os ${quantosAntigos} da base antiga, já entregues`}
+              </label>
+            )}
+            <div style={{ display: "grid", gap: 12 }}>
+              {lista.map((p) => (
+                <CardDocumentosArt key={p.cliente.id} cliente={p.cliente} pedido={p} documentos={p.documentos}
+                  sugestao={sugestaoDeCobranca(p.cliente, docDoCliente(p.cliente, docs), precoPorChave)}
+                  enviarDocumento={enviarDocumentoArt} excluirDocumento={excluirDocumentoArt}
+                  onSalvarCobranca={updCliente ? { salvar: salvarCobranca, notify } : null}
+                  atualizarEmpreendimento={(id, empreendimento) => updCliente(id, { empreendimento })}
+                  empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}
+                  notify={notify}
+                  onExcluirCadastro={perfil === "gerencia" ? setRemovendoCliente : null}
+                  onConverterParaVistoria={converterParaVistoria} />
+              ))}
+            </div>
+          </Card>
+        </div>
       )}
 
       {/* Esta tela é só de Documentação: mostra apenas os registros do serviço "Documentação
@@ -9704,7 +9757,7 @@ function KpiPeriodo({ label, valor, anterior, formatar = (v) => v, cor = AZUL_MA
 /* Indicadores de "Vistorias" agora vêm de clientes (cadastros reais do portal público),
    não de docs — docs só ganha uma linha quando a equipe cria manualmente um registro em
    Documentação, o que deixava esses números zerados mesmo com cadastros reais existindo. */
-function CardIndicadoresGerais({ docs, clientes = [], modo = "completo" }) {
+function CardIndicadoresGerais({ clientes = [] }) {
   const vistoriasClientes = clientes.filter(ehTrabalhoDeVistoria);
   const totalRegistros = vistoriasClientes.length;
   const concluidas = vistoriasClientes.filter((c) => c.atendido).length;
@@ -9718,41 +9771,31 @@ function CardIndicadoresGerais({ docs, clientes = [], modo = "completo" }) {
   const artElaborando = clientesArt.filter((c) => c.status !== STATUS_DOC_CONCLUIDA).length;
   const artProntas = clientesArt.filter((c) => c.status === STATUS_DOC_CONCLUIDA).length;
 
-  const mostraVistoria = modo === "completo" || modo === "vistorias";
-  const mostraArt = modo === "completo" || modo === "art";
-
   return (
     <Card icon={LayoutGrid} titulo="Indicadores gerais">
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 20 }}>
-        {mostraVistoria && (
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>
-              <ClipboardCheck size={14} /> Vistorias
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <KpiCard label="Registradas" valor={totalRegistros} Icon={Users} />
-              <KpiCard label="Concluídas" valor={concluidas} cor="#2E7D32" Icon={ClipboardCheck} />
-            </div>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>
+            <ClipboardCheck size={14} /> Vistorias
           </div>
-        )}
-        {mostraArt && (
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>
-              <FileText size={14} /> ART Documentações
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
-              <KpiCard label="Pedidos" valor={clientesArt.length} cor="#2C75B5" Icon={FileText} />
-              <KpiCard label="Elaborando" valor={artElaborando} cor="#B26A00" Icon={FileText} />
-              <KpiCard label="Prontas" valor={artProntas} cor="#2E7D32" Icon={ClipboardCheck} />
-            </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <KpiCard label="Registradas" valor={totalRegistros} Icon={Users} />
+            <KpiCard label="Concluídas" valor={concluidas} cor="#2E7D32" Icon={ClipboardCheck} />
           </div>
-        )}
+        </div>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>
+            <FileText size={14} /> ART Documentações
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+            <KpiCard label="Pedidos" valor={clientesArt.length} cor="#2C75B5" Icon={FileText} />
+            <KpiCard label="Elaborando" valor={artElaborando} cor="#B26A00" Icon={FileText} />
+            <KpiCard label="Prontas" valor={artProntas} cor="#2E7D32" Icon={ClipboardCheck} />
+          </div>
+        </div>
       </div>
     </Card>
   );
-}
-function FaixaIndicadoresGerais({ docs, clientes = [], modo = "completo", style }) {
-  return <div style={style}><CardIndicadoresGerais docs={docs} clientes={clientes} modo={modo} /></div>;
 }
 
 /* ---- Gerência · Visão geral ---- */
@@ -12409,7 +12452,7 @@ function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEm
       <CardPadronizarEmpreendimentos clientes={clientes} empreendimentosRef={empreendimentosRef}
         padronizar={padronizarEmpreendimento} excluirCliente={excluirCliente} notify={notify} />
 
-      <CardIndicadoresGerais docs={docs} clientes={clientes} />
+      <CardIndicadoresGerais clientes={clientes} />
 
       <CardCadastrosClientes clientes={clientes} />
 
@@ -17217,6 +17260,31 @@ function concluidoNaPlanilha(bruto) {
   return !/cancelad|nao realizad|nao teve|desistiu|em processo|em andamento|pendente|agendad|remarcad|aguardando/.test(t);
 }
 
+/* Importar base: os PDFs dos TRTs (importar-trt.jsx) ou a planilha de antes do sistema. */
+function AbaImportarBase({ token, recarregarBase, ...planilha }) {
+  const [oQue, setOQue] = useState("trts");
+  return (
+    <div style={{ display: "grid", gap: 16 }}>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {[["trts", "PDFs de TRT", FileText], ["planilha", "Planilha", FileSpreadsheet]].map(([chave, rotulo, Icon]) => (
+          <button key={chave} onClick={() => setOQue(chave)} aria-pressed={oQue === chave}
+            style={{
+              display: "flex", alignItems: "center", gap: 7,
+              background: oQue === chave ? "#EAF2FB" : "#fff",
+              border: `1.5px solid ${oQue === chave ? AZUL_MEDIO : CINZA_BORDA}`,
+              color: AZUL_MARINHO, borderRadius: 10, padding: "9px 14px", fontSize: 13.5, fontWeight: 600, cursor: "pointer",
+            }}>
+            <Icon size={15} /> {rotulo}
+          </button>
+        ))}
+      </div>
+      {oQue === "trts"
+        ? <ImportarTrts token={token} apiFetch={apiFetch} notify={planilha.notify} empreendimentosRef={planilha.empreendimentosRef} aoMudarBase={recarregarBase} />
+        : <AbaGerenciaImportacao {...planilha} />}
+    </div>
+  );
+}
+
 function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef = [], importarClientesHistorico, notify }) {
   const [tipo, setTipo] = useState("vistoria"); // uma planilha de cada vez, e a tela diz qual
   const [texto, setTexto] = useState("");
@@ -17857,7 +17925,7 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   );
 }
 
-function AbaGerencia({ sub = "visao-geral", fin, token, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
+function AbaGerencia({ sub = "visao-geral", fin, token, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
   if (sub === "painel") {
     return <AbaGerenciaPainelEstrategico clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
       avaliacoes={avaliacoes} prospeccao={prospeccao} prospeccaoParceiros={prospeccaoParceiros}
@@ -17870,7 +17938,7 @@ function AbaGerencia({ sub = "visao-geral", fin, token, perfil, usuarioAtual, de
     return <AbaGerenciaIndicadores clientes={clientes} docs={docs} precos={precos} carregando={carregando} token={token} aoAbrirFnHome={aoAbrirFnHome} />;
   }
   if (sub === "importacao") {
-    return <AbaGerenciaImportacao clientes={clientes} precos={precos} empreendimentosRef={empreendimentosRef}
+    return <AbaImportarBase token={token} recarregarBase={recarregarBase} clientes={clientes} precos={precos} empreendimentosRef={empreendimentosRef}
       importarClientesHistorico={importarClientesHistorico} notify={notify} />;
   }
   if (sub === "acompanhamento") {
