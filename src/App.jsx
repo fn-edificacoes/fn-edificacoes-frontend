@@ -18,6 +18,7 @@ import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasA
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
 import IndicadorDocumentacao, { lerPedidos, usePedidosFiltrados, PrazoDoPedido } from "./indicador-documentacao.jsx";
+import AbaLaudosPrazos from "./laudos-prazos.jsx";
 import {
   FileText, Plus, Trash2, Camera, X, Printer, Save, FolderOpen,
   Building2, User, ClipboardList, ChevronDown, ChevronRight, ChevronLeft, Check,
@@ -2631,6 +2632,9 @@ export default function App() {
 const GERENCIA_MENU_LATERAL = [
   { titulo: "Vistoria", itens: [
     { aba: "laudos", label: "Laudos", Icon: FileText },
+    /* Todo laudo pendente depois da vistoria, de todos os técnicos, com prazo e de quem foram os
+       dias (src/laudos-prazos.jsx). */
+    { aba: "gerencia", sub: "laudos-prazos", label: "Prazos dos laudos", Icon: Clock },
     { aba: "gerencia", sub: "patologias", label: "Banco de patologias", Icon: AlertTriangle },
   ] },
   { titulo: "Documentação", itens: [
@@ -17992,6 +17996,9 @@ function AbaGerencia({ sub = "visao-geral", fin, token, perfil, usuarioAtual, de
     return <CardBancoPatologias patologias={patologiasBanco} carregando={patologiasBancoCarregando}
       onCriar={criarPatologia} onAtualizar={atualizarPatologia} onExcluir={excluirPatologia}
       onImportar={importarPatologiasEstaticas} notify={notify} />;
+  }
+  if (sub === "laudos-prazos") {
+    return <AbaLaudosPrazos token={token} apiFetch={apiFetch} notify={notify} />;
   }
   if (sub === "construtoras") {
     return <AbaConstrutoras token={token} apiFetch={apiFetch} notify={notify} perfil={perfil} />;
