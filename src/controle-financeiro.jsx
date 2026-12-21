@@ -85,6 +85,104 @@ const ROTULO_ETAPA = {
   "Em vistoria": "Em vistoria",
 };
 
+/* Pessoas (pré-cadastro em diante) e ARTs agrupadas por empreendimento. Função solta porque a
+   Visão geral da Gerência mostra os mesmos números (CardArtsVistoriaGerencia) e a conta tem de ser
+   uma só. */
+function agruparArts({ clientes, arts, chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado, aPartirDe }) {
+  const artDoCliente = {};
+  arts.forEach((a) => a.pessoas.forEach((p) => { artDoCliente[p.clienteId] = a; }));
+  const mapa = {};
+  const grupo = (nome) => {
+    const chave = chaveEmpreendimento(nome || "(sem empreendimento)");
+    return (mapa[chave] ||= { chave, nomes: {}, pessoas: [], arts: [] });
+  };
+  clientes.forEach((c) => {
+    if (!ehVistoria(c) || c.status === "Cancelado" || c.status === "Cancelamento solicitado" || c.origem === "importacao") return;
+    const g = grupo(c.empreendimento);
+    const grafia = (c.empreendimento || "").trim() || "(sem empreendimento)";
+    g.nomes[grafia] = (g.nomes[grafia] || 0) + 1;
+    const data = dataDoAtendimento(c) || "";
+    const art = artDoCliente[c.id] || null;
+    g.pessoas.push({ c, data, art, feita: jaVistoriado(c) });
+  });
+  arts.forEach((a) => {
+    const g = grupo(a.empreendimento);
+    g.nomes[a.empreendimento] = (g.nomes[a.empreendimento] || 0) + 1;
+    g.arts.push(a);
+  });
+  return Object.values(mapa).map((g) => {
+    const nome = Object.entries(g.nomes).sort((a, b) => b[1] - a[1])[0]?.[0] || g.chave;
+    /* Sem ART e dentro do recorte: sem data (pré-cadastro ainda sem dia marcado) sempre entra. */
+    const semArt = g.pessoas.filter((p) => !p.art && (!p.data || p.data >= aPartirDe))
+      .sort((a, b) => (a.data || "9999").localeCompare(b.data || "9999") || a.c.nome.localeCompare(b.c.nome, "pt-BR"));
+    const comArt = g.pessoas.filter((p) => p.art);
+    const feitasSemArt = semArt.filter((p) => p.feita).length;
+    const vigentes = g.arts.filter((a) => a.tipo !== "individual" && a.validaAte >= hoje() && a.pessoas.length < a.capacidade);
+    return { ...g, nome, semArt, comArt, feitasSemArt, vigentes };
+  }).sort((a, b) => b.feitasSemArt - a.feitasSemArt || b.semArt.length - a.semArt.length || a.nome.localeCompare(b.nome, "pt-BR"));
+}
+
+/* Os cinco números do topo. "Economia vs. individual" é conta de dinheiro da empresa: o Atendimento
+   não vê (pedido da Gerência, 20/12/2026). */
+function IndicadoresArts({ arts, grupos, config, aPartirDe, mostrarEconomia }) {
+  const mesAtual = hoje().slice(0, 7);
+  const artsDoMes = arts.filter((a) => a.emitidaEm.slice(0, 7) === mesAtual);
+  const individuaisDoMes = artsDoMes.filter((a) => a.tipo === "individual").length;
+  const cobertas = arts.reduce((s, a) => s + a.pessoas.length, 0);
+  const totalSemArt = grupos.reduce((s, g) => s + g.semArt.length, 0);
+  const totalFeitasSemArt = grupos.reduce((s, g) => s + g.feitasSemArt, 0);
+  /* O que a ART múltipla poupou: cada pessoa coberta custaria uma ART individual. A individual
+     não poupa nada (é uma por pessoa), então fica fora da conta. */
+  const coletivas = arts.filter((a) => a.tipo !== "individual");
+  const cobertasColetivas = coletivas.reduce((s, a) => s + a.pessoas.length, 0);
+  const economia = Math.max(0, cobertasColetivas * config.artValor - coletivas.length * config.artValor);
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 14 }}>
+      <Kpi rotulo="ARTs emitidas no mês" valor={artsDoMes.length}
+        apoio={`${brl(artsDoMes.reduce((s, a) => s + a.valor, 0))}${individuaisDoMes ? ` · ${individuaisDoMes} individual(is)` : ""} · ${arts.length} no total`} />
+      <Kpi rotulo="Pessoas cobertas" valor={cobertas} apoio="em todas as ARTs" cor={VERDE} />
+      <Kpi rotulo="Sem ART" valor={totalSemArt} apoio={`vistorias desde ${dataBr(aPartirDe)}`} cor={totalSemArt ? AMBAR : VERDE} />
+      <Kpi rotulo="Vistoria feita sem ART" valor={totalFeitasSemArt} apoio="precisam entrar numa ART" cor={totalFeitasSemArt ? VERMELHO : VERDE} />
+      {mostrarEconomia && (
+        <Kpi rotulo="Economia vs. individual" valor={brl(economia)} apoio={`${cobertasColetivas} pessoas em ${coletivas.length} ART(s) coletiva(s)`} cor={VERDE} />
+      )}
+    </div>
+  );
+}
+
+/* Gerência › Visão geral: os mesmos números da aba ARTs de vistoria, sem a lista. O recorte "a partir
+   de" é o mesmo que a Gerência deixou escolhido naquela aba (fica guardado no navegador). */
+export function CardArtsVistoriaGerencia({ token, apiFetch, clientes = [], chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado, aoAbrir }) {
+  const [arts, setArts] = useState([]);
+  const [config, setConfig] = useState({ artValor: 69, artCapacidade: 50, artValidadeDias: 30 });
+  const [carregando, setCarregando] = useState(true);
+  const [falhou, setFalhou] = useState(false);
+  const aPartirDe = lerPreferencia("fn_arts_a_partir_de", hoje());
+  const carregar = async () => {
+    setCarregando(true); setFalhou(false);
+    try {
+      const r = await apiFetch("/api/arts-vistoria", { token });
+      setArts(r.arts || []);
+      if (r.config) setConfig(r.config);
+    } catch { setFalhou(true); }
+    setCarregando(false);
+  };
+  useEffect(() => { carregar(); }, []);
+  const grupos = useMemo(() => agruparArts({ clientes, arts, chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado, aPartirDe }),
+    [clientes, arts, aPartirDe]);
+  return (
+    <Caixa icon={FileCheck} titulo="ARTs de vistoria"
+      acoes={<>
+        <button style={btnLeve} onClick={carregar}><RefreshCcw size={14} className={carregando ? "spin" : ""} /> Atualizar</button>
+        {aoAbrir && <button style={btnLeve} onClick={aoAbrir}>Abrir ARTs de vistoria</button>}
+      </>}>
+      {falhou ? <Aviso tom="atencao">Não foi possível carregar as ARTs de vistoria agora.</Aviso>
+        : carregando && arts.length === 0 ? <p style={{ fontSize: 13, color: "#8593a8", margin: 0 }}>Carregando…</p>
+        : <IndicadoresArts arts={arts} grupos={grupos} config={config} aPartirDe={aPartirDe} mostrarEconomia />}
+    </Caixa>
+  );
+}
+
 export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = [], chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado }) {
   const [arts, setArts] = useState([]);
   const [config, setConfig] = useState({ artValor: 69, artCapacidade: 50, artValidadeDias: 30 });
@@ -108,60 +206,14 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
   useEffect(() => { carregar(); }, []);
   useEffect(() => { gravarPreferencia("fn_arts_a_partir_de", aPartirDe); }, [aPartirDe]);
 
-  const artDoCliente = useMemo(() => {
-    const m = {};
-    arts.forEach((a) => a.pessoas.forEach((p) => { m[p.clienteId] = a; }));
-    return m;
-  }, [arts]);
   const clientePorId = useMemo(() => Object.fromEntries(clientes.map((c) => [c.id, c])), [clientes]);
 
   /* Agrupa por empreendimento: as pessoas (pré-cadastro em diante) e as ARTs emitidas. */
-  const grupos = useMemo(() => {
-    const mapa = {};
-    const grupo = (nome) => {
-      const chave = chaveEmpreendimento(nome || "(sem empreendimento)");
-      return (mapa[chave] ||= { chave, nomes: {}, pessoas: [], arts: [] });
-    };
-    clientes.forEach((c) => {
-      if (!ehVistoria(c) || c.status === "Cancelado" || c.status === "Cancelamento solicitado" || c.origem === "importacao") return;
-      const g = grupo(c.empreendimento);
-      const grafia = (c.empreendimento || "").trim() || "(sem empreendimento)";
-      g.nomes[grafia] = (g.nomes[grafia] || 0) + 1;
-      const data = dataDoAtendimento(c) || "";
-      const art = artDoCliente[c.id] || null;
-      g.pessoas.push({ c, data, art, feita: jaVistoriado(c) });
-    });
-    arts.forEach((a) => {
-      const g = grupo(a.empreendimento);
-      g.nomes[a.empreendimento] = (g.nomes[a.empreendimento] || 0) + 1;
-      g.arts.push(a);
-    });
-    return Object.values(mapa).map((g) => {
-      const nome = Object.entries(g.nomes).sort((a, b) => b[1] - a[1])[0]?.[0] || g.chave;
-      /* Sem ART e dentro do recorte: sem data (pré-cadastro ainda sem dia marcado) sempre entra. */
-      const semArt = g.pessoas.filter((p) => !p.art && (!p.data || p.data >= aPartirDe))
-        .sort((a, b) => (a.data || "9999").localeCompare(b.data || "9999") || a.c.nome.localeCompare(b.c.nome, "pt-BR"));
-      const comArt = g.pessoas.filter((p) => p.art);
-      const feitasSemArt = semArt.filter((p) => p.feita).length;
-      const vigentes = g.arts.filter((a) => a.tipo !== "individual" && a.validaAte >= hoje() && a.pessoas.length < a.capacidade);
-      return { ...g, nome, semArt, comArt, feitasSemArt, vigentes };
-    }).sort((a, b) => b.feitasSemArt - a.feitasSemArt || b.semArt.length - a.semArt.length || a.nome.localeCompare(b.nome, "pt-BR"));
-  }, [clientes, arts, artDoCliente, aPartirDe]);
+  const grupos = useMemo(() => agruparArts({ clientes, arts, chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado, aPartirDe }),
+    [clientes, arts, aPartirDe]);
 
   const termo = busca.trim().toLowerCase();
   const visiveis = grupos.filter((g) => (!soPendentes || g.semArt.length > 0) && (!termo || g.nome.toLowerCase().includes(termo)));
-
-  const mesAtual = hoje().slice(0, 7);
-  const artsDoMes = arts.filter((a) => a.emitidaEm.slice(0, 7) === mesAtual);
-  const individuaisDoMes = artsDoMes.filter((a) => a.tipo === "individual").length;
-  const cobertas = arts.reduce((s, a) => s + a.pessoas.length, 0);
-  const totalSemArt = grupos.reduce((s, g) => s + g.semArt.length, 0);
-  const totalFeitasSemArt = grupos.reduce((s, g) => s + g.feitasSemArt, 0);
-  /* O que a ART múltipla poupou: cada pessoa coberta custaria uma ART individual. A individual
-     não poupa nada (é uma por pessoa), então fica fora da conta. */
-  const coletivas = arts.filter((a) => a.tipo !== "individual");
-  const cobertasColetivas = coletivas.reduce((s, a) => s + a.pessoas.length, 0);
-  const economia = Math.max(0, cobertasColetivas * config.artValor - coletivas.length * config.artValor);
 
   /* A individual chega em lote (uma ART por pessoa marcada): aceita uma ou várias. */
   const trocarArt = (novas) => setArts((atual) => {
@@ -183,14 +235,7 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
           Quando a construtora exige o documento <strong>individual</strong>, marque a pessoa e use <strong>ART individual</strong>: cada uma
           ganha a sua, também por {brl(config.artValor)}. Cada ART emitida já entra sozinha como despesa no Financeiro.
         </p>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 14 }}>
-          <Kpi rotulo="ARTs emitidas no mês" valor={artsDoMes.length}
-            apoio={`${brl(artsDoMes.reduce((s, a) => s + a.valor, 0))}${individuaisDoMes ? ` · ${individuaisDoMes} individual(is)` : ""} · ${arts.length} no total`} />
-          <Kpi rotulo="Pessoas cobertas" valor={cobertas} apoio="em todas as ARTs" cor={VERDE} />
-          <Kpi rotulo="Sem ART" valor={totalSemArt} apoio={`vistorias desde ${dataBr(aPartirDe)}`} cor={totalSemArt ? AMBAR : VERDE} />
-          <Kpi rotulo="Vistoria feita sem ART" valor={totalFeitasSemArt} apoio="precisam entrar numa ART" cor={totalFeitasSemArt ? VERMELHO : VERDE} />
-          <Kpi rotulo="Economia vs. individual" valor={brl(economia)} apoio={`${cobertasColetivas} pessoas em ${coletivas.length} ART(s) coletiva(s)`} cor={VERDE} />
-        </div>
+        <IndicadoresArts arts={arts} grupos={grupos} config={config} aPartirDe={aPartirDe} mostrarEconomia={perfil !== "atendimento"} />
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div style={{ display: "grid", gap: 4, flex: 1, minWidth: 200 }}>
             <label style={lab}>Empreendimento</label>
