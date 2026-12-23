@@ -112,6 +112,8 @@ src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me)
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/indicador-documentacao.jsx Documentação › TRTs de reforma: o que falta fazer, entregas por mês, tempo e a receber
+src/indicador-vistorias.jsx Gerência › Indicadores: vistorias por mês/semana/dia, por vistoriador e por empreendimento
+src/indicadores-resumo.jsx  Gerência › Indicadores: "Como a FN está agora" e "Ritmo das vistorias"
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
 src/laudos-prazos.jsx       Gerência › Vistoria › Prazos dos laudos: todo laudo pendente pós-vistoria, por técnico
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
@@ -446,6 +448,20 @@ extrato conferir. O sistema não escolhe a conta nem desvia link: os links saem 
   falhar) com quem está sem comprovante (entra em "Precisa de conferência"), a planilha com as colunas
   **Conta de recebimento** e **Comprovante**, e **Comprovantes do mês (.zip)**, uma pasta por conta.
 - Configurações Fiscais › `CardContasRecebimento`: cadastrar conta e desativar/reativar (a PJ é fixa).
+
+## Gerência › Indicadores
+
+Todos os indicadores numa tela só (pedido da Gerência, 22/12/2026), em `AbaGerenciaIndicadores`:
+como a FN está agora (não muda com o período), filtro de período, vistorias em gráficos, ritmo,
+serviços e dinheiro, FN Home, empreendimentos e os blocos do Painel estratégico que não repetem o
+que já apareceu (`dentroDosIndicadores`). O Painel estratégico continua no menu, completo.
+
+- Vistoria conta quando está **feita** (tem laudo, ou é da base antiga) ou **agendada**; pedido na fila
+  de espera fica fora dos gráficos. A regra é `paraGrafico`; "Atendimentos", em Serviços e dinheiro,
+  inclui a fila, e por isso é maior.
+- Os gráficos se filtram entre si, e cada um ignora o próprio filtro (senão não há com o que comparar).
+- Data a mais de `MESES_DATA_DISTANTE` meses conta no total e não entra no gráfico do tempo.
+- A espera até a vistoria ignora a base antiga: o "criado em" dela é o dia da importação.
 
 ## Empreendimentos do cadastro público
 
