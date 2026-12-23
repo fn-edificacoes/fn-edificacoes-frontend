@@ -17,6 +17,8 @@ import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
+import IndicadorVistorias from "./indicador-vistorias.jsx";
+import { AgoraNaFn, RitmoDasVistorias } from "./indicadores-resumo.jsx";
 import IndicadorDocumentacao, { lerPedidos, usePedidosFiltrados, PrazoDoPedido } from "./indicador-documentacao.jsx";
 import AbaLaudosPrazos from "./laudos-prazos.jsx";
 import {
@@ -4411,7 +4413,7 @@ function AppInterno({ session, onLogout }) {
             recarregarClientes={carregarClientes} />
         )}
         {abaTop === "gerencia" && !String(abaGerencia).startsWith("fin-") && (
-          <AbaGerencia sub={abaGerencia} fin={fin} usuarioAtual={session.usuario} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
+          <AbaGerencia sub={abaGerencia} fin={fin} clientesProntos={clientesJaCarregados.current} usuarioAtual={session.usuario} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
             aoAbrirFnHome={() => setAbaGerencia("fn-home-financeiro")}
             aoAbrirFolha={() => setAbaGerencia("fin-folha")}
             importarClientesHistorico={importarClientesHistorico} recarregarBase={recarregarBase}
@@ -9714,7 +9716,8 @@ function resumirAtendimentos(lista, docs, precoPorChave, periodo) {
 function FiltroPeriodo({ periodo, aoMudar, anos = [] }) {
   const hoje = new Date();
   const anosLista = anos.length ? anos : [hoje.getFullYear()];
-  const ano = periodo.ano ?? anosLista[0];
+  /* Começa no ano de hoje, e não no maior da lista: uma data digitada como 2062 abria a tela lá. */
+  const ano = periodo.ano ?? (anosLista.includes(hoje.getFullYear()) ? hoje.getFullYear() : anosLista[0]);
 
   const trocarGranularidade = (g) => {
     if (g === "tudo") { aoMudar(PERIODO_TUDO); return; }
@@ -12053,6 +12056,9 @@ function AbaGerenciaPainelEstrategico({
   clientes = [], docs = [], usuarios = [], precos = [], avaliacoes = [], prospeccao = [], prospeccaoParceiros = [],
   parceiros = [], vales = [], painel, painelCarregando, carregarPainel,
   patologias, patologiasCarregando, patologiasIndisponivel, recarregarPatologias,
+  /* Dentro de Indicadores: sem os três blocos que aquela tela já mostra (resumo, carteira e
+     financeiro). Número repetido com outro recorte ao lado parece erro de conta. */
+  dentroDosIndicadores = false,
 }) {
   const total = clientes.length;
   const atendidos = clientes.filter((c) => c.atendido).length;
@@ -12171,7 +12177,7 @@ function AbaGerenciaPainelEstrategico({
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      <Card icon={BarChart3} titulo="Onde a operação está">
+      {!dentroDosIndicadores && <Card icon={BarChart3} titulo="Onde a operação está">
         <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
           Tudo desta tela sai do que está gravado no sistema, no momento em que ela é aberta. Onde o
           sistema não guarda o dado (meta, previsão de receita, NPS), o número não aparece — e o que é
@@ -12186,12 +12192,12 @@ function AbaGerenciaPainelEstrategico({
           <KpiCard label="Faturado (realizado)" valor={fmtReal(receitaTotal)} Icon={DollarSign} />
           <KpiCard label="Vistorias em aberto" valor={emAberto.length} cor="#B26A00" Icon={CalendarDays} />
         </div>
-      </Card>
+      </Card>}
 
       <div style={duasColunas}>
-        <Card icon={ClipboardList} titulo="Funil do atendimento">
+        <Card icon={ClipboardList} titulo="Caminho do cliente: do cadastro ao laudo">
           <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
-            Do cadastro que chega pelo portal até o laudo no e-mail do cliente.
+            Quantos clientes chegaram a cada etapa, do cadastro até o laudo no e-mail.
           </p>
           <ListaRanking itens={funil} />
           {cancelados > 0 && (
@@ -12201,14 +12207,14 @@ function AbaGerenciaPainelEstrategico({
           )}
         </Card>
 
-        <Card icon={CalendarDays} titulo="Tempo de ciclo">
+        <Card icon={CalendarDays} titulo="Quanto tempo leva o laudo">
           {painelCarregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
           {!painelCarregando && !t && <p style={{ color: "#8593a8", fontSize: 13.5 }}>Sem laudo aprovado ainda — não há tempo médio para mostrar.</p>}
           {t && (
             <>
               <div style={{ ...bloco, marginBottom: 12 }}>
-                <KpiCard label="Vistoria → laudo aprovado" valor={`${(t.diasVistoriaAteAprovacao ?? 0).toLocaleString("pt-BR")} d`} Icon={CalendarDays} />
-                <KpiCard label="Envio → aprovação" valor={`${(t.diasEnvioAteAprovacao ?? 0).toLocaleString("pt-BR")} d`} cor="#2E7D32" Icon={Check} />
+                <KpiCard label="Da vistoria ao laudo aprovado" valor={`${(t.diasVistoriaAteAprovacao ?? 0).toLocaleString("pt-BR")} dia(s)`} Icon={CalendarDays} />
+                <KpiCard label="Do envio à aprovação" valor={`${(t.diasEnvioAteAprovacao ?? 0).toLocaleString("pt-BR")} dia(s)`} cor="#2E7D32" Icon={Check} />
                 <KpiCard label="Na fila da Gerência" valor={(ind?.aguardandoAnalise || 0) + (ind?.emAnalise || 0) + (ind?.reenviadas || 0)} cor="#B26A00" Icon={ClipboardList} />
                 <KpiCard label="Devolvidos para correção" valor={ind?.devolvidas || 0} cor={ind?.devolvidas ? "#C62828" : "#65758b"} Icon={Undo2} />
               </div>
@@ -12221,7 +12227,7 @@ function AbaGerenciaPainelEstrategico({
         </Card>
       </div>
 
-      <Card icon={Building2} titulo="Carteira por empreendimento">
+      {!dentroDosIndicadores && <Card icon={Building2} titulo="Carteira por empreendimento">
         <div style={{ ...bloco, marginBottom: 14 }}>
           <KpiCard label="Empreendimentos com cliente" valor={listaCarteira.length} Icon={Building2} />
           <KpiCard label="Grafias diferentes no cadastro" valor={grafias} cor={grafias > listaCarteira.length ? "#B26A00" : "#65758b"} Icon={AlertTriangle} />
@@ -12268,10 +12274,10 @@ function AbaGerenciaPainelEstrategico({
             </tbody>
           </table>
         </div>
-      </Card>
+      </Card>}
 
       <div style={duasColunas}>
-        <Card icon={DollarSign} titulo="Financeiro">
+        {!dentroDosIndicadores && <Card icon={DollarSign} titulo="Financeiro">
           <div style={{ ...bloco, marginBottom: 12 }}>
             <KpiCard label="Faturado (serviços realizados)" valor={fmtReal(receitaTotal)} Icon={DollarSign} />
             <KpiCard label="Ticket médio — vistoria" valor={fmtReal(ticketVistoria)} cor={AZUL_MEDIO} Icon={ClipboardCheck}
@@ -12294,7 +12300,7 @@ function AbaGerenciaPainelEstrategico({
               "Pago". Confira e acerte em Financeiro › Conferência de pagamentos — o Financeiro lê o cadastro.
             </p>
           )}
-        </Card>
+        </Card>}
 
         <Card icon={Users} titulo="Equipe em campo">
           {equipe.length === 0 && <p style={{ color: "#8593a8", fontSize: 13.5 }}>Nenhum vistoriador cadastrado.</p>}
@@ -12408,7 +12414,7 @@ function AbaGerenciaPainelEstrategico({
           <div style={{ ...bloco, marginBottom: 14 }}>
             <KpiCard label="Empreendimentos mapeados" valor={prospeccao.length} Icon={Building2} />
             <KpiCard label="Prioridade imediata" valor={prospeccao.filter((x) => x.prioridade === "Imediata").length} cor="#C62828" Icon={AlertTriangle} />
-            <KpiCard label="Empresas no pipeline" valor={prospeccaoParceiros.length} cor={AZUL_MEDIO} Icon={Handshake} />
+            <KpiCard label="Empresas em negociação" valor={prospeccaoParceiros.length} cor={AZUL_MEDIO} Icon={Handshake} />
             <KpiCard label="Vales emitidos" valor={vales.length} Icon={ShoppingCart}
               percentual={vales.length ? `${valesUsados} usados` : null} />
           </div>
@@ -12435,7 +12441,7 @@ function AbaGerenciaPainelEstrategico({
       </div>
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-        <button className="btn-ghost" style={{ width: "auto", padding: "7px 12px" }}
+        <button className="btn-ghost" style={{ width: "auto", padding: "7px 12px", color: AZUL_MARINHO, background: CINZA_CLARO }}
           onClick={() => { carregarPainel && carregarPainel(); recarregarPatologias && recarregarPatologias(); }}>
           <RefreshCcw size={14} className={painelCarregando || patologiasCarregando ? "spin" : ""} /> Atualizar indicadores
         </button>
@@ -16879,11 +16885,12 @@ function AbaGerenciaReformas({ usuarioAtual, perfil, token }) {
 
 /* ============================================================
    GERÊNCIA · INDICADORES
-   Os mesmos números que a Visão geral já mostrava, agora separados nos três eixos que antes
-   ficavam somados num total só: histórico importado × operação de hoje, vistoria × ART/TRT, e
-   por empreendimento/construtora. O recorte de período (mês, trimestre, ano) vale para os três.
+   Todos os indicadores num lugar só (pedido da Gerência, 22/12/2026). De cima para baixo: como a FN
+   está agora, o filtro de período, vistorias em gráficos, ritmo, dinheiro, FN Home, empreendimentos
+   e, por fim, os blocos do Painel estratégico que não repetem o que já apareceu ("children").
+   O recorte de período (mês, trimestre, ano) e a origem valem do filtro até os empreendimentos.
    ============================================================ */
-function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carregando, token, aoAbrirFnHome }) {
+function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuarios = [], avaliacoes = [], laudosPendentes = [], carregando, clientesProntos, token, aoAbrirFnHome, children }) {
   const [periodo, setPeriodo] = useState(PERIODO_TUDO);
   const [origem, setOrigem] = useState("tudo"); // "tudo" | "historico" | "atual"
   const [buscaObra, setBuscaObra] = useState("");
@@ -16931,6 +16938,51 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carrega
     () => daOrigem.filter((c) => !partesDaData(dataDeReferencia(c, docs))).length,
     [daOrigem, docs],
   );
+
+  /* As vistorias como os gráficos leem. Feita = já tem laudo (ou é da base antiga); agendada = o
+     Atendimento marcou. Pedido na fila e cancelamento pedido não são vistoria: ficam de fora. */
+  const paraGrafico = useMemo(() => {
+    const nomes = new Map(usuarios.map((u) => [String(u.id), rotuloTecnico(u)]));
+    return ativos.filter(ehTrabalhoDeVistoria).flatMap((c) => {
+      const antiga = ehHistorico(c);
+      const etapa = etapaVistoriaCliente(c, docs);
+      const situacao = antiga || etapa === "Vistoriado" ? "feita"
+        : etapa === "Vistoria agendada" || etapa === "Em vistoria" ? "agendada" : null;
+      if (!situacao) return [];
+      const doc = docDoCliente(c, docs);
+      const idTecnico = String(doc?.vistoriadorId || c.vistoriadorId || "");
+      const tecnico = !idTecnico ? (antiga ? "base-antiga" : "sem-tecnico") : nomes.has(idTecnico) ? idTecnico : "fora-da-equipe";
+      const obraNome = (c.empreendimento || "").trim() || "(sem empreendimento)";
+      return [{
+        id: c.id, dia: dataDeReferencia(c, docs).slice(0, 10), hora: c.horarioDesejado, situacao, antiga,
+        pedidoEm: diaLocalDe(c.criadoEm), revistoria: ehRevistoria(c), tecnico,
+        tecnicoNome: nomes.get(tecnico) || { "base-antiga": "Base antiga (sem técnico)", "sem-tecnico": "Sem técnico definido" }[tecnico] || "Técnico que saiu da equipe",
+        obra: normalizarChaveEmpreendimento(obraNome), obraNome,
+      }];
+    });
+  }, [ativos, docs, usuarios]);
+  const naOrigem = (antiga) => origem === "tudo" || (origem === "historico") === antiga;
+  const graficoDoPeriodo = useMemo(
+    () => paraGrafico.filter((v) => naOrigem(v.antiga) && dentroDoPeriodo(v.dia, periodo)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [paraGrafico, origem, periodo],
+  );
+  const vistoriasAntes = anterior ? paraGrafico.filter((v) => naOrigem(v.antiga) && dentroDoPeriodo(v.dia, anterior)).length : null;
+  const naFila = useMemo(() => ativos.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && etapaVistoriaCliente(c, docs) === "Solicitação de vistoria"), [ativos, docs]);
+  const filaDoPeriodo = origem === "historico" ? 0 : naFila.filter((c) => dentroDoPeriodo(dataDeReferencia(c, docs), periodo)).length;
+  const chegadasNaFila = useMemo(() => naFila.map((c) => diaLocalDe(c.criadoEm)), [naFila]);
+  /* Cancelamento se mede sobre o que foi pedido, e "ativos" já vem sem os cancelados. A base antiga
+     só trouxe serviço prestado: entraria só no total e faria a taxa parecer menor. */
+  const pedidosDoPeriodo = clientes.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && origem !== "historico" && dentroDoPeriodo(dataDeReferencia(c, docs), periodo));
+  const aReceberTotal = useMemo(() => resumirAtendimentos(ativos, docs, precoPorChave, PERIODO_TUDO).aReceber, [ativos, docs, precoPorChave]);
+  const agora = new Date();
+  const hojeISO = paraChaveISO(agora);
+  const limiteFuturo = paraChaveISO(new Date(agora.getFullYear(), agora.getMonth() + MESES_DATA_DISTANTE, agora.getDate()));
+  /* Só a primeira carga esconde os números: a lista se atualiza sozinha, e piscar "…" a cada volta
+     pareceria defeito. */
+  const jaCarregou = useRef(false);
+  if (clientesProntos && !carregando) jaCarregou.current = true;
+  const pronto = jaCarregou.current;
 
   const carteira = useMemo(() => {
     const mapa = {};
@@ -16993,13 +17045,13 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carrega
         <KpiPeriodo label={rotuloConcluido} valor={resumo.concluidos} anterior={resumoAntes?.concluidos} cor="#2E7D32" Icon={Check}
           apoio={fmtPct(resumo.concluidos, resumo.qtd) + " do período"} />
         <KpiPeriodo label="Faturado (realizado ou pago)" valor={resumo.faturado} anterior={resumoAntes?.faturado} formatar={fmtReal} cor={AZUL_MARINHO} Icon={DollarSign}
-          apoio={`${resumo.realizados} realizado(s) · ticket médio ${fmtReal(resumo.ticket)}`} />
+          apoio={`${resumo.realizados} serviço(s) feito(s) · média de ${fmtReal(resumo.ticket)} cada`} />
         <KpiPeriodo label="Recebido" valor={resumo.recebido} anterior={resumoAntes?.recebido} formatar={fmtReal} cor="#2E7D32" Icon={Percent}
-          apoio={fmtPct(resumo.recebido, resumo.faturado) + " do faturado"} />
+          apoio={"já entrou: " + fmtPct(resumo.recebido, resumo.faturado) + " do faturado"} />
         <KpiPeriodo label="A receber" valor={resumo.aReceber} anterior={resumoAntes?.aReceber} formatar={fmtReal} cor="#B26A00" Icon={Clock}
-          apoio="faturado e ainda não quitado" />
+          apoio="serviço feito que o cliente ainda não pagou" />
         <KpiPeriodo label="Previsto" valor={resumo.previsto} anterior={resumoAntes?.previsto} formatar={fmtReal} cor="#65758b" Icon={CalendarDays}
-          apoio="agendado, ainda não realizado nem pago" />
+          apoio="pedido ou agendado, ainda não feito nem pago" />
       </div>
       {(resumo.semValorLancado > 0 || resumo.divergentes > 0) && (
         <div style={{ marginTop: 10, background: "#FFF4E0", color: "#8a5300", padding: "8px 11px", borderRadius: 8, fontSize: 12.5, display: "grid", gap: 3 }}>
@@ -17012,10 +17064,12 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carrega
 
   return (
     <>
-      <Card icon={PieChart} titulo="Indicadores por período">
+      <AgoraNaFn vistorias={paraGrafico} fila={chegadasNaFila} hoje={hojeISO} laudosParaAprovar={laudosPendentes.length}
+        aReceber={aReceberTotal.toLocaleString("pt-BR", { style: "currency", currency: "BRL", maximumFractionDigits: 0 })} avaliacoes={avaliacoes} pronto={pronto} />
+
+      <Card icon={Filter} titulo="Escolha o período">
         <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-          Vistoria e ART/TRT contados separadamente, com o histórico importado apartado da operação
-          de hoje. Escolha o recorte e todos os blocos abaixo passam a falar do mesmo período.
+          Mês, trimestre ou ano: os quadros abaixo, até "Por empreendimento e construtora", mudam juntos.
         </p>
 
         <div style={{ display: "grid", gap: 10, marginBottom: 14 }}>
@@ -17039,8 +17093,20 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carrega
         </div>
 
         {carregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
+      </Card>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(330px, 1fr))", gap: 14 }}>
+      <IndicadorVistorias itens={graficoDoPeriodo} naFila={filaDoPeriodo} anterior={vistoriasAntes} rotulo={rotuloPeriodo(periodo)}
+        {...datasDoPeriodo(periodo)} hoje={hojeISO} limiteFuturo={limiteFuturo} carregando={!pronto}
+        modoInicial={periodo.granularidade === "mes" ? "dia" : periodo.granularidade === "trimestre" ? "semana" : "mes"} />
+
+      <RitmoDasVistorias vistorias={graficoDoPeriodo} pedidos={pedidosDoPeriodo.length} rotulo={rotuloPeriodo(periodo)} pronto={pronto}
+        cancelados={pedidosDoPeriodo.filter((c) => c.status === "Cancelado").length} />
+
+      <Card icon={DollarSign} titulo={`Serviços e dinheiro — ${rotuloPeriodo(periodo)}`}>
+        <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
+          Vistoria e ART/TRT separados. "Atendimentos" inclui também os pedidos que ainda não foram agendados.
+        </p>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 330px), 1fr))", gap: 14 }}>
           {blocoServico({ titulo: "Vistorias (inclui revistoria)", Icon: ClipboardCheck, cor: "#2C75B5", resumo: resumoVistoria, resumoAntes: resumoVistoriaAntes, rotuloConcluido: "Laudos entregues" })}
           {blocoServico({ titulo: "Documentação ART/TRT", Icon: FileText, cor: "#6E36BE", resumo: resumoDoc, resumoAntes: resumoDocAntes, rotuloConcluido: "Documentações prontas" })}
         </div>
@@ -17092,6 +17158,8 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], carrega
           </div>
         )}
       </Card>
+
+      {children}
     </>
   );
 }
@@ -17965,17 +18033,27 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   );
 }
 
-function AbaGerencia({ sub = "visao-geral", fin, token, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
-  if (sub === "painel") {
-    return <AbaGerenciaPainelEstrategico clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
+function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
+  if (sub === "painel" || sub === "indicadores") {
+    const painelEstrategico = <AbaGerenciaPainelEstrategico dentroDosIndicadores={sub === "indicadores"} clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
       avaliacoes={avaliacoes} prospeccao={prospeccao} prospeccaoParceiros={prospeccaoParceiros}
       parceiros={parceiros} vales={vales}
       painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel}
       patologias={painelPatologias} patologiasCarregando={painelPatologiasCarregando}
       patologiasIndisponivel={painelPatologiasIndisponivel} recarregarPatologias={carregarPainelPatologias} />;
-  }
-  if (sub === "indicadores") {
-    return <AbaGerenciaIndicadores clientes={clientes} docs={docs} precos={precos} carregando={carregando} token={token} aoAbrirFnHome={aoAbrirFnHome} />;
+    if (sub === "painel") return painelEstrategico;
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 16 }}>
+        <AbaGerenciaIndicadores clientes={clientes} docs={docs} precos={precos} usuarios={usuarios} avaliacoes={avaliacoes}
+          laudosPendentes={laudosPendentes} carregando={carregando} clientesProntos={clientesProntos} token={token} aoAbrirFnHome={aoAbrirFnHome}>
+          <div>
+            <h2 style={{ margin: "8px 0 2px", fontSize: 17, color: AZUL_MARINHO }}>Laudos, equipe, clientes e prospecção</h2>
+            <p style={{ margin: 0, fontSize: 13, color: "#65758b" }}>Daqui para baixo os números são de todo o período: não mudam com o filtro acima.</p>
+          </div>
+          {painelEstrategico}
+        </AbaGerenciaIndicadores>
+      </div>
+    );
   }
   if (sub === "importacao") {
     return <AbaImportarBase token={token} recarregarBase={recarregarBase} clientes={clientes} precos={precos} empreendimentosRef={empreendimentosRef}
