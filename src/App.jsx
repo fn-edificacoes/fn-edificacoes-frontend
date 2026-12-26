@@ -20761,25 +20761,52 @@ function EditorCatalogoParceiro({ itens = [], carregando, onSalvar, onExcluir, l
 }
 
 /* ================= Pedido de revistoria (portal do cliente) =================
-   Só data, horário e motivo: o resto (nome, CPF, imóvel) vem do atendimento de origem, no
+   Só data e horário (pedido da Gerência, dez/2026 — antes pedia também o motivo): o resto (nome, CPF, imóvel) vem do atendimento de origem, no
    servidor — o cliente não redigita cadastro para marcar um retorno. A data e o horário são
    "desejados", como no cadastro: quem confirma é o Atendimento. */
-function ModalPedirRevistoria({ atendimento, onFechar, onEnviar }) {
+/* Um item por imóvel do cliente, para o destaque do topo do portal. `atendimento` é o elo que
+   aceita o pedido (podePedirRevistoria, decidido no servidor); sem ele, `motivo` diz por que
+   aquele imóvel ainda não pode. Documentação e atendimento cancelado ficam de fora. */
+function imoveisParaRevistoria(resultados) {
+  const mapa = new Map();
+  for (const d of resultados) {
+    if (ehServicoDocumentacao(d) || d.status === "Cancelado") continue;
+    const partes = [d.empreendimento, d.blocoTorre, d.apartamento].map((v) => String(v || "").trim());
+    const chave = partes.join("|").toLowerCase().replace(/\s+/g, " ");
+    const item = mapa.get(chave) || { chave, rotulo: partes.filter(Boolean).join(" · ") || "Seu imóvel", atendimento: null, emAndamento: false };
+    if (d.podePedirRevistoria && !item.atendimento) item.atendimento = d;
+    if (d.status !== "Laudo enviado por e-mail") item.emAndamento = true;
+    mapa.set(chave, item);
+  }
+  return [...mapa.values()].map((i) => ({
+    ...i,
+    motivo: i.atendimento ? "" : i.emAndamento ? "disponível depois da entrega do laudo" : "fale com o Atendimento",
+  }));
+}
+
+/* O servidor exige `observacoes` e a equipe lê esse texto na Fila de espera: sem motivo pedido ao
+   cliente, vai o aviso de que é preciso confirmar com ele os pontos a rever. */
+const REVISTORIA_SEM_MOTIVO = "Pedido pelo portal, só com data e horário. Confirmar com o cliente os pontos a rever.";
+/* Opção da lista de imóveis que leva ao cadastro de outro (primeira vistoria dele). */
+const CADASTRAR_OUTRO_IMOVEL = "__outro_imovel__";
+
+/* `imoveis` só vem do botão do topo quando há mais de um imóvel: aí o cliente escolhe o
+   empreendimento aqui dentro, e `atendimento` fica vazio até a escolha. */
+function ModalPedirRevistoria({ atendimento, imoveis = null, onEscolher, onOutroImovel, onFechar, onEnviar }) {
   const [data, setData] = useState("");
   const [horario, setHorario] = useState("");
-  const [motivo, setMotivo] = useState("");
   const [erro, setErro] = useState("");
   const [enviando, setEnviando] = useState(false);
   const hojeISO = paraChaveISO(new Date());
 
   const enviar = async () => {
     setErro("");
+    if (!atendimento) { setErro("Escolha o empreendimento da revistoria."); return; }
     if (!data || !horario) { setErro("Escolha a data e o horário desejados."); return; }
     if (data < hojeISO) { setErro("A data precisa ser de hoje em diante."); return; }
     if (!confirmarDataDistante(data)) return;
-    if (!motivo.trim()) { setErro("Conte o que precisa ser revisto."); return; }
     setEnviando(true);
-    const ok = await onEnviar({ dataDesejada: data, horarioDesejado: horario, observacoes: motivo.trim() });
+    const ok = await onEnviar({ dataDesejada: data, horarioDesejado: horario, observacoes: REVISTORIA_SEM_MOTIVO });
     setEnviando(false);
     if (!ok) setErro("Não foi possível enviar o pedido. Tente de novo.");
   };
@@ -20792,11 +20819,27 @@ function ModalPedirRevistoria({ atendimento, onFechar, onEnviar }) {
           <button className="icon-btn" onClick={onFechar}><X size={16} /></button>
         </div>
         <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 14px" }}>
-          {atendimento?.empreendimento || "Seu imóvel"}{atendimento?.blocoTorre ? ` · ${atendimento.blocoTorre}` : ""} —
+          {imoveis ? "Escolha o empreendimento" : (atendimento?.empreendimento || "Seu imóvel")}{!imoveis && atendimento?.blocoTorre ? ` · ${atendimento.blocoTorre}` : ""} —
           usamos os mesmos dados da vistoria anterior. Nossa equipe confirma a data com você.
         </p>
 
-        <div style={{ display: "grid", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}>
+          {imoveis && (
+            <div style={cell(true)}>
+              <label style={lab} htmlFor="revistoria-imovel">Empreendimento</label>
+              <select id="revistoria-imovel" style={inp} value={imoveis.find((i) => i.atendimento && i.atendimento === atendimento)?.chave || ""}
+                onChange={(e) => {
+                  if (e.target.value === CADASTRAR_OUTRO_IMOVEL) { onOutroImovel(); return; }
+                  setErro(""); onEscolher(imoveis.find((i) => i.chave === e.target.value)?.atendimento || null);
+                }}>
+                <option value="">selecionar…</option>
+                {imoveis.map((i) => (
+                  <option key={i.chave} value={i.chave} disabled={!i.atendimento}>{i.rotulo}{i.motivo ? ` (${i.motivo})` : ""}</option>
+                ))}
+                <option value={CADASTRAR_OUTRO_IMOVEL}>+ Cadastrar outro empreendimento</option>
+              </select>
+            </div>
+          )}
           <Grid>
             <div style={cell(false)}>
               <label style={lab}>Data desejada</label>
@@ -20810,13 +20853,6 @@ function ModalPedirRevistoria({ atendimento, onFechar, onEnviar }) {
               </select>
             </div>
           </Grid>
-          <div style={cell(true)}>
-            <label style={lab}>O que precisa ser revisto?</label>
-            <textarea style={{ ...inp, minHeight: 90, resize: "vertical" }} value={motivo}
-              placeholder="Ex.: a infiltração do banheiro da suíte continua, e o rejunte da cozinha não foi refeito."
-              onChange={(e) => setMotivo(e.target.value)} />
-            <span style={{ fontSize: 11.5, color: "#8593a8" }}>É esta descrição que o técnico lê antes de ir ao imóvel.</span>
-          </div>
           {erro && (
             <div style={{ background: "#FCEAEA", color: "#C62828", padding: "8px 10px", borderRadius: 8, fontSize: 12.5 }}>
               <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} /> {erro}
@@ -21364,6 +21400,13 @@ function SecaoFnReforma({ nome, imoveis = [], aoVerDocumentacao }) {
   );
 }
 
+/* Botões da faixa de destaque do portal: o principal é branco cheio; o outro, só contorno. */
+const botaoDestaque = (principal) => ({
+  flex: "1 1 210px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 48,
+  padding: "12px 18px", borderRadius: 10, border: "1.5px solid #fff", fontWeight: 800, fontSize: 15, fontFamily: "inherit",
+  cursor: "pointer", background: principal ? "#fff" : "transparent", color: principal ? "#4B2391" : "#fff",
+});
+
 function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado = false }) {
   const [carregando, setCarregando] = useState(true);
   /* Seção e botão do FN Clube só com o Clube ligado pela Gerência (Gerência → FN Clube → Ativar ou
@@ -21467,13 +21510,23 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
      revistorias juntas —, e não para um atendimento isolado. Um botão por imóvel, sempre
      no atendimento mais recente. */
   const [pedindoRevistoria, setPedindoRevistoria] = useState(null); // atendimento de origem
+  /* Destaque do topo (dez/2026): com mais de um imóvel, o cliente escolhe o empreendimento
+     dentro do modal; com um só, o modal já abre nele. */
+  const [escolhendoImovel, setEscolhendoImovel] = useState(false);
+  const imoveisRevistoria = imoveisParaRevistoria(resultados);
+  const imoveisLiberados = imoveisRevistoria.filter((i) => i.atendimento);
+  const abrirRevistoriaDoTopo = () => {
+    setPedindoRevistoria(imoveisLiberados.length === 1 ? imoveisLiberados[0].atendimento : null);
+    setEscolhendoImovel(imoveisRevistoria.length > 1);
+  };
+  const fecharRevistoria = () => { setPedindoRevistoria(null); setEscolhendoImovel(false); };
   const pedirRevistoria = async (corpo) => {
     try {
       await apiFetch("/api/clientes/revistoria", {
         method: "POST", token: session.token,
         body: { ...corpo, origemId: pedindoRevistoria?.clienteId },
       });
-      setPedindoRevistoria(null);
+      fecharRevistoria();
       notify("Pedido de revistoria enviado ✓ Nossa equipe entra em contato para confirmar a data.");
       await carregar();
       return true;
@@ -21603,6 +21656,34 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
       <main style={{ maxWidth: 720, margin: "0 auto", padding: "22px 18px 80px", display: "grid", gap: 16 }}>
         {erro && (
           <div style={{ background: "#FCEAEA", color: "#C62828", padding: "12px 14px", borderRadius: 10, fontSize: 13.5 }}>{erro}</div>
+        )}
+
+        {/* Destaque do topo, antes de tudo: pedir a revistoria (só com imóvel liberado pelo servidor)
+            e cadastrar outro imóvel, que vale para qualquer cliente — revistoria só existe para
+            imóvel já vistoriado, então o imóvel novo entra como vistoria. */}
+        {!carregando && cliente && (
+          <section aria-label="Revistoria e novo imóvel" style={{ background: "linear-gradient(135deg, #6E36BE, #4B2391)", color: "#fff", borderRadius: 14, padding: 18, boxShadow: "0 8px 22px rgba(110,54,190,.28)" }}>
+            <div style={{ fontWeight: 800, fontSize: 17, marginBottom: 4 }}>
+              {imoveisLiberados.length > 0 ? "Precisa de uma revistoria?" : "Tem outro imóvel para vistoriar?"}
+            </div>
+            <div style={{ fontSize: 13.5, lineHeight: 1.45, opacity: 0.92, marginBottom: 14 }}>
+              {imoveisLiberados.length === 0
+                ? "Cadastre o imóvel e escolha a data: seus dados já estão com a gente. A revistoria aparece aqui depois da entrega do laudo."
+                : imoveisRevistoria.length > 1
+                  ? "Escolha o empreendimento, a data e o horário. O resto a gente já tem."
+                  : <>Escolha só a data e o horário do retorno a <strong>{imoveisLiberados[0].rotulo}</strong>.</>}
+            </div>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              {imoveisLiberados.length > 0 && (
+                <button type="button" onClick={abrirRevistoriaDoTopo} style={botaoDestaque(true)}>
+                  <RefreshCcw size={17} /> Pedir revistoria
+                </button>
+              )}
+              <button type="button" onClick={() => setPedindoOutroImovel(true)} style={botaoDestaque(imoveisLiberados.length === 0)}>
+                <Building2 size={17} /> Cadastrar outro imóvel
+              </button>
+            </div>
+          </section>
         )}
 
         {recemCadastrado && (
@@ -21843,9 +21924,11 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
         </div>
       )}
 
-      {pedindoRevistoria && (
+      {(pedindoRevistoria || escolhendoImovel) && (
         <ModalPedirRevistoria atendimento={pedindoRevistoria}
-          onFechar={() => setPedindoRevistoria(null)} onEnviar={pedirRevistoria} />
+          imoveis={escolhendoImovel ? imoveisRevistoria : null} onEscolher={setPedindoRevistoria}
+          onOutroImovel={() => { fecharRevistoria(); setPedindoOutroImovel(true); }}
+          onFechar={fecharRevistoria} onEnviar={pedirRevistoria} />
       )}
 
       {pedindoOutroImovel && (

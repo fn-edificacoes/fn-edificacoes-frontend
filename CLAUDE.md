@@ -303,6 +303,11 @@ cliente e em pastas separadas no Drive.
 
 - `PainelCliente` → `ModalPedirRevistoria`: o botão só aparece quando o servidor manda
   `podePedirRevistoria` (laudo entregue e nenhuma revistoria em andamento).
+- **Destaque no topo do portal** (dez/2026): "Pedir revistoria" (só com imóvel liberado) e "Cadastrar
+  outro imóvel" (para todo cliente; abre `ModalVistoriaOutroImovel`, que cria uma vistoria — revistoria
+  só existe para imóvel já vistoriado). Com um imóvel só, o cliente informa apenas data e horário; com mais
+  de um (`imoveisParaRevistoria`), escolhe o imóvel ou "Cadastrar outro". O motivo não é mais pedido: vai
+  `REVISTORIA_SEM_MOTIVO` em `observacoes`, que o servidor exige.
 - Técnico: a sub-aba **Laudo anterior** (`AbaLaudoAnterior`) só existe quando o cadastro
   aberto é revistoria; é somente leitura, de propósito — nada é copiado para o laudo novo.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
