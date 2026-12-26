@@ -308,6 +308,9 @@ cliente e em pastas separadas no Drive.
   só existe para imóvel já vistoriado). Com um imóvel só, o cliente informa apenas data e horário; com mais
   de um (`imoveisParaRevistoria`), escolhe o imóvel ou "Cadastrar outro". O motivo não é mais pedido: vai
   `REVISTORIA_SEM_MOTIVO` em `observacoes`, que o servidor exige.
+- **Lançada pela Gerência** (dez/2026): Perfil do cliente → "Lançar revistoria" (`ModalLancarRevistoria`), em cada
+  atendimento de vistoria. Técnico, data (passada também) e horário; nasce agendada, sem fila de espera e sem
+  depender do laudo da original. A rota é só da gerência e recusa repetida na mesma data e horário.
 - Técnico: a sub-aba **Laudo anterior** (`AbaLaudoAnterior`) só existe quando o cadastro
   aberto é revistoria; é somente leitura, de propósito — nada é copiado para o laudo novo.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
