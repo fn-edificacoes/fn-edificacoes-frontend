@@ -11408,7 +11408,100 @@ function CardProspeccao({ prospeccao = [], carregando, atualizar, publicarNoDriv
    documentação, cupons, pedidos — e edita o cadastro no mesmo lugar.
    De propósito NÃO é um "entrar como o cliente": nada é feito em nome dele, e cada alteração
    continua saindo pelo PATCH normal, gravada como ação da Gerência. */
-function AbaPerfilCliente({ clientes = [], token, notify, atualizarCliente, resetarSenhaCliente }) {
+/* ---- Lançar revistoria (Gerência → Perfil do cliente) ----
+   A Gerência marca a revistoria direto na agenda, sem passar pela fila de espera, ou registra uma já
+   feita (data passada). Não depende do laudo da original. Quem confere tudo de novo é o servidor
+   (POST /api/clientes/:id/lancar-revistoria, só gerência). */
+function ModalLancarRevistoria({ atendimento, clientes = [], tecnicos = [], token, notify, onFechar, onLancada }) {
+  const [vistoriadorId, setVistoriadorId] = useState("");
+  const [data, setData] = useState("");
+  const [horario, setHorario] = useState("");
+  const [observacoes, setObservacoes] = useState("");
+  const [erro, setErro] = useState("");
+  const [salvando, setSalvando] = useState(false);
+  const passada = !!data && data < paraChaveISO(new Date());
+  const choque = vistoriaNoMesmoHorario(clientes, { clienteId: null, vistoriadorId, data, horario });
+
+  const lancar = async () => {
+    setErro("");
+    if (!vistoriadorId || !data || !horario) { setErro("Escolha o técnico, a data e o horário."); return; }
+    if (!dataDesejadaValida(data)) { setErro("Data inválida — confira dia, mês e ano."); return; }
+    /* Agendar dois compromissos para o mesmo técnico é erro; registrar o que já aconteceu, não. */
+    if (choque && !passada) { setErro(`O técnico já tem vistoria nesse horário (${choque.nome}).`); return; }
+    if (!confirmarDataDistante(data)) return;
+    setSalvando(true);
+    try {
+      await apiFetch(`/api/clientes/${atendimento.id}/lancar-revistoria`, {
+        method: "POST", token,
+        body: { vistoriadorId, dataDesejada: data, horarioDesejado: horario, observacoes: observacoes.trim() },
+      });
+    } catch (e) { setErro(e.message); setSalvando(false); return; }
+    notify("Revistoria lançada ✓ — já está na agenda do técnico");
+    onLancada();
+  };
+
+  return (
+    <div className="no-print" style={overlay} onClick={onFechar}>
+      <div style={{ ...modal, maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+          <strong>Lançar revistoria</strong>
+          <button className="icon-btn" onClick={onFechar} aria-label="Fechar"><X size={16} /></button>
+        </div>
+        <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 14px" }}>
+          {atendimento.empreendimento || "Imóvel"}{atendimento.blocoTorre ? ` · ${atendimento.blocoTorre}` : ""} — cria um
+          atendimento novo, já agendado. A vistoria original e o laudo dela não mudam.
+        </p>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}>
+          <div style={cell(true)}>
+            <label style={lab} htmlFor="rev-tecnico">Técnico</label>
+            <select id="rev-tecnico" style={inp} value={vistoriadorId} onChange={(e) => setVistoriadorId(e.target.value)}>
+              <option value="">selecionar…</option>
+              {tecnicos.map((v) => <option key={v.id} value={v.id}>{rotuloTecnico(v)}</option>)}
+            </select>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div style={cell(false)}>
+              <label style={lab} htmlFor="rev-data">Data</label>
+              <input id="rev-data" type="date" style={{ ...inp, minWidth: 0 }} value={data} onChange={(e) => setData(e.target.value)} />
+            </div>
+            <div style={cell(false)}>
+              <label style={lab} htmlFor="rev-horario">Horário</label>
+              <select id="rev-horario" style={{ ...inp, minWidth: 0 }} value={horario} onChange={(e) => setHorario(e.target.value)}>
+                <option value="">selecionar…</option>
+                {HORARIOS_COMERCIAIS.map((h) => <option key={h} value={h}>{h}</option>)}
+              </select>
+            </div>
+          </div>
+          {passada && (
+            <div style={{ background: "#FFF4E0", color: "#B26A00", padding: "8px 10px", borderRadius: 8, fontSize: 12.5 }}>
+              Data passada: registra uma revistoria já feita. O cliente não recebe aviso.
+              {choque ? ` O técnico também tem ${choque.nome} nesse horário.` : ""}
+            </div>
+          )}
+          <div style={cell(true)}>
+            <label style={lab} htmlFor="rev-obs">Observações</label>
+            <textarea id="rev-obs" style={{ ...inp, minHeight: 80, resize: "vertical" }} value={observacoes} maxLength={2000}
+              placeholder="O que o técnico precisa saber ou rever." onChange={(e) => setObservacoes(e.target.value)} />
+          </div>
+          {erro && (
+            <div role="alert" style={{ background: "#FCEAEA", color: "#C62828", padding: "8px 10px", borderRadius: 8, fontSize: 12.5 }}>
+              <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} /> {erro}
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 18 }}>
+          <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={onFechar}>Cancelar</button>
+          <button className="btn-solid" onClick={lancar} disabled={salvando}>
+            {salvando ? <Loader2 size={15} className="spin" /> : <RefreshCcw size={15} />} Lançar revistoria
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AbaPerfilCliente({ clientes = [], usuarios = [], token, notify, atualizarCliente, resetarSenhaCliente, recarregarBase }) {
+  const [lancandoRevistoria, setLancandoRevistoria] = useState(null); // atendimento de origem
   const [busca, setBusca] = useState("");
   const [abertoId, setAbertoId] = useState(null);
   const [perfil, setPerfil] = useState(null);
@@ -11596,6 +11689,12 @@ function AbaPerfilCliente({ clientes = [], token, notify, atualizarCliente, rese
                         <FileText size={13} /> {d.tipo}
                       </a>
                     ))}
+                    {!ehServicoDocumentacao(a) && a.status !== "Cancelado" && (
+                      <button className="btn-ghost" style={{ color: "#6E36BE", background: "#F1EAFB", padding: "7px 12px", fontSize: 12.5 }}
+                        onClick={() => setLancandoRevistoria(a)}>
+                        <RefreshCcw size={13} /> Lançar revistoria
+                      </button>
+                    )}
                   </div>
                   {a.laudo && !a.laudo.tokenDownload && (
                     <div style={{ fontSize: 11.5, color: "#8593a8", marginTop: 6 }}>
@@ -11671,6 +11770,13 @@ function AbaPerfilCliente({ clientes = [], token, notify, atualizarCliente, rese
             </Card>
           )}
         </>
+      )}
+
+      {lancandoRevistoria && (
+        <ModalLancarRevistoria atendimento={lancandoRevistoria} clientes={clientes} token={token} notify={notify}
+          tecnicos={usuarios.filter((u) => fazVistoria(u) && u.ativo)}
+          onFechar={() => setLancandoRevistoria(null)}
+          onLancada={() => { setLancandoRevistoria(null); carregar(abertoId); recarregarBase?.(); }} />
       )}
 
       {resetandoSenha && form && (
@@ -18067,7 +18173,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
     return <AbaGerenciaReformas usuarioAtual={usuarioAtual} perfil={perfil} token={token} />;
   }
   if (sub === "perfil-cliente") {
-    return <AbaPerfilCliente clientes={clientes} token={token} notify={notify}
+    return <AbaPerfilCliente clientes={clientes} usuarios={usuarios} token={token} notify={notify} recarregarBase={recarregarBase}
       atualizarCliente={updCliente} resetarSenhaCliente={resetarSenhaCliente} />;
   }
   if (sub === "patologias") {
