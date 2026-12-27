@@ -4959,7 +4959,7 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "gerencia" && String(abaGerencia).startsWith("fin-") && (
           <AbaFinanceiroDespesas sub={abaGerencia} fin={fin} clientes={clientes} docs={docs} precos={precos} usuarios={usuarios}
             usuarioAtual={session.usuario} telaEstreita={telaEstreita} notify={notify} token={token} updCliente={updCliente}
-            recarregarClientes={carregarClientes} />
+            recarregarClientes={carregarClientes} aoAbrir={setAbaGerencia} />
         )}
         {abaTop === "gerencia" && !String(abaGerencia).startsWith("fin-") && (
           <AbaGerencia sub={abaGerencia} fin={fin} clientesProntos={clientesJaCarregados.current} usuarioAtual={session.usuario} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
@@ -15737,7 +15737,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
   });
 
   const bloqueada = editando && !fin.ehGerencia && atual?.statusAprovacao === "Aprovada";
-  const subcategorias = Fin.CATEGORIAS_DESPESA[f.categoria] || [];
+  const subcategorias = Fin.subcategoriasParaLancar(f.categoria, atual?.subcategoria);
   const clientesOrdenados = useMemo(() => clientes
     .filter((c) => c.status !== "Cancelado")
     .sort((a, b) => String(b.dataDesejada || "").localeCompare(String(a.dataDesejada || ""))), [clientes]);
@@ -15885,7 +15885,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
               <span style={{ fontSize: 11.5, color: "#B26A00" }}>
                 {f.subcategoria === "ART"
                   ? "A ART da documentação e a ART múltipla de vistoria já entram sozinhas como despesa. Lance aqui só uma ART fora desses dois casos."
-                  : "Vistoriador, salário e extras se pagam em Financeiro › Folha de pagamento, que já lança a despesa. Lançar aqui também conta duas vezes."}
+                  : "Vistoriador, salário e extras já entram sozinhos pela Folha de pagamento. Se esta despesa é um pagamento que está lá, exclua esta: ela conta duas vezes."}
               </span>
             )}
           </div>
@@ -16205,9 +16205,13 @@ const indexarClientes = (clientes) => Object.fromEntries(clientes.map((c) => [c.
 /* ============================================================
    Gerência › Financeiro › Despesas
    ============================================================ */
-function AbaFinDespesas({ fin, clientes = [], usuarios = [], usuarioAtual, telaEstreita, notify }) {
+function AbaFinDespesas({ fin, clientes = [], usuarios = [], usuarioAtual, telaEstreita, notify, aoAbrirFixas }) {
   const clientesPorId = useMemo(() => indexarClientes(clientes), [clientes]);
-  const filtro = useFiltroDespesas(fin.despesas, clientesPorId);
+  /* Aqui fica só o que é avulso. A folha é despesa fixa, entra sozinha e se vê em Despesas fixas: nas duas
+     listas, parecia lançada duas vezes. Os Relatórios e os Indicadores continuam somando as duas partes. */
+  const avulsas = useMemo(() => fin.despesas.filter((d) => !Fin.lancadaPelaFolha(d)), [fin.despesas]);
+  const filtro = useFiltroDespesas(avulsas, clientesPorId);
+  const folhaPaga = fin.despesas.filter((d) => Fin.lancadaPelaFolha(d) && dentroDoPeriodo(d.data, filtro.periodo));
   const [editando, setEditando] = useState(null); // { despesa, modo }
   const aguardando = fin.despesas.filter((d) => d.statusAprovacao === "Aguardando conferência");
   const lista = filtro.filtradas;
@@ -16232,11 +16236,18 @@ function AbaFinDespesas({ fin, clientes = [], usuarios = [], usuarioAtual, telaE
         </Card>
       )}
 
-      <Card icon={Receipt} titulo="Todas as despesas">
+      <Card icon={Receipt} titulo="Despesas avulsas">
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", background: "#F6F9FD", border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: "9px 12px", marginBottom: 12, fontSize: 13, color: "#4a5a70" }}>
+          <span style={{ flex: "1 1 260px" }}>
+            <strong style={{ color: AZUL_MARINHO }}>A folha de pagamento não entra nesta lista.</strong> Ela é despesa fixa e o sistema soma sozinho, nos
+            Relatórios e nos Indicadores.{folhaPaga.length > 0 ? ` Folha paga neste período: ${Fin.brl(Fin.somaEmpresarial(folhaPaga))}.` : ""}
+          </span>
+          <button className="btn-mini" onClick={aoAbrirFixas}>Ver em Despesas fixas</button>
+        </div>
         {filtro.controles(anosDasDespesas(fin.despesas))}
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", margin: "14px 0" }}>
           <CartaoIndicador titulo="Lançamentos" valor={lista.length} />
-          <CartaoIndicador titulo="Total lançado" valor={Fin.brl(lista.reduce((s, d) => s + (Number(d.valor) || 0), 0))} />
+          <CartaoIndicador titulo="Total avulso" valor={Fin.brl(lista.reduce((s, d) => s + (Number(d.valor) || 0), 0))} />
           <CartaoIndicador titulo="Total empresarial" valor={Fin.brl(totalEmpresarial)} apoio="sem pessoais e rejeitadas" />
         </div>
         {fin.carregando && !fin.carregado ? <p style={{ fontSize: 13, color: "#65758b" }}><Loader2 size={14} className="spin" /> Carregando…</p>
@@ -18409,13 +18420,13 @@ function CardContasRecebimento({ notify }) {
   );
 }
 
-function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = [], usuarios = [], usuarioAtual, telaEstreita, notify, token, updCliente, recarregarClientes }) {
+function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = [], usuarios = [], usuarioAtual, telaEstreita, notify, token, updCliente, recarregarClientes, aoAbrir }) {
   const comum = { fin, clientes, usuarios, usuarioAtual, telaEstreita, notify };
   /* Folha: vistoriadores, salário fixo e extras. O comprovante se anexa na despesa do
      pagamento, por isso a folha recebe o "fin" inteiro. */
   if (sub === "fin-folha") return <AbaFolhaPagamento token={token} apiFetch={apiFetch} notify={notify} fin={fin} usuarios={usuarios} />;
   /* Despesas fixas (telefone, marketing, DAS…): cada pagamento é uma despesa, com o comprovante nela. */
-  if (sub === "fin-fixas") return <AbaDespesasFixas token={token} apiFetch={apiFetch} notify={notify} fin={fin} />;
+  if (sub === "fin-fixas") return <AbaDespesasFixas token={token} apiFetch={apiFetch} notify={notify} fin={fin} aoAbrirFolha={() => aoAbrir("fin-folha")} />;
   if (sub === "fin-conferencia") return <AbaConferenciaPagamentos clientes={clientes} docs={docs} precos={precos} updCliente={updCliente} notify={notify} />;
   if (sub === "fin-conciliacao") return <AbaMercadoPago token={token} fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} recarregarClientes={recarregarClientes} />;
   if (sub === "fin-prestacao") return <AbaPrestacaoDeContas token={token} fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} />;
@@ -18433,7 +18444,7 @@ function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = []
       <CardContasRecebimento notify={notify} />
     </div>
   );
-  return <AbaFinDespesas {...comum} />;
+  return <AbaFinDespesas {...comum} aoAbrirFixas={() => aoAbrir("fin-fixas")} />;
 }
 
 /* ============================================================
