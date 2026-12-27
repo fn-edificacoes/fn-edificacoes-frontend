@@ -43,8 +43,6 @@ const hoje = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 const ultimoDia = (mes) => { const [a, m] = mes.split("-").map(Number); return `${mes}-${String(new Date(a, m, 0).getDate()).padStart(2, "0")}`; };
-const lerPreferencia = (chave, padrao) => { try { return localStorage.getItem(chave) || padrao; } catch { return padrao; } };
-const gravarPreferencia = (chave, valor) => { try { localStorage.setItem(chave, valor); } catch { /* sem storage, só não lembra */ } };
 
 function Caixa({ icon: Icon, titulo, acoes, children }) {
   return (
@@ -93,9 +91,19 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
   const [carregando, setCarregando] = useState(false);
   const [busca, setBusca] = useState("");
   const [soPendentes, setSoPendentes] = useState(true);
-  /* "A partir de hoje": a organização por ART múltipla começou agora. Vistoria antiga, sem ART
-     no sistema, não é pendência — a não ser que a Gerência volte a data. */
-  const [aPartirDe, setAPartirDe] = useState(() => lerPreferencia("fn_arts_a_partir_de", hoje()));
+  /* Vistoria de antes deste controle, sem ART no sistema, não é pendência. A data é uma só para a equipe
+     e fica no servidor: guardada em cada navegador, começava no dia de hoje, e num computador novo
+     "Vistoria feita sem ART" era zero mesmo faltando ART (auditoria de 26/12/2026). */
+  const [aPartirDe, setAPartirDe] = useState("2026-10-09");
+  const [inicioDigitado, setInicioDigitado] = useState("");
+  const mudarInicio = async (data) => {
+    setInicioDigitado(data);
+    if (!/^20[2-9]\d-/.test(data)) return; // ainda digitando o ano
+    try {
+      const r = await apiFetch("/api/arts-vistoria/a-partir-de", { method: "PUT", token, body: { aPartirDe: data } });
+      setAPartirDe(r.aPartirDe);
+    } catch (e) { notify(`Não foi possível mudar a data: ${e.message}`); }
+  };
   const [abertos, setAbertos] = useState({});
 
   const carregar = async () => {
@@ -104,11 +112,11 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
       const r = await apiFetch("/api/arts-vistoria", { token });
       setArts(r.arts || []);
       if (r.config) setConfig(r.config);
+      if (r.aPartirDe) { setAPartirDe(r.aPartirDe); setInicioDigitado(r.aPartirDe); }
     } catch (e) { notify(`Não foi possível carregar as ARTs: ${e.message}`); }
     setCarregando(false);
   };
   useEffect(() => { carregar(); }, []);
-  useEffect(() => { gravarPreferencia("fn_arts_a_partir_de", aPartirDe); }, [aPartirDe]);
 
   const artDoCliente = useMemo(() => {
     const m = {};
@@ -145,13 +153,15 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
         .sort((a, b) => (a.data || "9999").localeCompare(b.data || "9999") || a.c.nome.localeCompare(b.c.nome, "pt-BR"));
       const comArt = g.pessoas.filter((p) => p.art);
       const feitasSemArt = semArt.filter((p) => p.feita).length;
+      /* Está numa ART, mas a vistoria é depois do vencimento dela: para o dia da vistoria, é como não ter. */
+      const depoisDoVencimento = comArt.filter((p) => p.data >= aPartirDe && p.data > p.art.validaAte);
       const vigentes = g.arts.filter((a) => a.tipo !== "individual" && a.validaAte >= hoje() && a.pessoas.length < a.capacidade);
-      return { ...g, nome, semArt, comArt, feitasSemArt, vigentes };
+      return { ...g, nome, semArt, comArt, feitasSemArt, depoisDoVencimento, vigentes };
     }).sort((a, b) => b.feitasSemArt - a.feitasSemArt || b.semArt.length - a.semArt.length || a.nome.localeCompare(b.nome, "pt-BR"));
   }, [clientes, arts, artDoCliente, aPartirDe]);
 
   const termo = busca.trim().toLowerCase();
-  const visiveis = grupos.filter((g) => (!soPendentes || g.semArt.length > 0) && (!termo || g.nome.toLowerCase().includes(termo)));
+  const visiveis = grupos.filter((g) => (!soPendentes || g.semArt.length > 0 || g.depoisDoVencimento.length > 0) && (!termo || g.nome.toLowerCase().includes(termo)));
 
   const mesAtual = hoje().slice(0, 7);
   const artsDoMes = arts.filter((a) => a.emitidaEm.slice(0, 7) === mesAtual);
@@ -203,7 +213,7 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
           </div>
           <div style={{ display: "grid", gap: 4 }}>
             <label style={lab}>Vistorias a partir de</label>
-            <input style={inp} type="date" value={aPartirDe} onChange={(e) => setAPartirDe(e.target.value || hoje())} />
+            <input style={inp} type="date" value={inicioDigitado} title="Vale para toda a equipe" onChange={(e) => mudarInicio(e.target.value)} />
           </div>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "#4a5a70", paddingBottom: 8 }}>
             <input type="checkbox" checked={soPendentes} onChange={(e) => setSoPendentes(e.target.checked)} /> Só com gente sem ART
@@ -279,8 +289,15 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
   };
   const incluirEm = async (art) => {
     setEnviando(true);
+    const incluir = (confirmado) => apiFetch(`/api/arts-vistoria/${art.id}/pessoas`, { method: "POST", token, body: { clienteIds: selecionados.map((p) => p.c.id), confirmado } });
     try {
-      const r = await apiFetch(`/api/arts-vistoria/${art.id}/pessoas`, { method: "POST", token, body: { clienteIds: selecionados.map((p) => p.c.id) } });
+      let r;
+      try { r = await incluir(false); } catch (e) {
+        if (e.corpo?.codigo !== "confirmar") throw e;
+        /* A vistoria de alguém cai fora da validade desta ART: quem monta a ART decide. */
+        if (!window.confirm(e.message)) { setEnviando(false); return; }
+        r = await incluir(true);
+      }
       trocarArt(r.art); setMarcados({});
       notify(`${selecionados.length} pessoa(s) incluída(s) na ART ${art.numero || ""} ✓ — sem custo novo`);
     } catch (e) { notify(`Não foi possível incluir: ${e.message}`); }
@@ -311,11 +328,18 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
         <Pilula cor={VERDE} fundo="#E6F4EC">{g.comArt.length} com ART</Pilula>
         {g.semArt.length > 0 && <Pilula cor={AMBAR} fundo="#FFF4E0">{g.semArt.length} sem ART</Pilula>}
         {g.feitasSemArt > 0 && <Pilula cor={VERMELHO} fundo="#FDECEC">{g.feitasSemArt} vistoriada(s) sem ART</Pilula>}
+        {g.depoisDoVencimento.length > 0 && <Pilula cor={VERMELHO} fundo="#FDECEC">{g.depoisDoVencimento.length} com ART vencida no dia</Pilula>}
         <Pilula cor="#4a5a70" fundo={CINZA_CLARO}>{g.arts.length} ART(s) · {brl(g.arts.reduce((s, a) => s + a.valor, 0))}</Pilula>
       </div>
 
       {aberto && (
         <div style={{ display: "grid", gap: 14, marginTop: 14 }}>
+          {g.depoisDoVencimento.length > 0 && (
+            <Aviso tom="atencao">
+              A ART destas pessoas vence antes da vistoria: {g.depoisDoVencimento.map((p) => `${p.c.nome} (vistoria em ${dataBr(p.data)}, ART até ${dataBr(p.art.validaAte)})`).join("; ")}.
+              Tire a pessoa da ART vencida, na lista de ocupação, e inclua em outra.
+            </Aviso>
+          )}
           {g.arts.length > 0 && (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse" }}>

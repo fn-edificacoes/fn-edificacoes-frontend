@@ -1210,6 +1210,7 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
   const [salvando, setSalvando] = useState(false);
   const [modelos, setModelos] = useState([]);
   const [confirmando, setConfirmando] = useState(null); // "liberar" | "cancelar" | "substituir"
+  const [avisoDoValor, setAvisoDoValor] = useState(""); // o servidor avisou que o contrato e a cobrança têm valores diferentes
   const [motivo, setMotivo] = useState("");
   const [agindo, setAgindo] = useState(false);
   const [verTexto, setVerTexto] = useState(false);
@@ -1280,7 +1281,7 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
     try {
       if (confirmando === "liberar") {
         if (temAlteracao && !(await salvar())) { setAgindo(false); return; }
-        const r = await apiFetch(`/api/contratos/${id}/liberar`, { method: "POST", token });
+        const r = await apiFetch(`/api/contratos/${id}/liberar`, { method: "POST", token, body: { confirmado: !!avisoDoValor } });
         setC(r.contrato);
         notify(`Contrato ${r.contrato.numero} liberado. O cliente já pode assinar pelo portal.`);
       } else if (confirmando === "cancelar") {
@@ -1295,9 +1296,9 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
         onAbrir(r.contrato.id);
         return;
       }
-      setConfirmando(null); setMotivo("");
+      setConfirmando(null); setMotivo(""); setAvisoDoValor("");
       onMudou();
-    } catch (e) { setErro(e.message); }
+    } catch (e) { if (e.corpo?.codigo === "confirmar") setAvisoDoValor(e.message); else setErro(e.message); }
     setAgindo(false);
   };
 
@@ -1315,6 +1316,9 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
           <button style={btnLeve} onClick={carregar}><RefreshCcw size={14} /> Consultar status</button>
         </div>
 
+        {c.valorDiferente && (
+          <Aviso tipo="alerta">O contrato diz {brl(c.valorContrato)}, e o valor cobrado no cadastro é {brl(c.valorCobrado)}. Confira qual é o certo{a.substituir ? ". Se for o do cadastro, use \"Substituir\"" : ""}.</Aviso>
+        )}
         {c.motivo && ["cancelado", "rejeitado", "substituido"].includes(c.status) && <Aviso tipo={c.status === "rejeitado" ? "erro" : "info"}>Motivo: {c.motivo}</Aviso>}
         {c.substituiId && <Aviso tipo="info">Este contrato substitui uma versão anterior. <button type="button" onClick={() => onAbrir(c.substituiId)} style={{ background: "none", border: "none", color: AZUL_MEDIO, fontWeight: 700, cursor: "pointer", padding: 0 }}>Abrir a versão anterior</button></Aviso>}
         {c.substituidoPorId && <Aviso tipo="info">Substituído por uma versão corrigida. <button type="button" onClick={() => onAbrir(c.substituidoPorId)} style={{ background: "none", border: "none", color: AZUL_MEDIO, fontWeight: 700, cursor: "pointer", padding: 0 }}>Abrir o contrato novo</button></Aviso>}
@@ -1332,7 +1336,7 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
           <button style={btnLeve} onClick={visualizar}><Eye size={15} /> {c.status === "rascunho" ? "Visualizar prévia" : "Visualizar contrato"}</button>
           {a.baixarOriginal && <button style={btnLeve} onClick={() => baixar("original")}><Download size={15} /> Baixar PDF</button>}
           {a.baixarAssinado && <button style={btnLeve} onClick={() => baixar("assinado")}><Download size={15} /> Baixar PDF assinado</button>}
-          {a.liberar && <button style={btn} onClick={() => setConfirmando("liberar")}><Send size={15} /> Liberar para assinatura</button>}
+          {a.liberar && <button style={btn} onClick={() => { setAvisoDoValor(""); setConfirmando("liberar"); }}><Send size={15} /> Liberar para assinatura</button>}
           {a.substituir && <button style={btnLeve} onClick={() => setConfirmando("substituir")}><Repeat size={15} /> Substituir</button>}
           {a.cancelar && <button style={btnPerigo} onClick={() => setConfirmando("cancelar")}><Ban size={15} /> Cancelar</button>}
           {ESPERANDO_CLIENTE.includes(c.status) && (
@@ -1354,6 +1358,7 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
                 Depois de liberado o texto não muda: para corrigir, será preciso "Substituir".
               </div>
             )}
+            {confirmando === "liberar" && avisoDoValor && <Aviso tipo="alerta">{avisoDoValor}</Aviso>}
             {confirmando !== "liberar" && (
               <>
                 <div style={{ fontSize: 13.5, color: "#1a2330", lineHeight: 1.5 }}>
@@ -1369,7 +1374,7 @@ function FichaContrato({ id, token, apiFetch, apiUrl, notify, perfil, onFechar, 
               <button style={{ ...(confirmando === "cancelar" ? { ...btn, background: VERMELHO } : btn), ...desligado(agindo || (confirmando !== "liberar" && motivo.trim().length < 10)) }}
                 disabled={agindo || (confirmando !== "liberar" && motivo.trim().length < 10)} onClick={executar}>
                 {agindo ? <Loader2 size={15} className="fnc-spin" /> : <Check size={15} />}{" "}
-                {confirmando === "liberar" ? "Sim, liberar" : confirmando === "cancelar" ? "Sim, cancelar" : "Sim, substituir"}
+                {confirmando === "liberar" ? (avisoDoValor ? "Liberar assim mesmo" : "Sim, liberar") : confirmando === "cancelar" ? "Sim, cancelar" : "Sim, substituir"}
               </button>
             </div>
           </div>

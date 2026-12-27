@@ -299,7 +299,9 @@ o técnico", e o cliente passava a ler "Agendado" sem dia nem técnico.
   (`vistoriaNoMesmoHorario`); avisa vistoria agendada a menos de 1h com qualquer técnico. Faixa laranja
   **NOVO · chegou hoje/ontem** com o sino e borda laranja, e "esperando há N dias" em vermelho a partir de 3
   (`tempoNaFila`, que precisa de `criadoEm` em `mapClienteDaApi`). Não existe mais "aprovar sem técnico":
-  quem não tem técnico fica na fila. Na revistoria, o técnico vem preenchido com quem fez a vistoria
+  quem não tem técnico fica na fila. **Recusar** pergunta antes; a Gerência cancela, e do Atendimento a recusa vira
+  pedido de cancelamento (`CardCancelamentosPendentes`, que devolve à fila quem estava nela). O servidor confere o
+  horário de novo, e a troca de técnicos entre duas vistorias é um pedido só (`trocarTecnicos`). Na revistoria, o técnico vem preenchido com quem fez a vistoria
   anterior, e o cartão diz isso ("Sugerido… só entra na agenda do técnico quando você clicar em Agendar").
 - **Duas seções** (pedido da Gerência, 27/11/2026: "na mesma lista de espera tá confuso"): em cima, com
   borda azul, **Com data e horário pedidos** — lista única por dia e hora (`ordemPorDataEHora`), o dia em
@@ -357,7 +359,11 @@ cliente e em pastas separadas no Drive.
   Vistoria. O documento sai com o título "Laudo Técnico de Revistoria" e a data do laudo anterior.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
   CPF: vistoria e revistoria compartilham o CPF, e o `find` devolvia sempre a primeira,
-  fazendo a revistoria nascer com cara de "já vistoriada".
+  fazendo a revistoria nascer com cara de "já vistoriada". Registro antigo, sem `clienteId`, vem do servidor com
+  `cadastroPresumido`: é de um cadastro só (dez/2026).
+- **`updCliente` não lança**: devolve `false` e já avisa o motivo, ou a resposta do servidor. Só se comemora
+  ("cancelada ✓", "mantido") olhando o que ele devolveu. `nosOutrosAtendimentos(resposta)` diz em quantos
+  outros atendimentos da pessoa o telefone ou o e-mail também foi corrigido.
 - **O status do cadastro para em "Vistoria agendada"/"Em vistoria" quando o laudo nasce: nunca contar por ele,
   nem pela marca "atendido"** (era a causa da maioria dos indicadores errados, auditoria de 26/12/2026). As
   regras ficam juntas no App.jsx: `etapaVistoriaCliente`, `vistoriaEmAberto` (marcada e sem laudo),
@@ -574,7 +580,10 @@ adicionados aqui; os da planilha só se desativam e ganham tipologias aqui — n
 corrigem na planilha, senão a sincronização desfaria. Toda gravação recarrega `empreendimentosRef` do
 App, a mesma lista de Preços por empreendimento e Importar base. O "Remover" de Preços manda o nome
 na querystring: o servidor não lê corpo de DELETE, e por isso ele nunca tinha funcionado. Regras no
-backend: `src/empreendimentos-cadastro.js`.
+backend: `src/empreendimentos-cadastro.js`. "Padronizar" um nome troca também em registros, ARTs, contas e
+rascunhos de contrato, e avisa se o nome velho continua na lista do formulário. Preços mostra o prédio que está com
+dois nomes e dois preços (o servidor já não deixa criar o segundo). Na carga por planilha, repetido é o mesmo serviço
+na mesma unidade (`mesmoAtendimento`): vistoria e ART, ou dois apartamentos do mesmo dono, entram os dois.
 
 ## FN Home · Produtos do Mercado Livre
 

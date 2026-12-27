@@ -498,7 +498,7 @@ function PainelEnvios({ token, apiFetch, notify }) {
                     </td>
                     <td style={td}>{v.tecnico || <span style={{ color: AMBAR }}>sem técnico</span>}</td>
                     <td style={{ ...td, fontSize: 12 }}>
-                      <div>{v.contratoAssinado ? "✓ Contrato assinado" : <span style={{ color: VERMELHO }}>✗ Contrato não assinado</span>}</div>
+                      <div>{v.contratoAssinado ? `✓ Contrato assinado${v.contratoDaOriginal ? " (o da vistoria original)" : ""}` : <span style={{ color: VERMELHO }}>✗ Contrato não assinado</span>}</div>
                       <div>{!v.art ? <span style={{ color: "#8593a8" }}>— Sem ART</span> : v.art.temArquivo ? `✓ ART ${v.art.numero}` : <span style={{ color: AMBAR }}>! ART {v.art.numero || ""} sem PDF</span>}</div>
                       <div>{v.credenciais?.faltando?.includes("carteira") ? <span style={{ color: VERMELHO }}>✗ Carteira</span> : "✓ Carteira"}</div>
                       <div>{v.credenciais?.faltando?.includes("acervo") ? <span style={{ color: VERMELHO }}>✗ Acervo</span> : "✓ Acervo"}</div>

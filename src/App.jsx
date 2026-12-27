@@ -198,6 +198,8 @@ function mapDocDaApi(d) {
        cliente" — nunca pelo CPF, que repete entre a vistoria e a revistoria do mesmo imóvel
        (ver docDoCliente). Pode vir vazio em registros antigos. */
     clienteId: d.cliente_id || null,
+    /* Registro antigo, sem o vínculo: o servidor diz de qual cadastro ele é, um só. */
+    cadastroPresumido: d.cadastro_presumido || null,
     /* 0 = vistoria original; 1, 2… = revistorias daquele imóvel. */
     revistoriaSeq: Number(d.revistoria_seq) || 0,
     cliente: d.cliente || "", cpf: d.cpf || "", empreendimento: d.empreendimento || "",
@@ -217,7 +219,7 @@ function mapClienteDaApi(c) {
   return {
     id: c.id, nome: c.nome || "", cpf: c.cpf || "", telefone: c.telefone || "", email: c.email || "",
     instagram: c.instagram || "",
-    construtora: c.construtora || "", empreendimento: c.empreendimento || "", blocoTorre: c.bloco_torre || "", endereco: c.endereco || "",
+    construtora: c.construtora || "", empreendimento: c.empreendimento || "", blocoTorre: c.bloco_torre || "", apartamento: c.apartamento || "", endereco: c.endereco || "",
     servico: c.servico || "", dataDesejada: c.data_desejada || "", horarioDesejado: c.horario_desejado || "",
     observacoes: c.observacoes || "", atendido: !!c.atendido,
     status: c.status || "Em análise", cep: c.cep || "", vistoriadorId: c.vistoriador_id || "",
@@ -245,6 +247,10 @@ function mapClienteDaApi(c) {
     /* O que o registro da vistoria diz de valor e de data. O Atendimento não recebe esses registros em
        /api/docs, e sem isto a conta dele saía diferente da conta da Gerência. */
     valorRegistro: Number(c.valor_registro) || 0, dataRegistro: c.data_registro || "",
+    /* O valor do contrato em vigor, para a cobrança avisar quando os dois não batem. */
+    valorContrato: c.contrato_valor == null || c.contrato_valor === "" ? null : Number(c.contrato_valor), numeroContrato: c.contrato_numero || "",
+    /* De onde veio o pedido de cancelamento: negado, o cadastro volta para lá. */
+    statusAntesDoPedido: c.status_antes_do_pedido || "",
     /* O servidor já diz se este cadastro virou laudo. Sem isso, quem não recebe os registros
        de "docs" (o Atendimento) não conseguia distinguir vistoria em campo de vistoria
        entregue — e contava as duas como "Em vistoria". */
@@ -268,30 +274,26 @@ function mapClienteDaApi(c) {
    misturava dois imóveis do mesmo comprador e, agora, a revistoria com a vistoria original —
    as duas têm o mesmo CPF, e o `find` devolvia sempre a primeira, deixando a revistoria
    nascer com cara de "já vistoriada".
-   Registros antigos, gravados antes de existir o cliente_id, continuam casando pelo CPF;
-   revistoria nunca usa esse atalho, senão adotaria o laudo da vistoria anterior.
+   Registro antigo, gravado antes de existir o cliente_id, é de um cadastro só, e quem diz qual é o
+   servidor (cadastroPresumido): pelo CPF, ele valia para todas as vistorias da pessoa, e um laudo só
+   dava como entregues dois imóveis (auditoria de 26/12/2026).
    A lista vira índice uma vez só (ela é trocada por outra a cada mudança, nunca alterada por dentro): os
    indicadores perguntam por todos os cadastros a cada desenho da tela, e percorrer tudo a cada pergunta pesava. */
 const indicesDeDocs = new WeakMap();
 function indiceDeDocs(docs) {
   let indice = indicesDeDocs.get(docs);
   if (!indice) {
-    indice = { porCadastro: new Map(), porCpf: new Map() };
+    indice = new Map();
     docs.forEach((d) => {
-      const [mapa, chave] = d.clienteId ? [indice.porCadastro, d.clienteId] : [indice.porCpf, (d.cpf || "").replace(/\D/g, "")];
-      if (chave && !mapa.has(chave)) mapa.set(chave, d);
+      const dono = d.clienteId || d.cadastroPresumido;
+      if (dono && !indice.has(dono)) indice.set(dono, d);
     });
     indicesDeDocs.set(docs, indice);
   }
   return indice;
 }
 function docDoCliente(cliente, docs = []) {
-  if (!cliente) return null;
-  const { porCadastro, porCpf } = indiceDeDocs(docs || []);
-  const doCadastro = porCadastro.get(cliente.id);
-  if (doCadastro) return doCadastro;
-  if (cliente.revistoriaDe) return null;
-  return porCpf.get((cliente.cpf || "").replace(/\D/g, "")) || null;
+  return (cliente && indiceDeDocs(docs || []).get(cliente.id)) || null;
 }
 /* Este cadastro já virou laudo? Quem tem os registros de "docs" responde por eles; quem não
    tem (o Atendimento) responde pelo booleano que o servidor manda junto do cadastro. As duas
@@ -302,11 +304,13 @@ function clienteJaTemLaudo(cliente, docs = []) {
 /* O caminho inverso: de qual cadastro veio este registro de vistoria. */
 function clienteDoDoc(doc, clientes = []) {
   if (!doc) return null;
-  const porCadastro = doc.clienteId ? clientes.find((c) => c.id === doc.clienteId) : null;
-  if (porCadastro) return porCadastro;
+  const dono = doc.clienteId || doc.cadastroPresumido;
+  const doCadastro = dono ? clientes.find((c) => c.id === dono) : null;
+  if (doCadastro) return doCadastro;
+  /* Registro de ART feito à mão, sem vínculo: é do pedido de documentação do mesmo CPF, como no servidor. */
   const cpfLimpo = (doc.cpf || "").replace(/\D/g, "");
   if (!cpfLimpo) return null;
-  return clientes.find((c) => !c.revistoriaDe && (c.cpf || "").replace(/\D/g, "") === cpfLimpo) || null;
+  return clientes.find((c) => ehServicoDocumentacao(c) && (c.cpf || "").replace(/\D/g, "") === cpfLimpo) || null;
 }
 /* Etapa atual de um cliente no fluxo completo (cadastro → análise → vistoria → laudo → feedback).
    Antes de existir um "docs" pra esse CPF, quem manda é cliente.status (Em análise/Agendamento
@@ -683,7 +687,7 @@ const STATUS_ATENDIMENTO_INFO = {
   "Em análise": "Seu cadastro foi realizado e está na nossa fila de agendamento. O Atendimento vai escolher o técnico e confirmar a data com você — assim que isso acontecer, o status muda para \"Agendado\".",
   "Agendado": "Sua vistoria está agendada. Em breve nossa equipe entrará em contato.",
   "Cancelamento solicitado": "Recebemos o pedido de cancelamento deste atendimento e ele está sendo concluído pela nossa equipe.",
-  "Cancelado": "Este atendimento foi cancelado. Se precisar de uma nova vistoria, fale com a FN pelo WhatsApp.",
+  "Cancelado": "Este atendimento foi cancelado. Se precisar de outro, fale com a FN pelo WhatsApp.",
   "Vistoria realizada": "Sua vistoria foi realizada com sucesso. Estamos finalizando seu laudo e avisaremos assim que ele for enviado.",
   "Laudo disponível": "Seu laudo foi aprovado! Você já pode baixá-lo no botão abaixo.",
   "Laudo enviado por e-mail": "Seu laudo foi aprovado e enviado para o e-mail cadastrado. Verifique sua caixa de entrada (e o spam).",
@@ -1258,19 +1262,20 @@ function validarIndicadoresLaudo(laudo, ind = calcularIndicadoresLaudo(laudo)) {
 /* Cancelar vistoria: a Gerência decide sozinha, então cancela na hora. Os outros perfis
    pedem, e a Gerência confirma depois — ver CardCancelamentosPendentes. */
 async function cancelarVistoria({ cliente, ehGerencia, updCliente, notify }) {
-  if (ehGerencia) {
-    await updCliente(cliente.id, { status: "Cancelado" });
-    notify("Vistoria cancelada ✓");
-  } else {
-    await updCliente(cliente.id, { status: "Cancelamento solicitado" });
-    notify("Cancelamento solicitado à gerência");
-  }
+  /* updCliente não lança: devolve false e já diz o motivo. Sem olhar, a tela dizia "cancelada ✓" com a
+     vistoria ainda de pé. */
+  if (!(await updCliente(cliente.id, { status: ehGerencia ? "Cancelado" : "Cancelamento solicitado" }))) return;
+  notify(ehGerencia ? "Vistoria cancelada ✓" : "Cancelamento solicitado à gerência");
 }
 
 /* ================= Laudo no modelo novo =================
    Reconstruído dentro do sistema (em vez de usar o arquivo do modelo, que depende do
    runtime de autoria). Mesma estrutura: capa, sumário com indicadores e ICC, gráficos,
    quadro-resumo, fichas com duas fotos e conclusão. Impressão A4 pelo CSS de print. */
+
+/* Telefone e e-mail são da pessoa: o servidor corrige também as outras fichas dela, e a mensagem diz quantas. */
+const nosOutrosAtendimentos = (r) => (r?.outrosAtendimentos
+  ? ` O contato também foi corrigido em ${r.outrosAtendimentos === 1 ? "outro atendimento" : `outros ${r.outrosAtendimentos} atendimentos`} desta pessoa.` : "");
 
 function BarraProporcao({ rotulo, valor, total, cor }) {
   const pct = total ? Math.round((valor / total) * 100) : 0;
@@ -1750,9 +1755,18 @@ function diasDesde(quando) {
   return (Date.now() - d.getTime()) / 86400000;
 }
 
-function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendentes = [], avaliacoes = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], usuarioAtualId = null }) {
+function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendentes = [], avaliacoes = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], falhasConstrutora = [], usuarioAtualId = null }) {
   const itens = [];
   const hojeISO = paraChaveISO(new Date());
+
+  if (perfil === "gerencia" && falhasConstrutora.length) {
+    const primeira = falhasConstrutora[0];
+    itens.push({
+      id: "construtora", urgente: true,
+      texto: `Documentação que não chegou à construtora: ${primeira.cliente}, vistoria em ${primeira.dataVistoria.split("-").reverse().join("/")}${falhasConstrutora.length > 1 ? `, e mais ${falhasConstrutora.length - 1}` : ""}`,
+      onde: { aba: "gerencia", sub: "construtoras" },
+    });
+  }
 
   /* --- Fila do Agendamento --- Atendimento e Gerência agem. */
   if (["atendimento", "gerencia"].includes(perfil)) {
@@ -3065,7 +3079,9 @@ function AppInterno({ session, onLogout }) {
       const r = await apiFetch(`/api/clientes/${id}`, { method: "PATCH", token, body: patch });
       /* Mexeu em dinheiro: o servidor refaz a situação e o recebido e devolve o cadastro como ficou. */
       if (r?.cliente) trocarNoCliente(id, r.cliente);
-      return true;
+      /* O contato novo entrou também nos outros atendimentos da pessoa (ver nosOutrosAtendimentos). */
+      if (r?.outrosAtendimentos) carregarClientes({ silencioso: true });
+      return r || true;
     } catch (e) {
       notify(`Não foi possível atualizar cliente: ${e.message}`);
       /* A lista já mostrava o valor novo (atualização otimista). Recusado, ela volta ao que o
@@ -3074,6 +3090,15 @@ function AppInterno({ session, onLogout }) {
       carregarClientes();
       return false;
     }
+  };
+  /* Trocar os técnicos de duas vistorias do mesmo horário é um pedido só. Em dois, o segundo recusado
+     deixava um técnico com as duas. */
+  const trocarTecnicos = async (clienteId, outroId) => {
+    try {
+      await apiFetch("/api/clientes/trocar-tecnicos", { method: "POST", token, body: { clienteId, outroId } });
+      return true;
+    } catch (e) { notify(`A troca não foi feita: ${e.message}`); return false; }
+    finally { await carregarClientes({ silencioso: true }); }
   };
   /* Pedido de ART/TRT de reforma que era vistoria: o servidor troca o serviço, devolve o
      cadastro ao começo da fila de vistoria e explica quando não dá (documento de reforma
@@ -3135,8 +3160,15 @@ function AppInterno({ session, onLogout }) {
   const padronizarEmpreendimento = async (de, para) => {
     try {
       const r = await apiFetch("/api/clientes/padronizar-empreendimento", { method: "POST", token, body: { de, para } });
-      notify(`${r.atualizados} cadastro(s) atualizado(s) para "${para}" ✓`);
-      await carregarClientes();
+      const t = r.tambem || {};
+      const mais = [[t.registros, "registro(s) de vistoria"], [t.arts, "ART(s) de vistoria"], [t.contas, "conta(s)"], [t.contratos, "rascunho(s) de contrato"]]
+        .filter(([n]) => n > 0).map(([n, nome]) => `${n} ${nome}`);
+      notify([
+        `"${para}" agora vale em ${[`${r.atualizados} cadastro(s)`, ...mais].join(", ")} ✓.`,
+        t.precoRemovido && `Os dois nomes tinham preço: ficou o de "${para}".`,
+        r.nomeAntigoNaLista && `Atenção: "${de}" continua na lista do formulário. Tire em Gerência → Empreendimentos, senão chegam cadastros novos com ele.`,
+      ].filter(Boolean).join(" "));
+      await Promise.all([carregarClientes(), carregarPrecos()]);
     } catch (e) { notify(`Não foi possível padronizar: ${e.message}`); }
   };
 
@@ -3202,6 +3234,17 @@ function AppInterno({ session, onLogout }) {
   };
 
   /* ---- Parceiros/Afiliados: homologação (perfis Gerência e Vendas) ---- */
+  /* Documentação da vistoria que não chegou à construtora. O sistema tenta de novo sozinho, mas endereço
+     errado não se conserta sozinho, e a falha só aparecia para quem abrisse a tela (ver o sino). */
+  const [falhasConstrutora, setFalhasConstrutora] = useState([]);
+  useEffect(() => {
+    if (perfil !== "gerencia") return undefined;
+    const buscar = () => apiFetch("/api/documentacao-construtora/falhas", { token })
+      .then((r) => setFalhasConstrutora(r.falhas || [])).catch(() => { /* fica o que já se sabia; tenta na próxima */ });
+    buscar();
+    const t = setInterval(buscar, 5 * 60 * 1000);
+    return () => clearInterval(t);
+  }, [perfil, token]);
   const [parceiros, setParceiros] = useState([]);
   const [parceirosCarregando, setParceirosCarregando] = useState(false);
   const carregarParceiros = async () => {
@@ -4627,7 +4670,7 @@ function AppInterno({ session, onLogout }) {
               <div style={{ opacity: 0.7 }}>{PERFIL_LABEL[perfil] || perfil}</div>
             </div>
             <SinoNotificacoes
-              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, docs, laudosPendentes, avaliacoes, agendaVistoriador, meusLaudos, parceiros, usuarioAtualId: session.usuario.id })}
+              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, docs, laudosPendentes, avaliacoes, agendaVistoriador, meusLaudos, parceiros, falhasConstrutora, usuarioAtualId: session.usuario.id })}
               onIr={({ aba, sub }) => {
                 if (aba) setAbaTop(aba);
                 if (sub && aba === "qualidade") setAbaQualidade(sub);
@@ -4843,7 +4886,7 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "qualidade" && (
           <AbaQualidade sub={abaQualidade} setSub={setAbaQualidade} token={token} avaliacoes={avaliacoes} carregando={avaliacoesCarregando} docs={docs} docsCarregando={docsCarregando} aprovarAvaliacao={aprovarAvaliacao}
             solicitarExclusaoAvaliacao={solicitarExclusaoAvaliacao} manterAvaliacao={manterAvaliacao} excluirAvaliacao={excluirAvaliacao}
-            clientes={clientesAtivos} todosClientes={clientes} clientesCarregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} preencherComCliente={preencherComCliente}
+            clientes={clientesAtivos} todosClientes={clientes} clientesCarregando={clientesCarregando} updCliente={updCliente} trocarTecnicos={trocarTecnicos} usuarios={usuarios} notify={notify} preencherComCliente={preencherComCliente}
             agendarAgoraId={agendarAgoraId} setAgendarAgoraId={setAgendarAgoraId}
             precos={precos}
             podeAgir={perfil === "atendimento" || perfil === "gerencia"} ehGerencia={perfil === "gerencia"} />
@@ -5881,7 +5924,7 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
       const ok = await atualizarCliente(editando.id, patch);
       if (!ok) return;
       setEditando(null);
-      notify("Cliente atualizado ✓");
+      notify(`Cliente atualizado ✓${nosOutrosAtendimentos(ok)}`);
     } catch (e) { notify(`Erro: ${e.message}`); }
   };
 
@@ -6196,7 +6239,7 @@ function CardIndicadoresQualidade({ clientes = [], docs = [], avaliacoes = [], f
   );
 }
 
-function AbaQualidade({ sub = "fila", setSub, token, clientes, todosClientes = clientes, clientesCarregando, updCliente, usuarios, notify, preencherComCliente, avaliacoes, carregando, docs, docsCarregando, aprovarAvaliacao, solicitarExclusaoAvaliacao, manterAvaliacao, excluirAvaliacao, agendarAgoraId, setAgendarAgoraId, podeAgir = false, ehGerencia = false, precos = [] }) {
+function AbaQualidade({ sub = "fila", setSub, token, clientes, todosClientes = clientes, clientesCarregando, updCliente, trocarTecnicos, usuarios, notify, preencherComCliente, avaliacoes, carregando, docs, docsCarregando, aprovarAvaliacao, solicitarExclusaoAvaliacao, manterAvaliacao, excluirAvaliacao, agendarAgoraId, setAgendarAgoraId, podeAgir = false, ehGerencia = false, precos = [] }) {
   const [diaParaAbrir, setDiaParaAbrir] = useState(null); // data (ISO) que o calendário deve abrir já selecionada
   // Etapa escolhida nos indicadores — filtra a lista da sub-aba aberta. Fica aqui (e não em
   // cada sub-aba) pra que o filtro continue valendo ao trocar de sub-aba.
@@ -6218,8 +6261,8 @@ function AbaQualidade({ sub = "fila", setSub, token, clientes, todosClientes = c
         docs={docs} avaliacoes={avaliacoes} filtroEtapa={filtroEtapa} />}
       {sub === "feedback" && <AbaQualidadeFeedback avaliacoes={avaliacoes} carregando={carregando} clientes={clientes} clientesCarregando={clientesCarregando} docs={docs} docsCarregando={docsCarregando} aprovarAvaliacao={aprovarAvaliacao}
         solicitarExclusaoAvaliacao={solicitarExclusaoAvaliacao} manterAvaliacao={manterAvaliacao} excluirAvaliacao={excluirAvaliacao} podeAgir={podeAgir} ehGerencia={ehGerencia} filtroEtapa={filtroEtapa} />}
-      {sub === "analise" && <AbaQualidadeAnalise clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} ehGerencia={ehGerencia} onAbrirFila={() => setSub("fila")} diaParaAbrir={diaParaAbrir} aoAbrirDia={() => setDiaParaAbrir(null)} filtroEtapa={filtroEtapa} aoTrocarEtapa={setFiltroEtapa} />}
-      {sub === "fila" && <AbaQualidadeFila clientes={clientes} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} />}
+      {sub === "analise" && <AbaQualidadeAnalise clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente} trocarTecnicos={trocarTecnicos} usuarios={usuarios} notify={notify} podeAgir={podeAgir} ehGerencia={ehGerencia} onAbrirFila={() => setSub("fila")} diaParaAbrir={diaParaAbrir} aoAbrirDia={() => setDiaParaAbrir(null)} filtroEtapa={filtroEtapa} aoTrocarEtapa={setFiltroEtapa} />}
+      {sub === "fila" && <AbaQualidadeFila clientes={clientes} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} ehGerencia={ehGerencia} />}
     </div>
   );
 }
@@ -6545,6 +6588,9 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
   /* O pagamento pelo link muda o cadastro por fora: o que estava sendo preenchido aqui perde o sentido. */
   useEffect(() => { setPagamento("Pendente"); setDados(PAGAMENTO_NOVO()); }, [nadaEntrou]);
 
+  /* O contrato é escrito noutra tela, e nada dizia que os dois valores não batiam. */
+  const contratoDiz = cliente.valorContrato != null && valorDoCadastro != null && !cancelado && Math.abs(cliente.valorContrato - valorDoCadastro) >= 0.01
+    ? `O contrato ${cliente.numeroContrato} diz ${fmtReal(cliente.valorContrato)}, e ${lancado ? "o valor cobrado é" : "a sugestão aqui é"} ${fmtReal(valorDoCadastro)}. Confira qual é o certo.` : "";
   const valorMudou = mexeu && !Object.is(valor, valorDoCadastro);
   /* Ainda não lançado, o botão fica aceso mesmo sem mexer em nada: confirmar a sugestão como ela veio é
      justamente o trabalho. */
@@ -6651,6 +6697,7 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
         )}
       </div>
       )}
+      {contratoDiz && <div style={{ fontSize: 12, color: "#B26A00", fontWeight: 700, lineHeight: 1.4 }}>{contratoDiz}</div>}
       {/* De onde vem o número: é o mesmo que o Financeiro está contando enquanto ninguém lança. */}
       {!cancelado && (mudouPorFora || sugerido > 0 || !lancado) && (
         <div style={{ fontSize: 11.5, color: "#8593a8", marginTop: -4 }}>
@@ -7312,6 +7359,7 @@ function vistoriaNoMesmoHorario(clientes = [], { clienteId, vistoriadorId, data,
   return clientes.find((o) =>
     o.id !== clienteId &&
     (o.status === "Vistoria agendada" || o.status === "Em vistoria") &&
+    !o.temLaudo && // vistoria já feita não ocupa o horário (o servidor decide igual, em agenda-tecnico.js)
     String(o.vistoriadorId) === String(vistoriadorId) &&
     o.dataDesejada === data && o.horarioDesejado === horario
   ) || null;
@@ -7325,7 +7373,8 @@ function vistoriaNoMesmoHorario(clientes = [], { clienteId, vistoriadorId, data,
    Atendimento escolhe técnico, data e horário no próprio cartão (já vêm os que o cliente pediu) e
    agenda num clique — só então o cliente lê "Agendado". O servidor recusa agendar sem os três
    (faltaParaAgendar, em status-cliente.js). "Recusar" reaproveita o status "Cancelado" — não
-   existe um status "Recusado" à parte. */
+   existe um status "Recusado" à parte. Quem cancela é a Gerência: do Atendimento, a recusa vira pedido de
+   cancelamento, como na vistoria agendada. */
 const STATUS_FILA_ESPERA = ["Em análise", "Agendamento aprovado"];
 function naFilaDeEspera(c) {
   return STATUS_FILA_ESPERA.includes(c.status) && !ehServicoDocumentacao(c);
@@ -7807,7 +7856,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
 }
 
 /* Painel lateral: agenda completa do dia clicado + atalho pra agendar uma nova vistoria. */
-function PainelDiaAgendamento({ diaISO, clientes = [], naFila = [], cancelamentoPedido = [], docs = [], todosClientes = [], vistoriadores = [], onFechar, onAgendarNovo, podeAgir, ehGerencia = false, updCliente, notify }) {
+function PainelDiaAgendamento({ diaISO, clientes = [], naFila = [], cancelamentoPedido = [], docs = [], todosClientes = [], vistoriadores = [], onFechar, onAgendarNovo, podeAgir, ehGerencia = false, updCliente, trocarTecnicos, notify }) {
   const [confirmandoCancelamento, setConfirmandoCancelamento] = useState(null);
   const [trocandoIds, setTrocandoIds] = useState([]);
   const [propondoTroca, setPropondoTroca] = useState(null);
@@ -7868,23 +7917,11 @@ function PainelDiaAgendamento({ diaISO, clientes = [], naFila = [], cancelamento
     return terceira ? "Escolha outro." : null;
   };
 
-  /* Sem rota de troca no backend, são dois PATCH. Se o segundo falha, o primeiro é desfeito:
-     parar no meio deixaria o técnico novo com as duas vistorias no mesmo horário. */
   const trocarEntreSi = async ({ alvo, outro, novoId }) => {
     const antigoId = alvo.vistoriadorId;
     const nome = (id) => vistoriadores.find((v) => String(v.id) === String(id))?.nome || "o técnico";
     setTrocandoIds([alvo.id, outro.id]);
-    try {
-      if (await updCliente(alvo.id, { vistoriadorId: novoId })) {
-        if (await updCliente(outro.id, { vistoriadorId: antigoId })) {
-          notify(`Técnicos trocados ✓ — ${alvo.nome} com ${nome(novoId)}, ${outro.nome} com ${nome(antigoId)}`);
-        } else if (await updCliente(alvo.id, { vistoriadorId: antigoId })) {
-          notify(`A troca não foi feita: o servidor recusou. ${alvo.nome} continua com ${nome(antigoId)}.`);
-        } else {
-          notify(`Atenção: ${nome(novoId)} ficou com duas vistorias às ${alvo.horarioDesejado}. Confira o dia.`);
-        }
-      }
-    } catch (e) { notify(`Não foi possível trocar os técnicos: ${e.message}`); }
+    if (await trocarTecnicos(alvo.id, outro.id)) notify(`Técnicos trocados ✓ — ${alvo.nome} com ${nome(novoId)}, ${outro.nome} com ${nome(antigoId)}`);
     setTrocandoIds([]);
   };
   /* Cancelar continua fora de quem já está em campo: a vistoria começou, e desmarcar por aqui
@@ -7997,6 +8034,8 @@ function PainelDiaAgendamento({ diaISO, clientes = [], naFila = [], cancelamento
           setConfirmandoCancelamento(null);
           await cancelarVistoria({ cliente: alvo, ehGerencia, updCliente, notify });
         }}
+        /* "Cancelar" ao lado de "Excluir", numa pergunta sobre cancelar, dizia o contrário do que cada um faz. */
+        rotuloCancelar="Voltar" rotuloConfirmar={ehGerencia ? "Sim, cancelar" : "Pedir cancelamento"}
         onCancel={() => setConfirmandoCancelamento(null)} />
       </div>
 
@@ -8128,7 +8167,7 @@ function FormAgendarVistoria({ diaInicial, vistoriadores = [], clientesParaAgend
 /* Agendar ou recusar quem está na Fila de espera. Agendar grava técnico, data, horário e "Vistoria
    agendada" de uma vez — é o que o cliente passa a ler como "Agendado" no portal. Não existe mais
    "aprovar sem técnico": quem ainda não tem técnico simplesmente continua na fila. */
-function useAgendamentoFila(clientes, vistoriadores, updCliente, notify) {
+function useAgendamentoFila(clientes, vistoriadores, updCliente, notify, { ehGerencia, perguntar }) {
   const agendar = async (c, { vistoriadorId, data, horario }) => {
     if (!vistoriadorId || !data || !horario) { notify("Escolha o técnico, a data e o horário para agendar."); return false; }
     if (!confirmarDataDistante(data)) return false;
@@ -8144,9 +8183,15 @@ function useAgendamentoFila(clientes, vistoriadores, updCliente, notify) {
     return true;
   };
 
-  // updCliente não lança: devolve false e já avisa o motivo.
+  /* Era um clique só, sem pergunta, e o cadastro sumia da fila cancelado. */
   const recusar = async (c) => {
-    if (await updCliente(c.id, { status: "Cancelado" })) notify("Cadastro recusado");
+    if (!(await perguntar(ehGerencia
+      ? { titulo: "Recusar este cadastro?", mensagem: `${c.nome} sai da fila de espera, e o portal passa a mostrar "Cancelado".`, confirmar: "Recusar", cor: "#C62828" }
+      : { titulo: "Pedir a recusa deste cadastro?", mensagem: `${c.nome} sai da fila de espera, e a Gerência decide se cancela ou devolve à fila.`, confirmar: "Pedir recusa", cor: "#C62828" }))) return;
+    // updCliente não lança: devolve false e já avisa o motivo.
+    if (await updCliente(c.id, { status: ehGerencia ? "Cancelado" : "Cancelamento solicitado" })) {
+      notify(ehGerencia ? "Cadastro recusado ✓" : "Recusa pedida à Gerência ✓");
+    }
   };
 
   return { agendar, recusar };
@@ -8155,7 +8200,7 @@ function useAgendamentoFila(clientes, vistoriadores, updCliente, notify) {
 /* ================= Agendamento · Calendário (chave "analise"): calendário operacional =================
    Era "Análise", com a aprovação dos cadastros que chegavam com data. Desde nov/2026 todo cadastro
    novo vai para a Fila de espera, e aqui ficam o calendário e o aviso de quantos esperam. */
-function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente, usuarios = [], notify, podeAgir = false, ehGerencia = false, onAbrirFila, diaParaAbrir, aoAbrirDia, filtroEtapa = null, aoTrocarEtapa }) {
+function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente, trocarTecnicos, usuarios = [], notify, podeAgir = false, ehGerencia = false, onAbrirFila, diaParaAbrir, aoAbrirDia, filtroEtapa = null, aoTrocarEtapa }) {
   const [mesRef, setMesRef] = useState(() => { const h = new Date(); return new Date(h.getFullYear(), h.getMonth(), 1); });
   const [diaSelecionado, setDiaSelecionado] = useState(null);
   const [filtroTecnicos, setFiltroTecnicos] = useState(() => new Set());
@@ -8253,7 +8298,7 @@ function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente,
       {diaSelecionado && (
         <PainelDiaAgendamento diaISO={diaSelecionado} clientes={noDia.filter((c) => apareceNoCalendario(c, docs, filtroEtapa))}
           naFila={filtroEtapa ? [] : noDia.filter(pediuDiaNaFila)} cancelamentoPedido={noDia.filter((c) => cancelamentoEmDecisao(c, docs))} docs={docs} todosClientes={clientes} vistoriadores={vistoriadores} podeAgir={podeAgir} ehGerencia={ehGerencia}
-          updCliente={updCliente} notify={notify}
+          updCliente={updCliente} trocarTecnicos={trocarTecnicos} notify={notify}
           onFechar={() => setDiaSelecionado(null)}
           onAgendarNovo={() => setAgendando({ dataDesejada: diaSelecionado })} />
       )}
@@ -8325,12 +8370,13 @@ const LIMITE_FILA_COM_DATA = 6;
    - **Sem data ou horário**: as colunas por empreendimento de antes, com os novos no topo de cada
      coluna — no fim da coluna eles ficavam escondidos pela rolagem.
    Os novos (chegaram hoje ou ontem) têm faixa própria no cartão e o filtro "Só os novos". */
-function AbaQualidadeFila({ clientes = [], carregando, updCliente, usuarios = [], notify, podeAgir = false }) {
+function AbaQualidadeFila({ clientes = [], carregando, updCliente, usuarios = [], notify, podeAgir = false, ehGerencia = false }) {
   const [busca, setBusca] = useState("");
   const [soNovos, setSoNovos] = useState(false);
   const [verTodosComData, setVerTodosComData] = useState(false);
   const vistoriadores = usuarios.filter((u) => fazVistoria(u) && u.ativo);
-  const { agendar, recusar } = useAgendamentoFila(clientes, vistoriadores, updCliente, notify);
+  const [perguntar, pergunta] = usePergunta();
+  const { agendar, recusar } = useAgendamentoFila(clientes, vistoriadores, updCliente, notify, { ehGerencia, perguntar });
 
   const termo = busca.trim().toLowerCase();
   const fila = clientes.filter((c) =>
@@ -8369,6 +8415,7 @@ function AbaQualidadeFila({ clientes = [], carregando, updCliente, usuarios = []
 
   return (
     <Card icon={Clock} titulo={fila.length > 0 ? `${fila.length} na fila de espera` : "Fila de espera"}>
+      {pergunta}
       <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px", lineHeight: 1.5 }}>
         Todo cadastro novo de vistoria e todo pedido de revistoria chegam aqui. <strong>Nada desta lista está na
         agenda do técnico</strong> até você escolher o técnico, a data e o horário (já vêm os que o cliente pediu) e
@@ -8671,6 +8718,7 @@ function AbaQualidadeVistoria({ clientes = [], docs = [], carregando, updCliente
           setConfirmandoCancelamento(null);
           await cancelarVistoria({ cliente: alvo, ehGerencia, updCliente, notify });
         }}
+        rotuloCancelar="Voltar" rotuloConfirmar={ehGerencia ? "Sim, cancelar" : "Pedir cancelamento"}
         onCancel={() => setConfirmandoCancelamento(null)} />
 
     </Card>
@@ -11382,21 +11430,23 @@ function CardCancelamentosPendentes({ clientes = [], usuarios = [], updCliente, 
   const pendentes = clientes.filter((c) => c.status === "Cancelamento solicitado");
   const nomeVistoriador = (id) => usuarios.find((u) => String(u.id) === String(id))?.nome || "—";
 
+  /* Negado, o pedido volta para onde estava. Quem ainda esperava na fila ia para "Vistoria agendada" sem
+     técnico. Pedido antigo não guardava de onde veio: com técnico e dia, era da agenda. */
+  const voltaPara = (c) => c.statusAntesDoPedido || (c.vistoriadorId && c.dataDesejada ? "Vistoria agendada" : "Em análise");
+  const eraDaFila = (c) => STATUS_FILA_ESPERA.includes(voltaPara(c));
   const apagar = async (c) => {
-    try { await updCliente(c.id, { status: "Cancelado" }); notify("Vistoria cancelada ✓"); }
-    catch (e) { notify(`Erro: ${e.message}`); }
+    if (await updCliente(c.id, { status: "Cancelado" })) notify(eraDaFila(c) ? "Cadastro cancelado ✓" : "Vistoria cancelada ✓");
   };
   const manter = async (c) => {
-    try { await updCliente(c.id, { status: "Vistoria agendada" }); notify("Agendamento mantido"); }
-    catch (e) { notify(`Erro: ${e.message}`); }
+    if (await updCliente(c.id, { status: voltaPara(c) })) notify(eraDaFila(c) ? `${c.nome} voltou para a fila de espera ✓` : "Agendamento mantido ✓");
   };
 
   if (pendentes.length === 0) return null;
 
   return (
-    <Card icon={AlertTriangle} titulo={`Cancelamentos de vistoria pendentes (${pendentes.length})`}>
+    <Card icon={AlertTriangle} titulo={`Cancelamentos pendentes (${pendentes.length})`}>
       <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-        O Atendimento pediu para cancelar estas vistorias já agendadas. Decida se apaga o compromisso ou mantém como estava.
+        A equipe pediu para cancelar estes atendimentos. Decida se cancela ou mantém como estava.
       </p>
       <div style={{ display: "grid", gap: 10 }}>
         {pendentes.map((c) => (
@@ -11404,13 +11454,13 @@ function CardCancelamentosPendentes({ clientes = [], usuarios = [], updCliente, 
             <div style={{ flex: 1, minWidth: 200 }}>
               <div style={{ fontWeight: 700, fontSize: 14 }}>{c.nome}</div>
               <div style={{ fontSize: 12.5, color: "#65758b" }}>
-                {c.empreendimento || c.endereco || "—"} · {c.dataDesejada ? c.dataDesejada.split("-").reverse().join("/") : "sem data"}{c.horarioDesejado ? ` · ${c.horarioDesejado}` : ""} · técnico: {nomeVistoriador(c.vistoriadorId)}
+                {c.empreendimento || c.endereco || "—"} · {c.dataDesejada ? c.dataDesejada.split("-").reverse().join("/") : "sem data"}{c.horarioDesejado ? ` · ${c.horarioDesejado}` : ""} · {eraDaFila(c) ? "ainda na fila de espera, sem agendamento" : `técnico: ${nomeVistoriador(c.vistoriadorId)}`}
               </div>
             </div>
             <button className="btn-ghost" style={{ color: "#C62828", background: CINZA_CLARO }} onClick={() => apagar(c)}>
-              <Trash2 size={14} /> Apagar
+              <Trash2 size={14} /> Cancelar atendimento
             </button>
-            <button className="btn-solid" onClick={() => manter(c)}>Manter agendamento</button>
+            <button className="btn-solid" onClick={() => manter(c)}>{eraDaFila(c) ? "Devolver à fila" : "Manter agendamento"}</button>
           </div>
         ))}
       </div>
@@ -12471,7 +12521,7 @@ function AbaPerfilCliente({ clientes = [], usuarios = [], token, notify, atualiz
          forma otimista, então "salvo ✓" sem confirmação viraria um dado errado na tela. */
       const ok = await atualizarCliente(form.id, patch);
       if (ok) {
-        notify("Cadastro atualizado ✓");
+        notify(`Cadastro atualizado ✓${nosOutrosAtendimentos(ok)}`);
         await carregar(form.id);
       }
     } catch (e) { notify(`Erro ao salvar: ${e.message}`); }
@@ -13154,8 +13204,7 @@ function AbaGerenciaPainelEstrategico({
      Antes este painel somava só o valor gravado no registro da vistoria, que a vistoria feita
      pelo sistema não preenche: o painel mostrava quase zero enquanto o Financeiro mostrava o
      faturamento inteiro. */
-  const precoPorChavePainel = {};
-  precos.forEach((p) => { precoPorChavePainel[normalizarChaveEmpreendimento(p.empreendimento)] = p; });
+  const precoPorChavePainel = indexarPrecos(precos);
   const fichaPorCliente = {};
   clientes.forEach((c) => { fichaPorCliente[c.id] = fichaFinanceira(c, docDoCliente(c, docs), precoPorChavePainel); });
   const realizados = clientes.filter((c) => fichaPorCliente[c.id]?.faturado);
@@ -14547,6 +14596,15 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
     .sort((a, b) => a.empreendimento.localeCompare(b.empreendimento, "pt-BR"));
 
   const comPreco = [...porNome.keys()].filter((n) => temAlgumPreco(precoPorNome[n])).length;
+  /* O mesmo prédio escrito de dois jeitos: o preço que vale é um só (indexarPrecos), e mexer no outro não
+     muda nada. O servidor já não deixa criar o segundo; aqui aparecem os que existem. */
+  const precoQueVale = indexarPrecos(precos);
+  const nomesPorChave = new Map();
+  [...porNome.keys()].filter((n) => precoPorNome[n]).forEach((n) => {
+    const chave = normalizarChaveEmpreendimento(n);
+    nomesPorChave.set(chave, [...(nomesPorChave.get(chave) || []), n]);
+  });
+  const repetidos = [...nomesPorChave].filter(([, nomes]) => nomes.length > 1);
 
   return (
     <Card icon={DollarSign} titulo="Preços por empreendimento">
@@ -14555,6 +14613,14 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
         cobrança e, enquanto ninguém lança o valor do cliente, é o que conta na receita. Ao mudar um preço, os pedidos anteriores continuam
         com o preço da época. Revistoria sem preço fica em "Falta lançar", na cobrança, até alguém pôr o valor.
       </p>
+      {repetidos.length > 0 && (
+        <div style={{ background: "#FFF8E6", border: "1px solid #F0D9A8", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#8a5a00", lineHeight: 1.5, marginBottom: 14 }}>
+          <strong>Empreendimento com dois preços.</strong> Parece o mesmo prédio, escrito de jeitos diferentes. Só um preço vale; remova o outro da lista.
+          {repetidos.map(([chave, nomes]) => (
+            <div key={chave}>• {nomes.map((n) => `"${n}"`).join(" e ")}: vale o de "{precoQueVale[chave]?.empreendimento}".</div>
+          ))}
+        </div>
+      )}
 
       {adicionarEmpreendimento && (
         <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap", alignItems: "flex-end", background: CINZA_CLARO, borderRadius: 10, padding: 12 }}>
@@ -14687,13 +14753,8 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     ehGerenciaPorId[u.id] = u.role === "gerencia";
   });
 
-  const precoPorChave = {};
-  const nomeCanonicoPorChave = {};
-  precos.forEach((p) => {
-    const chave = normalizarChaveEmpreendimento(p.empreendimento);
-    precoPorChave[chave] = p;
-    nomeCanonicoPorChave[chave] = p.empreendimento;
-  });
+  const precoPorChave = indexarPrecos(precos);
+  const nomeCanonicoPorChave = Object.fromEntries(Object.entries(precoPorChave).map(([chave, p]) => [chave, p.empreendimento]));
 
   /* O que conta como serviço entregue.
      Antes a vistoria entrava na receita quando o cadastro estava marcado como "atendido" —
@@ -19042,7 +19103,8 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   /* Chaves de duplicata — duas, e não uma. A planilha de controle interno não tem CPF e a das
      respostas do formulário tem: casar só por CPF deixaria a mesma pessoa entrar duas vezes, uma
      por planilha. O empreendimento entra na chave porque quem comprou duas unidades tem dois
-     atendimentos legítimos com o mesmo CPF — e a revistoria repete o CPF de propósito. */
+     atendimentos legítimos com o mesmo CPF — e a revistoria repete o CPF de propósito. A chave acha os
+     candidatos; quem decide é o mesmoAtendimento, logo abaixo. */
   const chavesDeCadastro = (nome, cpf, empreendimento) => {
     const obra = normalizarChaveEmpreendimento(empreendimento);
     const chaves = [];
@@ -19052,10 +19114,21 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
     if (nomeLimpo) chaves.push(`nome:${nomeLimpo}||${obra}`);
     return chaves;
   };
+  /* A vistoria e a ART da mesma pessoa, ou os dois apartamentos dela no mesmo prédio, eram dados como
+     repetidos, e o segundo ficava fora da carga. Sem a unidade de um dos lados não dá para saber se é
+     outra, e aí continua valendo como repetido. */
+  const tipoDeServico = (r) => (ehServicoDocumentacao(r) ? "documentacao" : r.revistoriaDe || /revistoria/i.test(r.servico || "") ? "revistoria" : "vistoria");
+  const partesDaUnidade = (r) => (semAcentoMinusculo(`${r.blocoTorre || ""} ${r.apartamento || ""}`).match(/\d+|\b[a-z]\b/g) || []).map((p) => (/^\d/.test(p) ? String(Number(p)) : p));
+  const mesmoAtendimento = (a, b) => {
+    if (tipoDeServico(a) !== tipoDeServico(b)) return false;
+    const [x, y] = [partesDaUnidade(a), partesDaUnidade(b)];
+    return x.every((p) => y.includes(p)) || y.every((p) => x.includes(p));
+  };
+  const guardarNaChave = (mapaChaves, chaves, r) => chaves.forEach((k) => mapaChaves.set(k, [...(mapaChaves.get(k) || []), r]));
+  const acharRepetido = (mapaChaves, chaves, r) => chaves.flatMap((k) => mapaChaves.get(k) || []).find((outro) => mesmoAtendimento(outro, r)) || null;
   const cadastroPorChave = useMemo(() => {
     const mapaChaves = new Map();
-    clientes.forEach((c) => chavesDeCadastro(c.nome, c.cpf, c.empreendimento)
-      .forEach((k) => { if (!mapaChaves.has(k)) mapaChaves.set(k, c); }));
+    clientes.forEach((c) => guardarNaChave(mapaChaves, chavesDeCadastro(c.nome, c.cpf, c.empreendimento), c));
     return mapaChaves;
   }, [clientes]);
 
@@ -19168,7 +19241,7 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   const novosNaLista = nomesPadronizados.filter((n) => !oficiaisNormalizados.has(normalizarChaveEmpreendimento(n)));
 
   const registros = useMemo(() => {
-    const vistas = new Set();
+    const vistas = new Map();
     return linhasBrutas.map((bruto) => {
       const escolha = padronizacao[bruto.empreendimento];
       const registro = {
@@ -19183,12 +19256,12 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
 
       const chaves = chavesDeCadastro(registro.nome, registro.cpf, registro.empreendimento);
       let duplicata = null, existente = null;
-      if (chaves.some((k) => vistas.has(k))) { duplicata = "planilha"; problemas.push("repetida na planilha"); }
+      if (acharRepetido(vistas, chaves, registro)) { duplicata = "planilha"; problemas.push("repetida na planilha"); }
       else {
-        existente = chaves.map((k) => cadastroPorChave.get(k)).find(Boolean) || null;
+        existente = acharRepetido(cadastroPorChave, chaves, registro);
         if (existente) { duplicata = "sistema"; problemas.push("já existe no sistema"); }
       }
-      chaves.forEach((k) => vistas.add(k));
+      guardarNaChave(vistas, chaves, registro);
       /* Preço de tabela é por empreendimento e por serviço: a mesma obra cobra um valor pela
          vistoria e outro pela ART. Por isso o grupo do passo 6 é o par, não só a obra. */
       const chaveEmp = normalizarChaveEmpreendimento(registro.empreendimento);
