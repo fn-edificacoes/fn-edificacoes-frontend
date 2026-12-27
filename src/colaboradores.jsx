@@ -131,7 +131,7 @@ function useFolhaDoMes({ token, apiFetch, mes }) {
 /* ============================================================ */
 export default function AbaColaboradores({
   token, apiFetch, notify, usuarios = [], carregando, criarUsuario, atualizarUsuario, salvarPerfilTecnico,
-  usuarioAtualId, clientes = [], docs = [], fin, aoAbrirFolha,
+  usuarioAtualId, clientes = [], docs = [], vistoriasDaEquipe, fin, aoAbrirFolha,
 }) {
   const [busca, setBusca] = useState("");
   const [filtroArea, setFiltroArea] = useState("");
@@ -220,7 +220,7 @@ export default function AbaColaboradores({
 
       {selecionado && (
         <FichaColaborador key={selecionado.id} u={selecionado} sub={sub} setSub={setSub} onFechar={() => setSelecionadoId(null)}
-          token={token} apiFetch={apiFetch} notify={notify} clientes={clientes} docs={docs} fin={fin}
+          token={token} apiFetch={apiFetch} notify={notify} clientes={clientes} docs={docs} vistoriasDaEquipe={vistoriasDaEquipe} fin={fin}
           mes={mes} setMes={setMes} folhaDoMes={folhaDoMes} naFolha={pessoaNaFolha(selecionado.id)}
           atualizarUsuario={atualizarUsuario} salvarPerfilTecnico={salvarPerfilTecnico}
           ehVoce={String(selecionado.id) === String(usuarioAtualId)} aoAbrirFolha={aoAbrirFolha} />
@@ -308,23 +308,25 @@ function SeletorMes({ mes, setMes, aoRecarregar, carregando }) {
 }
 
 /* ---------- Painel ---------- */
-function SubPainel({ u, clientes, docs, fin, mes, setMes, folhaDoMes, naFolha }) {
+function SubPainel({ u, clientes, docs, vistoriasDaEquipe, fin, mes, setMes, folhaDoMes, naFolha }) {
   const id = String(u.id);
   const hoje = hojeIso();
   const tecnico = fazVistoria(u);
 
+  /* A regra do que é feita, agendada e aprovada é a do App (a mesma do Painel estratégico). Os campos "relatorio"
+     e "status" do registro são digitados à mão, e o dia do registro vem vazio quando o laudo nasce no sistema: por
+     eles, laudo entregue aparecia como não aprovado e o mês como zero (auditoria de 26/12/2026). */
   const vistorias = useMemo(() => {
     if (!tecnico) return null;
-    const escalados = clientes.filter((c) => String(c.vistoriadorId || "") === id);
-    const feitos = docs.filter((d) => String(d.vistoriadorId || "") === id);
-    const feitosNoMes = feitos.filter((d) => String(d.data || "").slice(0, 7) === mes);
-    const idsComLaudo = new Set(feitos.map((d) => String(d.clienteId || "")).filter(Boolean));
-    const proximas = escalados
-      .filter((c) => c.dataDesejada && c.dataDesejada >= hoje && !idsComLaudo.has(String(c.id)))
-      .sort((a, b) => `${a.dataDesejada} ${a.horarioDesejado}`.localeCompare(`${b.dataDesejada} ${b.horarioDesejado}`));
-    const laudoPendente = feitos.filter((d) => !/aprovad|entregue|enviad/i.test(`${d.relatorio} ${d.status}`));
-    return { escalados, feitos, feitosNoMes, proximas, laudoPendente };
-  }, [tecnico, clientes, docs, id, mes, hoje]);
+    const minhas = vistoriasDaEquipe(clientes, docs).filter((v) => v.tecnicoId === id);
+    const feitas = minhas.filter((v) => !v.aberta);
+    return {
+      feitas, feitasNoMes: feitas.filter((v) => v.dia.slice(0, 7) === mes),
+      laudoPendente: feitas.filter((v) => !v.laudoAprovado),
+      proximas: minhas.filter((v) => v.aberta && v.dia >= hoje).map((v) => v.cliente)
+        .sort((a, b) => `${a.dataDesejada} ${a.horarioDesejado}`.localeCompare(`${b.dataDesejada} ${b.horarioDesejado}`)),
+    };
+  }, [tecnico, vistoriasDaEquipe, clientes, docs, id, mes, hoje]);
 
   const despesas = useMemo(() => (fin?.despesas || []).filter((d) => String(d.colaboradorId || "") === id), [fin?.despesas, id]);
   const despesasMes = despesas.filter((d) => String(d.data || "").slice(0, 7) === mes);
@@ -351,8 +353,8 @@ function SubPainel({ u, clientes, docs, fin, mes, setMes, folhaDoMes, naFolha })
       {vistorias && (
         <Bloco titulo="Vistorias" Icon={Wrench}>
           <div style={gradeKpi}>
-            <Kpi label={`Realizadas em ${rotuloMes(mes)}`} valor={vistorias.feitosNoMes.length} Icon={CheckCircle} cor={VERDE} />
-            <Kpi label="Realizadas no total" valor={vistorias.feitos.length} Icon={ClipboardCheck} />
+            <Kpi label={`Realizadas em ${rotuloMes(mes)}`} valor={vistorias.feitasNoMes.length} Icon={CheckCircle} cor={VERDE} />
+            <Kpi label="Realizadas no total" valor={vistorias.feitas.length} Icon={ClipboardCheck} />
             <Kpi label="Próximas agendadas" valor={vistorias.proximas.length} Icon={CalendarDays} cor={AZUL_MEDIO} />
             <Kpi label="Laudos ainda não aprovados" valor={vistorias.laudoPendente.length} Icon={Clock} cor={vistorias.laudoPendente.length ? AMBAR : "#8593a8"} />
           </div>

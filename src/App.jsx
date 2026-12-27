@@ -208,6 +208,8 @@ function mapDocDaApi(d) {
     status: d.status || "Agendado", statusCliente: d.status_cliente || "Agendado",
     vistoriadorId: d.vistoriador_id || null, atualizadoEm: d.atualizado_em || d.atualizadoEm || null,
     statusProducao: d.status_producao || "Recebido",
+    /* A situação do próprio laudo (aprovado, devolvido…); vazia quando ainda não há laudo no sistema. */
+    laudoStatus: d.laudo_status || "",
   };
 }
 /* Converte um cadastro de Cliente vindo do banco (snake_case) para o formato usado no app (camelCase) */
@@ -267,15 +269,29 @@ function mapClienteDaApi(c) {
    as duas têm o mesmo CPF, e o `find` devolvia sempre a primeira, deixando a revistoria
    nascer com cara de "já vistoriada".
    Registros antigos, gravados antes de existir o cliente_id, continuam casando pelo CPF;
-   revistoria nunca usa esse atalho, senão adotaria o laudo da vistoria anterior. */
+   revistoria nunca usa esse atalho, senão adotaria o laudo da vistoria anterior.
+   A lista vira índice uma vez só (ela é trocada por outra a cada mudança, nunca alterada por dentro): os
+   indicadores perguntam por todos os cadastros a cada desenho da tela, e percorrer tudo a cada pergunta pesava. */
+const indicesDeDocs = new WeakMap();
+function indiceDeDocs(docs) {
+  let indice = indicesDeDocs.get(docs);
+  if (!indice) {
+    indice = { porCadastro: new Map(), porCpf: new Map() };
+    docs.forEach((d) => {
+      const [mapa, chave] = d.clienteId ? [indice.porCadastro, d.clienteId] : [indice.porCpf, (d.cpf || "").replace(/\D/g, "")];
+      if (chave && !mapa.has(chave)) mapa.set(chave, d);
+    });
+    indicesDeDocs.set(docs, indice);
+  }
+  return indice;
+}
 function docDoCliente(cliente, docs = []) {
   if (!cliente) return null;
-  const porCadastro = docs.find((d) => d.clienteId && d.clienteId === cliente.id);
-  if (porCadastro) return porCadastro;
+  const { porCadastro, porCpf } = indiceDeDocs(docs || []);
+  const doCadastro = porCadastro.get(cliente.id);
+  if (doCadastro) return doCadastro;
   if (cliente.revistoriaDe) return null;
-  const cpfLimpo = (cliente.cpf || "").replace(/\D/g, "");
-  if (!cpfLimpo) return null;
-  return docs.find((d) => !d.clienteId && (d.cpf || "").replace(/\D/g, "") === cpfLimpo) || null;
+  return porCpf.get((cliente.cpf || "").replace(/\D/g, "")) || null;
 }
 /* Este cadastro já virou laudo? Quem tem os registros de "docs" responde por eles; quem não
    tem (o Atendimento) responde pelo booleano que o servidor manda junto do cadastro. As duas
@@ -317,6 +333,44 @@ function etapaVistoriaCliente(cliente, docs = []) {
   if (cliente.status === "Vistoria agendada") return "Vistoria agendada";
   if (cliente.status === "Cancelado" || cliente.status === "Cancelamento solicitado") return null;
   return "Solicitação de vistoria";
+}
+/* O status do cadastro para em "Vistoria agendada" quando o laudo nasce. As telas que contavam por ele
+   somavam vistoria entregue como "em andamento", cancelada como atrasada e pedido na fila como vistoria
+   marcada (auditoria de 26/12/2026). As perguntas de sempre, com uma resposta só: */
+/* Marcada ou em campo, e ainda sem laudo. */
+const vistoriaEmAberto = (cliente, docs = []) => !ehHistorico(cliente)
+  && ["Vistoria agendada", "Em vistoria"].includes(etapaVistoriaCliente(cliente, docs));
+/* Compromisso de verdade no dia: marcada, em campo ou já feita. Pedido na fila e cancelamento pedido não são. */
+const estaNaAgenda = (cliente, docs = []) => cliente?.status !== "Cancelado"
+  && ["Vistoria agendada", "Em vistoria", "Vistoriado"].includes(etapaVistoriaCliente(cliente, docs));
+/* Já passou da hora marcada: daí em diante, vistoria sem laudo é cobrança. Sem horário vale o meio-dia; sem
+   data que dê para ler, conta como passada, para alguém olhar (regra de Prazos dos laudos, no servidor). */
+function horaDaVistoriaPassou(cliente, agora = new Date()) {
+  const dia = /^\d{4}-\d{2}-\d{2}/.exec(cliente?.dataDesejada || "")?.[0];
+  if (!dia) return true;
+  const hora = /^\d{2}:\d{2}/.exec(cliente?.horarioDesejado || "")?.[0] || "12:00";
+  return !(new Date(`${dia}T${hora}:00`) > agora);
+}
+/* O serviço chegou ao cliente: o laudo enviado ou, na ART/TRT, os dois documentos prontos. É isto que é
+   "concluído"; a marca "atendido" do cadastro só diz que alguém abriu a ficha. */
+const servicoEntregue = (cliente, doc) => (ehServicoDocumentacao(cliente)
+  ? cliente?.status === STATUS_DOC_CONCLUIDA
+  : doc?.statusCliente === "Laudo enviado por e-mail");
+/* Uma linha por atendimento, com quem foi a campo: é como o Painel estratégico e a ficha do colaborador
+   contam. Pelos registros, o mesmo cliente entrava de novo a cada registro repetido, com o valor inteiro. */
+function vistoriasDaEquipe(clientes = [], docs = []) {
+  return clientes.filter((c) => ehTrabalhoDeVistoria(c) && c.status !== "Cancelado").flatMap((c) => {
+    const doc = docDoCliente(c, docs);
+    const aberta = vistoriaEmAberto(c, docs);
+    if (!doc && !aberta) return [];
+    return [{
+      cliente: c, aberta, revistoria: ehRevistoria(c),
+      tecnicoId: String(doc?.vistoriadorId || c.vistoriadorId || ""),
+      dia: dataDeReferencia(c, docs).slice(0, 10),
+      /* A situação do próprio laudo; registro sem laudo no sistema (base antiga) vale pela entrega. */
+      laudoAprovado: doc?.laudoStatus ? Regras.laudoAprovado(doc.laudoStatus) : servicoEntregue(c, doc),
+    }];
+  });
 }
 /* Converte um registro de preço por empreendimento vindo do banco (snake_case). `historico` traz os
    preços de cada época, por campo; `removido` já não tem preço, mas ainda responde pelos cadastros antigos. */
@@ -1696,15 +1750,16 @@ function diasDesde(quando) {
   return (Date.now() - d.getTime()) / 86400000;
 }
 
-function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], avaliacoes = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], usuarioAtualId = null }) {
+function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendentes = [], avaliacoes = [], agendaVistoriador = [], meusLaudos = [], parceiros = [], usuarioAtualId = null }) {
   const itens = [];
   const hojeISO = paraChaveISO(new Date());
 
   /* --- Fila do Agendamento --- Atendimento e Gerência agem. */
   if (["atendimento", "gerencia"].includes(perfil)) {
     /* Todo cadastro novo (com ou sem data) e o aprovado antigo sem técnico estão na Fila de
-       espera, que é onde se agenda (ver naFilaDeEspera). */
-    const aguardando = clientes.filter((c) => c.status === "Em análise" && !ehServicoDocumentacao(c));
+       espera, que é onde se agenda (ver naFilaDeEspera). A revistoria tem aviso próprio, logo abaixo:
+       contada aqui também, um pedido só acendia dois avisos. */
+    const aguardando = clientes.filter((c) => c.status === "Em análise" && !ehServicoDocumentacao(c) && !ehRevistoria(c));
     if (aguardando.length) {
       itens.push({
         id: "aprovacao", urgente: true,
@@ -1730,7 +1785,7 @@ function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], ava
         onde: { aba: "qualidade", sub: "fila" },
       });
     }
-    const emVistoria = clientes.filter((c) => c.status === "Em vistoria");
+    const emVistoria = clientes.filter((c) => vistoriaEmAberto(c, docs) && c.status === "Em vistoria");
     if (emVistoria.length) {
       itens.push({
         id: "em-vistoria",
@@ -3574,24 +3629,6 @@ function AppInterno({ session, onLogout }) {
   };
   useEffect(() => { carregarPainel(); }, []);
 
-  /* ---- O que os laudos encontram nos imóveis (Painel estratégico) ----
-     Vem somado do servidor porque a conta precisa abrir o conteúdo dos laudos, e conteúdo de
-     laudo carrega as fotos junto — foi assim que uma abertura de tela baixou 62 MB. Daqui só
-     chegam contagens. Se a API ainda for anterior a esta rota, o bloco da tela explica que
-     falta publicar; o resto do painel não depende dele e continua de pé. */
-  const [painelPatologias, setPainelPatologias] = useState(null);
-  const [painelPatologiasCarregando, setPainelPatologiasCarregando] = useState(false);
-  const [painelPatologiasIndisponivel, setPainelPatologiasIndisponivel] = useState(false);
-  const carregarPainelPatologias = async () => {
-    if (perfil !== "gerencia") return;
-    setPainelPatologiasCarregando(true);
-    try {
-      setPainelPatologias(await apiFetch("/api/painel/patologias", { token }));
-      setPainelPatologiasIndisponivel(false);
-    } catch { setPainelPatologiasIndisponivel(true); }
-    setPainelPatologiasCarregando(false);
-  };
-  useEffect(() => { carregarPainelPatologias(); }, []);
 
   /* Abrir o laudo marca "Em análise": o técnico passa a saber que o documento saiu da fila
      e alguém está olhando, em vez de ficar dias vendo "Enviado". O backend ignora a chamada
@@ -4590,7 +4627,7 @@ function AppInterno({ session, onLogout }) {
               <div style={{ opacity: 0.7 }}>{PERFIL_LABEL[perfil] || perfil}</div>
             </div>
             <SinoNotificacoes
-              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, laudosPendentes, avaliacoes, agendaVistoriador, meusLaudos, parceiros, usuarioAtualId: session.usuario.id })}
+              itens={calcularNotificacoes({ perfil, clientes: clientesAtivos, docs, laudosPendentes, avaliacoes, agendaVistoriador, meusLaudos, parceiros, usuarioAtualId: session.usuario.id })}
               onIr={({ aba, sub }) => {
                 if (aba) setAbaTop(aba);
                 if (sub && aba === "qualidade") setAbaQualidade(sub);
@@ -4849,7 +4886,7 @@ function AppInterno({ session, onLogout }) {
             meuConvite={meuConvite}
             docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} clientes={clientes} updCliente={updCliente} resetarSenhaCliente={resetarSenhaCliente} carregando={docsCarregando} assinatura={assinatura} salvarAssinatura={salvarAssinatura} removerAssinatura={removerAssinatura} notify={notify}
             usuarios={usuarios} usuariosCarregando={usuariosCarregando} criarUsuario={criarUsuario} atualizarUsuario={atualizarUsuario} excluirUsuario={excluirUsuario} salvarPerfilTecnico={salvarPerfilTecnico} usuarioAtualId={session.usuario.id}
-            avaliacoes={avaliacoes} avaliacoesCarregando={avaliacoesCarregando}
+            avaliacoes={avaliacoes}
             parceiros={parceiros} parceirosCarregando={parceirosCarregando} atualizarParceiro={atualizarParceiro} criarParceiroManual={criarParceiroManual}
             excluirParceiro={excluirParceiro}
             salvarItemCatalogo={salvarItemCatalogoAdmin} excluirItemCatalogo={excluirItemCatalogoAdmin}
@@ -4862,8 +4899,6 @@ function AppInterno({ session, onLogout }) {
             adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento}
             laudosPendentes={laudosPendentes} laudosPendentesCarregando={laudosPendentesCarregando} aprovarLaudo={aprovarLaudo} devolverLaudo={devolverLaudo} editarLaudo={editarLaudo} reenviarDrive={reenviarDrive} marcarEmAnalise={marcarEmAnalise}
       painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel}
-            painelPatologias={painelPatologias} painelPatologiasCarregando={painelPatologiasCarregando}
-            painelPatologiasIndisponivel={painelPatologiasIndisponivel} carregarPainelPatologias={carregarPainelPatologias}
             acessos={acessos} acessosCarregando={acessosCarregando}
             patologiasBanco={patologiasBanco} patologiasBancoCarregando={patologiasBancoCarregando}
             criarPatologia={criarPatologia} atualizarPatologia={atualizarPatologia} excluirPatologia={excluirPatologia}
@@ -6183,7 +6218,7 @@ function AbaQualidade({ sub = "fila", setSub, token, clientes, todosClientes = c
         docs={docs} avaliacoes={avaliacoes} filtroEtapa={filtroEtapa} />}
       {sub === "feedback" && <AbaQualidadeFeedback avaliacoes={avaliacoes} carregando={carregando} clientes={clientes} clientesCarregando={clientesCarregando} docs={docs} docsCarregando={docsCarregando} aprovarAvaliacao={aprovarAvaliacao}
         solicitarExclusaoAvaliacao={solicitarExclusaoAvaliacao} manterAvaliacao={manterAvaliacao} excluirAvaliacao={excluirAvaliacao} podeAgir={podeAgir} ehGerencia={ehGerencia} filtroEtapa={filtroEtapa} />}
-      {sub === "analise" && <AbaQualidadeAnalise clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} onAbrirFila={() => setSub("fila")} diaParaAbrir={diaParaAbrir} aoAbrirDia={() => setDiaParaAbrir(null)} filtroEtapa={filtroEtapa} aoTrocarEtapa={setFiltroEtapa} />}
+      {sub === "analise" && <AbaQualidadeAnalise clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} ehGerencia={ehGerencia} onAbrirFila={() => setSub("fila")} diaParaAbrir={diaParaAbrir} aoAbrirDia={() => setDiaParaAbrir(null)} filtroEtapa={filtroEtapa} aoTrocarEtapa={setFiltroEtapa} />}
       {sub === "fila" && <AbaQualidadeFila clientes={clientes} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} />}
     </div>
   );
@@ -7305,6 +7340,16 @@ function naFilaDeEspera(c) {
 function revistoriaAguardandoAceite(c) {
   return ehRevistoria(c) && naFilaDeEspera(c);
 }
+/* O que o Calendário conta: vistoria marcada, em campo ou já feita. Pedido na fila e cancelamento pedido
+   apareciam como vistoria marcada no dia, na semana e no técnico (auditoria de 26/12/2026). Com uma etapa
+   escolhida nos "Indicadores do Agendamento", mostra aquela etapa — inclusive os pedidos. */
+const ETAPA_PEDIDO = ETAPAS_VISTORIA[0];
+const apareceNoCalendario = (c, docs, filtroEtapa) => c.status !== "Cancelado" && !revistoriaAguardandoAceite(c)
+  && (filtroEtapa ? etapaVistoriaCliente(c, docs) === filtroEtapa : estaNaAgenda(c, docs));
+/* Quem pediu um dia e ainda espera na fila: aparece à parte, sem contar como vistoria. */
+const pediuDiaNaFila = (c) => !!c.dataDesejada && naFilaDeEspera(c) && !ehRevistoria(c);
+const cancelamentoEmDecisao = (c, docs) => c.status === "Cancelamento solicitado" && !!c.dataDesejada
+  && !ehServicoDocumentacao(c) && !clienteJaTemLaudo(c, docs);
 /* "chegou hoje", "chegou ontem", "esperando há 5 dias" — quem espera há mais tempo precisa saltar
    aos olhos, e quem acabou de chegar também. */
 function tempoNaFila(criadoEm, hoje = new Date()) {
@@ -7508,33 +7553,27 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
   const gridRef = useRef(null);
 
   /* Contador por técnico no chip do nome (só Gerência). Conta do mesmo `clientes` e com a
-     mesma regra que desenha as barras do mês (sem cancelado, sem documentação, respeitando
-     a etapa filtrada) — então remarcar, trocar o técnico ou cancelar muda o número junto.
+     mesma regra que desenha as barras do mês (apareceNoCalendario) — então remarcar, trocar o
+     técnico ou cancelar muda o número junto.
      O filtro de técnico NÃO entra aqui: cada chip mostra o seu total mesmo desmarcado. */
   const prefixoMes = `${ano}-${String(mes + 1).padStart(2, "0")}-`;
   const contagemPorTecnico = {};
   if (mostrarContagem) {
     clientes.forEach((c) => {
-      if (!c.dataDesejada || !String(c.dataDesejada).startsWith(prefixoMes)) return;
-      if (c.status === "Cancelado" || ehServicoDocumentacao(c)) return;
-      if (revistoriaAguardandoAceite(c)) return;
-      if (filtroEtapa && etapaVistoriaCliente(c, docs) !== filtroEtapa) return;
+      if (!String(c.dataDesejada || "").startsWith(prefixoMes) || !apareceNoCalendario(c, docs, filtroEtapa)) return;
       const id = String(c.vistoriadorId ?? "");
       contagemPorTecnico[id] = (contagemPorTecnico[id] || 0) + 1;
     });
   }
 
-  // Mostra todo cliente já cadastrado com data desejada (não só quem já tem técnico
-  // confirmado) — "Cancelado" fica de fora por não ser mais um compromisso ativo, e a
-  // revistoria ainda não aceita fica só na Fila de espera (ver revistoriaAguardandoAceite).
-  const agendadosPorDia = {};
+  const agendadosPorDia = {}, naFilaPorDia = {};
   clientes.forEach((c) => {
-    if (!c.dataDesejada || c.status === "Cancelado" || ehServicoDocumentacao(c)) return;
-    if (revistoriaAguardandoAceite(c)) return;
+    if (!c.dataDesejada) return;
     if (filtroTecnicos && filtroTecnicos.size > 0 && !filtroTecnicos.has(String(c.vistoriadorId))) return;
-    if (filtroEtapa && etapaVistoriaCliente(c, docs) !== filtroEtapa) return;
-    (agendadosPorDia[c.dataDesejada] = agendadosPorDia[c.dataDesejada] || []).push(c);
+    if (apareceNoCalendario(c, docs, filtroEtapa)) (agendadosPorDia[c.dataDesejada] = agendadosPorDia[c.dataDesejada] || []).push(c);
+    else if (!filtroEtapa && pediuDiaNaFila(c)) naFilaPorDia[c.dataDesejada] = (naFilaPorDia[c.dataDesejada] || 0) + 1;
   });
+  const [umItem, variosItens] = filtroEtapa === ETAPA_PEDIDO ? ["pedido", "pedidos"] : ["vistoria", "vistorias"];
   // Balões do dia pela hora, como no painel do dia (vinham na ordem do cadastro: 08:00, 11:00, 10:00).
   Object.values(agendadosPorDia).forEach((lista) =>
     lista.sort((a, b) => (a.horarioDesejado || "").localeCompare(b.horarioDesejado || "")));
@@ -7641,7 +7680,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
             const pilula = { color: "#fff", borderRadius: 4, padding: "1px 4px", fontSize: 9, fontWeight: 700, whiteSpace: "nowrap" };
             return (
               <div key={`semana-${i}`}
-                title={`Semana de ${fmt(s.dias[1])} a ${fmt(s.dias[6])}: ${s.total} ${s.total === 1 ? "vistoria" : "vistorias"}${s.semanaToda !== s.total ? ` neste mês, ${s.semanaToda} na semana toda` : ""}`}
+                title={`Semana de ${fmt(s.dias[1])} a ${fmt(s.dias[6])}: ${s.total} ${s.total === 1 ? umItem : variosItens}${s.semanaToda !== s.total ? ` neste mês, ${s.semanaToda} na semana toda` : ""}`}
                 style={{
                   // Quebra só entre palavras: com `overflow-wrap:anywhere` a coluna virava uma letra
                   // por linha. As colunas agora têm largura fixa (COLUNAS_CALENDARIO), então o
@@ -7659,7 +7698,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
                 </span>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 3, flexWrap: "wrap" }}>
                   <strong style={{ fontSize: 18, lineHeight: 1, color: s.total > 0 ? AZUL_MARINHO : "#B5C0CF" }}>{s.total}</strong>
-                  <span className="cal-longo" style={{ fontSize: 9.5, color: "#65758b" }}>{s.total === 1 ? "vistoria" : "vistorias"}</span>
+                  <span className="cal-longo" style={{ fontSize: 9.5, color: "#65758b" }}>{s.total === 1 ? umItem : variosItens}</span>
                 </div>
                 {mostrarContagem && s.total > 0 && (
                   <div style={{ display: "flex", gap: 2, flexWrap: "wrap" }}>
@@ -7689,6 +7728,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
           if (dia === null) return <div key={`vazio-${i}`} />;
           const chave = paraChaveISO(new Date(ano, mes, dia));
           const doDia = agendadosPorDia[chave] || [];
+          const naFila = naFilaPorDia[chave] || 0;
           const selecionado = diaSelecionado === chave;
           const hoje = chave === hojeISO;
           const temAgendamento = doDia.length > 0;
@@ -7705,7 +7745,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
                 gridRef.current?.querySelector(`[data-dia-idx="${alvo}"]`)?.focus();
               }}
               onClick={() => setDiaSelecionado(selecionado ? null : chave)}
-              title={doDia.length > 0 ? `${doDia.length} vistoria(s) marcada(s) neste dia` : "Nenhuma vistoria marcada"}
+              title={`${doDia.length ? `${doDia.length} ${doDia.length === 1 ? umItem : variosItens} neste dia` : "Nenhuma vistoria marcada"}${naFila ? ` · na fila de espera para este dia: ${naFila}` : ""}`}
               style={{
                 // minWidth:0 + overflow: o balão com nome comprido corta com "…" dentro da própria
                 // célula, em vez de alargar a coluna inteira (ver COLUNAS_CALENDARIO).
@@ -7722,7 +7762,7 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
                 <span style={{ fontSize: 12, fontWeight: hoje ? 800 : 600, color: hoje ? AZUL_MARINHO : "#1a2330" }}>{dia}</span>
                 {temAgendamento && (
                   <span style={{ background: AZUL_MEDIO, color: "#fff", borderRadius: 10, padding: "1px 6px", fontSize: 9, fontWeight: 800, whiteSpace: "nowrap" }}>
-                    {doDia.length}<span className="cal-longo"> {doDia.length === 1 ? "vistoria" : "vistorias"}</span>
+                    {doDia.length}<span className="cal-longo"> {doDia.length === 1 ? umItem : variosItens}</span>
                   </span>
                 )}
               </div>
@@ -7753,6 +7793,11 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
                   </div>
                 )}
               </div>
+              {naFila > 0 && (
+                <span style={{ marginTop: "auto", fontSize: 9, fontWeight: 700, color: "#B26A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {naFila}<span className="cal-longo"> na</span> fila
+                </span>
+              )}
             </button>
           );
         })}
@@ -7762,14 +7807,15 @@ function CalendarioAgendamento({ clientes = [], vistoriadores = [], docs = [], m
 }
 
 /* Painel lateral: agenda completa do dia clicado + atalho pra agendar uma nova vistoria. */
-function PainelDiaAgendamento({ diaISO, clientes = [], todosClientes = [], vistoriadores = [], onFechar, onAgendarNovo, podeAgir, ehGerencia = false, updCliente, notify }) {
+function PainelDiaAgendamento({ diaISO, clientes = [], naFila = [], cancelamentoPedido = [], docs = [], todosClientes = [], vistoriadores = [], onFechar, onAgendarNovo, podeAgir, ehGerencia = false, updCliente, notify }) {
   const [confirmandoCancelamento, setConfirmandoCancelamento] = useState(null);
   const [trocandoIds, setTrocandoIds] = useState([]);
   const [propondoTroca, setPropondoTroca] = useState(null);
   const dataFmt = new Date(`${diaISO}T00:00:00`).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "long", year: "numeric" });
-  // Mostra todo cliente já cadastrado com vistoria desejada nesse dia, não só os que já
-  // têm técnico confirmado — "Cancelado" fica de fora por não ser mais um compromisso ativo.
-  const agenda = clientes.filter((c) => c.status !== "Cancelado" && !ehServicoDocumentacao(c)).sort((a, b) => (a.horarioDesejado || "").localeCompare(b.horarioDesejado || ""));
+  // "clientes" já vem com o que é compromisso (apareceNoCalendario); quem só pediu o dia vem em naFila.
+  const porHora = (a, b) => (a.horarioDesejado || "").localeCompare(b.horarioDesejado || "");
+  const agenda = [...clientes].sort(porHora);
+  const pedidos = [...naFila].sort(porHora);
   const nomeVistoriador = (id) => vistoriadores.find((v) => String(v.id) === String(id))?.nome || null;
 
   /* Definir ou trocar o técnico direto no painel do dia — é aqui que a remanejada acontece,
@@ -7842,8 +7888,62 @@ function PainelDiaAgendamento({ diaISO, clientes = [], todosClientes = [], visto
     setTrocandoIds([]);
   };
   /* Cancelar continua fora de quem já está em campo: a vistoria começou, e desmarcar por aqui
-     deixaria o técnico dentro do imóvel sem nada no sistema. */
-  const podeCancelar = (c) => podeAgir && c.status !== "Em vistoria";
+     deixaria o técnico dentro do imóvel sem nada no sistema. Com laudo, a vistoria já foi feita. */
+  const podeCancelar = (c) => podeAgir && c.status !== "Em vistoria" && !clienteJaTemLaudo(c, docs);
+
+  const cartao = (c) => {
+    const nomeTecnico = nomeVistoriador(c.vistoriadorId);
+    return (
+      <div key={c.id} style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: 12 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
+          <span style={{ background: nomeTecnico ? corDoTecnico(c.vistoriadorId) : "#EEF1F5", color: nomeTecnico ? "#fff" : "#65758b", borderRadius: 6, padding: "2px 7px", fontSize: 11, fontWeight: 800 }}>
+            {nomeTecnico ? siglaDoNome(nomeTecnico) : "—"}
+          </span>
+          <strong style={{ fontSize: 14 }}>{c.horarioDesejado || "sem horário"}</strong>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{c.nome}</div>
+          {ehRevistoria(c) && <SeloRevistoria seq={c.revistoriaSeq} />}
+        </div>
+        {c.empreendimento && (
+          <div style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MARINHO }}>
+            {c.empreendimento}{c.blocoTorre ? ` · ${c.blocoTorre}` : ""}
+          </div>
+        )}
+        <div style={{ fontSize: 12.5, color: "#65758b" }}>{c.endereco || "—"}</div>
+        <div style={{ fontSize: 12.5, color: "#65758b" }}>{c.servico}</div>
+        {linkWhatsapp(c.telefone) && (
+          <a href={linkWhatsapp(c.telefone)} target="_blank" rel="noopener noreferrer"
+            style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "#2E7D32", fontWeight: 700, marginTop: 4, textDecoration: "none" }}>
+            <ExternalLink size={12} /> WhatsApp: {c.telefone}
+          </a>
+        )}
+        {podeAgir ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+            <span style={{ fontSize: 12, color: "#65758b" }}>Técnico:</span>
+            <select style={{ ...inp, width: "auto", minWidth: 165, padding: "5px 8px", fontSize: 12.5 }}
+              value={c.vistoriadorId || ""} disabled={trocandoIds.includes(c.id)}
+              onChange={(e) => definirTecnico(c, e.target.value)}>
+              <option value="">ainda não atribuído</option>
+              {vistoriadores.map((v) => <option key={v.id} value={v.id}>{rotuloTecnico(v)}</option>)}
+            </select>
+            {trocandoIds.includes(c.id) && <Loader2 size={13} className="spin" />}
+          </div>
+        ) : (
+          <div style={{ fontSize: 12, color: "#65758b" }}>Técnico: {nomeTecnico || "ainda não atribuído"}</div>
+        )}
+        <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Selo valor={etapaVistoriaCliente(c, docs) || c.status} />
+          {podeCancelar(c) && (
+            <button className="btn-ghost" style={{ color: "#C62828", padding: "3px 8px", fontSize: 12 }}
+              onClick={() => setConfirmandoCancelamento(c)}>
+              {c.status === "Vistoria agendada" ? "Cancelar vistoria" : "Cancelar atendimento"}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="no-print" style={{ ...overlay, justifyItems: "end" }} onClick={onFechar}>
@@ -7854,84 +7954,33 @@ function PainelDiaAgendamento({ diaISO, clientes = [], todosClientes = [], visto
         </div>
 
         {agenda.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "26px 10px" }}>
-            <p style={{ color: "#8593a8", fontSize: 14, marginBottom: 14 }}>Nenhuma vistoria neste dia.</p>
-            {podeAgir && (
-              <button className="btn-solid" style={{ width: "auto", padding: "9px 16px", margin: "0 auto" }} onClick={onAgendarNovo}>
-                <Plus size={15} /> Agendar a primeira
-              </button>
-            )}
-          </div>
+          <p style={{ color: "#8593a8", fontSize: 14, textAlign: "center", padding: "16px 10px", margin: 0 }}>Nenhuma vistoria marcada neste dia.</p>
         ) : (
-          <>
-            <div style={{ display: "grid", gap: 10, marginBottom: 16 }}>
-              {agenda.map((c) => {
-                const nomeTecnico = nomeVistoriador(c.vistoriadorId);
-                return (
-                  <div key={c.id} style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: 12 }}>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
-                      <span style={{ background: nomeTecnico ? corDoTecnico(c.vistoriadorId) : "#EEF1F5", color: nomeTecnico ? "#fff" : "#65758b", borderRadius: 6, padding: "2px 7px", fontSize: 11, fontWeight: 800 }}>
-                        {nomeTecnico ? siglaDoNome(nomeTecnico) : "—"}
-                      </span>
-                      <strong style={{ fontSize: 14 }}>{c.horarioDesejado || "sem horário"}</strong>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 700 }}>{c.nome}</div>
-                      {ehRevistoria(c) && <SeloRevistoria seq={c.revistoriaSeq} />}
-                    </div>
-                    {c.empreendimento && (
-                      <div style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MARINHO }}>
-                        {c.empreendimento}{c.blocoTorre ? ` · ${c.blocoTorre}` : ""}
-                      </div>
-                    )}
-                    <div style={{ fontSize: 12.5, color: "#65758b" }}>{c.endereco || "—"}</div>
-                    <div style={{ fontSize: 12.5, color: "#65758b" }}>{c.servico}</div>
-                    {linkWhatsapp(c.telefone) && (
-                      <a href={linkWhatsapp(c.telefone)} target="_blank" rel="noopener noreferrer"
-                        style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "#2E7D32", fontWeight: 700, marginTop: 4, textDecoration: "none" }}>
-                        <ExternalLink size={12} /> WhatsApp: {c.telefone}
-                      </a>
-                    )}
-                    {podeAgir ? (
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-                        <span style={{ fontSize: 12, color: "#65758b" }}>Técnico:</span>
-                        <select style={{ ...inp, width: "auto", minWidth: 165, padding: "5px 8px", fontSize: 12.5 }}
-                          value={c.vistoriadorId || ""} disabled={trocandoIds.includes(c.id)}
-                          onChange={(e) => definirTecnico(c, e.target.value)}>
-                          <option value="">ainda não atribuído</option>
-                          {vistoriadores.map((v) => <option key={v.id} value={v.id}>{rotuloTecnico(v)}</option>)}
-                        </select>
-                        {trocandoIds.includes(c.id) && <Loader2 size={13} className="spin" />}
-                      </div>
-                    ) : (
-                      <div style={{ fontSize: 12, color: "#65758b" }}>Técnico: {nomeTecnico || "ainda não atribuído"}</div>
-                    )}
-                    {/* Escolher o técnico aqui é o que coloca a vistoria na agenda dele — dizer
-                        isso antes evita a dúvida de "aprovei, e agora?". */}
-                    {podeAgir && c.status !== "Vistoria agendada" && c.status !== "Em vistoria" && (
-                      <div style={{ fontSize: 11.5, color: "#65758b" }}>
-                        Escolher o técnico já agenda e aprova este atendimento.
-                      </div>
-                    )}
-                    <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Selo valor={c.status} />
-                      {podeCancelar(c) && (
-                        <button className="btn-ghost" style={{ color: "#C62828", padding: "3px 8px", fontSize: 12 }}
-                          onClick={() => setConfirmandoCancelamento(c)}>
-                          {c.status === "Vistoria agendada" ? "Cancelar vistoria" : "Cancelar atendimento"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            {podeAgir && (
-              <button className="btn-solid" style={{ width: "auto", padding: "9px 16px" }} onClick={onAgendarNovo}>
-                <Plus size={15} /> Agendar vistoria
-              </button>
-            )}
-          </>
+          <div style={{ display: "grid", gap: 10 }}>{agenda.map(cartao)}</div>
+        )}
+
+        {pedidos.length > 0 && (
+          <div style={{ marginTop: 18 }}>
+            <strong style={{ fontSize: 13.5, color: "#7a4a00" }}>Pediram este dia e ainda estão na fila ({pedidos.length})</strong>
+            {/* Escolher o técnico aqui é o que coloca a vistoria na agenda dele — dizer isso antes evita a
+                dúvida de "aprovei, e agora?". */}
+            <p style={{ fontSize: 12.5, color: "#65758b", margin: "2px 0 8px" }}>
+              Não contam como vistoria marcada.{podeAgir && " Escolher o técnico já agenda e aprova o atendimento."}
+            </p>
+            <div style={{ display: "grid", gap: 10 }}>{pedidos.map(cartao)}</div>
+          </div>
+        )}
+
+        {cancelamentoPedido.length > 0 && (
+          <p style={{ fontSize: 12.5, color: "#7a4a00", background: "#FFF4E0", borderRadius: 8, padding: "8px 10px", margin: "14px 0 0" }}>
+            Com cancelamento pedido, esperando a Gerência decidir: {cancelamentoPedido.map((c) => `${c.nome}${c.horarioDesejado ? ` (${c.horarioDesejado})` : ""}`).join(", ")}.
+          </p>
+        )}
+
+        {podeAgir && (
+          <button className="btn-solid" style={{ width: "auto", padding: "9px 16px", margin: agenda.length ? "16px 0 0" : "16px auto 0" }} onClick={onAgendarNovo}>
+            <Plus size={15} /> {agenda.length ? "Agendar vistoria" : "Agendar a primeira"}
+          </button>
         )}
 
       <ConfirmModal aberto={!!confirmandoCancelamento}
@@ -8121,11 +8170,9 @@ function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente,
   // Revistoria só se aceita na Fila de espera — o formulário daqui não a oferece.
   const paraAgendarAqui = aguardandoAgenda.filter((c) => !ehRevistoria(c));
   const revistoriasNaFila = aguardandoAgenda.length - paraAgendarAqui.length;
-  // O painel do dia respeita o mesmo filtro de etapa aplicado ao calendário.
-  const doDiaSelecionado = diaSelecionado
-    ? clientes.filter((c) => c.dataDesejada === diaSelecionado && !revistoriaAguardandoAceite(c)
-      && (!filtroEtapa || etapaVistoriaCliente(c, docs) === filtroEtapa))
-    : [];
+  // O painel do dia segue a mesma regra e o mesmo filtro de etapa do calendário.
+  const noDia = diaSelecionado ? clientes.filter((c) => c.dataDesejada === diaSelecionado) : [];
+  const cancelamentosEmDecisao = clientes.filter((c) => cancelamentoEmDecisao(c, docs)).length;
   // Com o ano errado ou data que não existe, o cadastro some do mês certo (ver dataDesejadaDistante).
   const comDataParaConferir = clientes.filter((c) =>
     c.status !== "Cancelado" && !ehServicoDocumentacao(c) && avisoDataDesejada(c.dataDesejada));
@@ -8183,6 +8230,8 @@ function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente,
       <Card icon={CalendarDays} titulo="Calendário de vistorias">
         <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
           Veja quem está vistoriando o quê em cada dia. Clique num dia pra ver a agenda completa e agendar uma nova vistoria.
+          Os números contam só vistoria marcada ou feita; quem pediu o dia e ainda espera aparece como "na fila".
+          {cancelamentosEmDecisao > 0 && <> <strong>{cancelamentosEmDecisao} com cancelamento pedido</strong> {cancelamentosEmDecisao === 1 ? "espera" : "esperam"} a Gerência decidir, fora do calendário.</>}
         </p>
         {comDataParaConferir.length > 0 && (
           <div style={{ display: "flex", alignItems: "flex-start", gap: 8, background: "#FFF4E0", color: "#B26A00", borderRadius: 8, padding: "8px 12px", fontSize: 12.5, margin: "-4px 0 14px" }}>
@@ -8202,7 +8251,8 @@ function AbaQualidadeAnalise({ clientes = [], docs = [], carregando, updCliente,
       </Card>
 
       {diaSelecionado && (
-        <PainelDiaAgendamento diaISO={diaSelecionado} clientes={doDiaSelecionado} todosClientes={clientes} vistoriadores={vistoriadores} podeAgir={podeAgir} ehGerencia={ehGerencia}
+        <PainelDiaAgendamento diaISO={diaSelecionado} clientes={noDia.filter((c) => apareceNoCalendario(c, docs, filtroEtapa))}
+          naFila={filtroEtapa ? [] : noDia.filter(pediuDiaNaFila)} cancelamentoPedido={noDia.filter((c) => cancelamentoEmDecisao(c, docs))} docs={docs} todosClientes={clientes} vistoriadores={vistoriadores} podeAgir={podeAgir} ehGerencia={ehGerencia}
           updCliente={updCliente} notify={notify}
           onFechar={() => setDiaSelecionado(null)}
           onAgendarNovo={() => setAgendando({ dataDesejada: diaSelecionado })} />
@@ -10401,10 +10451,20 @@ const ehTrabalhoDeVistoria = (c) => c?.servico === SERVICO_VISTORIA || c?.servic
    serve nem para fechar o mês nem para comparar anos. O recorte mora aqui, num lugar só, e as
    telas recebem a lista já filtrada.
 
-   A data que vale é a do serviço prestado (o registro em "docs"), não a do cadastro: pedido
-   feito em dezembro e atendido em janeiro é movimento de janeiro, que é como a Gerência fecha
-   o mês. Sem registro — pedido de ART/TRT ainda em elaboração — cai na data desejada. */
-const dataDeReferencia = (cliente, docs = []) => docDoCliente(cliente, docs)?.data || cliente?.dataDesejada || "";
+   A data que vale é a do serviço prestado, não a do cadastro: pedido feito em dezembro e atendido em
+   janeiro é movimento de janeiro, que é como a Gerência fecha o mês. Uma regra só, para os Indicadores e
+   para a ficha financeira:
+   - vistoria: o dia do registro em "docs" ou, sem ele, o marcado no cadastro;
+   - ART/TRT não tem vistoria, e o pedido só aparecia em "Todo o período" (auditoria de 26/12/2026). Vale o dia
+     da entrega (os dois documentos anexados); na base antiga, o do serviço; em elaboração, o do pedido.
+     Registro achado só pelo CPF é da vistoria daquele CPF, e não conta aqui. */
+function dataDoServico(cliente, doc) {
+  if (!ehServicoDocumentacao(cliente)) return doc?.data || (!doc && cliente?.dataRegistro) || cliente?.dataDesejada || "";
+  const proprio = doc?.clienteId && doc.clienteId === cliente?.id ? doc : null;
+  return diaLocalDe(cliente?.documentacaoProntaEm) || proprio?.data || cliente?.dataDesejada
+    || (ehHistorico(cliente) ? "" : diaLocalDe(cliente?.criadoEm));
+}
+const dataDeReferencia = (cliente, docs = []) => dataDoServico(cliente, docDoCliente(cliente, docs));
 
 /* Cadastro que veio da carga da base antiga, e não do portal. A marca é gravada no banco
    ("origem"): sem ela o histórico entraria na operação de hoje — fila do Agendamento, funil de
@@ -10517,7 +10577,7 @@ function fichaFinanceira(cliente, doc, precoPorChave = {}) {
   const lancado = cliente?.valorCobrado != null ? Number(cliente.valorCobrado) || 0 : null;
   /* Quem não recebe o registro da vistoria (o Atendimento) lê o valor e a data dele no cadastro. */
   const noRegistro = docProprio ? (Number(docProprio.valorVistoria) || 0) + (Number(docProprio.valorTrt) || 0) : Number(cliente?.valorRegistro) || 0;
-  const dataServico = docProprio?.data || (!docProprio && cliente?.dataRegistro) || cliente?.dataDesejada || "";
+  const dataServico = dataDoServico(cliente, docProprio);
   const precoDoEmp = precoPorChave[normalizarChaveEmpreendimento(cliente?.empreendimento || "")];
   /* Revistoria tem preço próprio. Sem ele fica "sem valor", e aparece em "Falta lançar": antes entrava pelo
      preço cheio da vistoria, sem ninguém ter combinado isso com o cliente. */
@@ -10576,10 +10636,7 @@ function resumirAtendimentos(lista, docs, precoPorChave, periodo) {
     const doc = docDoCliente(c, docs);
     const f = fichaFinanceira(c, doc, precoPorChave);
     if (f.divergente) divergentes += 1;
-    const terminou = ehServicoDocumentacao(c)
-      ? c.status === STATUS_DOC_CONCLUIDA
-      : doc?.statusCliente === "Laudo enviado por e-mail";
-    if (terminou) concluidos += 1;
+    if (servicoEntregue(c, doc)) concluidos += 1;
     if (f.cancelado) return;
     recebido += f.recebido;
     if (f.realizado) realizados += 1;
@@ -10688,10 +10745,11 @@ function KpiPeriodo({ label, valor, anterior, formatar = (v) => v, cor = AZUL_MA
 /* Indicadores de "Vistorias" agora vêm de clientes (cadastros reais do portal público),
    não de docs — docs só ganha uma linha quando a equipe cria manualmente um registro em
    Documentação, o que deixava esses números zerados mesmo com cadastros reais existindo. */
-function CardIndicadoresGerais({ clientes = [] }) {
-  const vistoriasClientes = clientes.filter(ehTrabalhoDeVistoria);
+function CardIndicadoresGerais({ clientes = [], docs = [] }) {
+  const vistoriasClientes = clientes.filter((c) => ehTrabalhoDeVistoria(c) && c.status !== "Cancelado");
   const totalRegistros = vistoriasClientes.length;
-  const concluidas = vistoriasClientes.filter((c) => c.atendido).length;
+  /* Concluída é a que teve o laudo entregue. A marca "atendido" se liga ao abrir a ficha. */
+  const concluidas = vistoriasClientes.filter((c) => servicoEntregue(c, docDoCliente(c, docs))).length;
 
   /* ART/TRT se mede pelos cadastros, não pelos registros de "docs". O bloco contava
      status_producao de docs, mas registro em docs nasce de vistoria finalizada: na prática os
@@ -10711,7 +10769,7 @@ function CardIndicadoresGerais({ clientes = [] }) {
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <KpiCard label="Registradas" valor={totalRegistros} Icon={Users} />
-            <KpiCard label="Concluídas" valor={concluidas} cor="#2E7D32" Icon={ClipboardCheck} />
+            <KpiCard label="Com laudo entregue" valor={concluidas} cor="#2E7D32" Icon={ClipboardCheck} />
           </div>
         </div>
         <div>
@@ -10732,10 +10790,11 @@ function CardIndicadoresGerais({ clientes = [] }) {
 }
 
 /* ---- Gerência · Visão geral ---- */
-function CardCadastrosClientes({ clientes }) {
+function CardCadastrosClientes({ clientes, docs = [] }) {
   const total = clientes.length;
-  const atendidos = clientes.filter((c) => c.atendido).length;
-  const pendentes = total - atendidos;
+  const cancelados = clientes.filter((c) => c.status === "Cancelado").length;
+  const atendidos = clientes.filter((c) => c.status !== "Cancelado" && servicoEntregue(c, docDoCliente(c, docs))).length;
+  const pendentes = total - atendidos - cancelados;
   const porServico = clientes.reduce((acc, c) => {
     const k = c.servico?.trim() || "(sem serviço)";
     acc[k] = (acc[k] || 0) + 1;
@@ -10746,8 +10805,9 @@ function CardCadastrosClientes({ clientes }) {
     <Card icon={Users} titulo="Cadastros de clientes (portal público)">
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10, marginBottom: porServico && Object.keys(porServico).length ? 16 : 0 }}>
         <KpiCard label="Total de cadastros" valor={total} Icon={Users} />
-        <KpiCard label="Atendidos" valor={atendidos} cor="#2E7D32" Icon={Check} />
-        <KpiCard label="Pendentes" valor={pendentes} cor="#B26A00" Icon={ClipboardList} />
+        <KpiCard label="Já entregues" valor={atendidos} cor="#2E7D32" Icon={Check} />
+        <KpiCard label="Em andamento" valor={pendentes} cor="#B26A00" Icon={ClipboardList} />
+        <KpiCard label="Cancelados" valor={cancelados} cor="#65758b" Icon={X} />
       </div>
       {Object.keys(porServico).length > 0 && (
         <div style={{ display: "grid", gap: 6 }}>
@@ -10791,7 +10851,7 @@ function CardPainelLaudos({ painel, carregando, recarregar, usuarios = [], notif
     { r: "Aprovadas", v: i?.aprovadas, cor: "#2E7D32" },
     { r: "Finalizados", v: i?.finalizados, cor: "#2E7D32" },
     { r: "Enviados ao cliente", v: i?.enviadosAoCliente, cor: "#2E7D32" },
-    { r: "Sem laudo ainda", v: i?.emRascunho, cor: "#65758b", apoio: "vistorias atribuídas" },
+    { r: "Sem laudo ainda", v: i?.emRascunho, cor: "#65758b", apoio: "a vistoria já passou" },
   ];
 
   const campo = { padding: "7px 9px", border: `1px solid ${CINZA_BORDA}`, borderRadius: 8, fontSize: 12.5, width: "100%", fontFamily: "inherit" };
@@ -11688,12 +11748,9 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
      pra usar cliente.status sozinho: uma vez que o docs nasce, o status do cliente congela
      (quem manda a partir daí é docs.statusCliente), então "Em vistoria" continua aparecendo
      mesmo depois do laudo enviado — só a ausência de um docs correspondente é confiável. */
-  const temDocEnviado = (c) => !!docDoCliente(c, docs);
+  /* E só depois da hora marcada: a que ainda vai acontecer aparecia em vermelho, como atraso. */
   const vistoriasSemLaudo = ehGerencia
-    ? clientes.filter((c) =>
-        ehTrabalhoDeVistoria(c) &&
-        ["Vistoria agendada", "Em vistoria"].includes(c.status) &&
-        !temDocEnviado(c))
+    ? clientes.filter((c) => vistoriaEmAberto(c, docs) && horaDaVistoriaPassou(c))
     : [];
 
   /* Por vistoriador: quantos laudos já entregou (vem pronto em cada laudo, vistoriador_nome)
@@ -13009,8 +13066,10 @@ function CardBackup({ token, notify }) {
    usuários, avaliações, prospecção, parceiros, vales): nenhuma chamada nova, e os números
    acompanham o mesmo recarregamento do resto do sistema. Duas coisas vêm prontas do servidor
    porque não dá para calcular daqui — os tempos médios (/api/painel/laudos, que precisa da
-   data de aprovação de cada laudo) e as patologias (/api/painel/patologias, que abre o
-   conteúdo dos laudos; conteúdo de laudo nunca desce para esta tela, ver as fotos do laudo).
+   data de aprovação de cada laudo) e as patologias (ver usePatologiasDosLaudos).
+
+   As contagens são por atendimento (o cadastro e o laudo dele), nunca pela marca "atendido" nem pelo
+   status do cadastro, que para em "Vistoria agendada" quando o laudo nasce. Cancelado fica de fora.
 
    Nada aqui é meta, projeção ou nota inventada: o banco não guarda isso. O único número que
    não é medição vem marcado como estimativa, na cara. */
@@ -13046,21 +13105,50 @@ function SeloEstimativa() {
   );
 }
 
+/* O que os laudos aprovados encontram nos imóveis, no período da tela. Vem somado do servidor porque a conta
+   abre o conteúdo dos laudos, e ele carrega as fotos junto: foi assim que uma abertura de tela baixou 62 MB.
+   Daqui só chegam contagens, e só para quem abriu a tela. */
+function usePatologiasDosLaudos(token, periodo) {
+  const [estado, setEstado] = useState({ patologias: null, carregando: true, falhou: false });
+  const { de, ate } = datasDoPeriodo(periodo);
+  const ultimo = useRef(0);
+  const recarregar = async () => {
+    const este = ++ultimo.current;
+    setEstado((e) => ({ ...e, carregando: true }));
+    let resposta = { patologias: null, carregando: false, falhou: true };
+    try {
+      const patologias = await apiFetch(`/api/painel/patologias${de ? `?de=${de}&ate=${ate}` : ""}`, { token });
+      resposta = { patologias, carregando: false, falhou: false };
+    } catch { /* o bloco diz que não carregou e oferece tentar de novo; o resto da tela não depende dele */ }
+    /* Trocando de mês depressa, vale a resposta do último escolhido, e não a que chegar por último. */
+    if (este === ultimo.current) setEstado(resposta);
+  };
+  useEffect(() => { recarregar(); }, [de, ate]);
+  return { ...estado, recarregar };
+}
+
 const ROTULO_STATUS_PARCEIRO = { aprovado: "Aprovado", em_analise: "Aguardando homologação", recusado: "Recusado" };
 
 function AbaGerenciaPainelEstrategico({
   clientes = [], docs = [], usuarios = [], precos = [], avaliacoes = [], prospeccao = [], prospeccaoParceiros = [],
-  parceiros = [], vales = [], painel, painelCarregando, carregarPainel,
-  patologias, patologiasCarregando, patologiasIndisponivel, recarregarPatologias,
-  /* Dentro de Indicadores: sem os três blocos que aquela tela já mostra (resumo, carteira e
-     financeiro). Número repetido com outro recorte ao lado parece erro de conta. */
+  parceiros = [], vales = [], painel, painelCarregando, carregarPainel, token,
+  /* O recorte de Indicadores, que aqui só vale para "Qualidade técnica". */
+  periodo = PERIODO_TUDO,
+  /* Dentro de Indicadores: sem o que aquela tela já mostra (resumo, carteira, financeiro, fila de aprovação e
+     nota dos clientes). Número repetido com outro recorte ao lado parece erro de conta. */
   dentroDosIndicadores = false,
 }) {
-  const total = clientes.length;
-  const atendidos = clientes.filter((c) => c.atendido).length;
-  const cancelados = clientes.filter((c) => c.status === "Cancelado").length;
-  const emAberto = clientes.filter((c) => ["Vistoria agendada", "Em vistoria"].includes(c.status));
-  const entregues = docs.filter((d) => d.statusCliente === "Laudo enviado por e-mail").length;
+  const { patologias, carregando: patologiasCarregando, falhou: patologiasFalhou, recarregar: recarregarPatologias } = usePatologiasDosLaudos(token, periodo);
+  const ativos = clientes.filter((c) => c.status !== "Cancelado");
+  const total = ativos.length;
+  const entregue = (c) => servicoEntregue(c, docDoCliente(c, docs));
+  const entregues = ativos.filter(entregue).length;
+  const daEquipe = vistoriasDaEquipe(ativos, docs);
+  const emAberto = daEquipe.filter((v) => v.aberta);
+  const comLaudo = daEquipe.filter((v) => !v.aberta);
+  /* Quem respondeu à avaliação foi atendido pelo sistema: a base antiga na conta fazia o retorno parecer menor. */
+  const entreguesPeloSistema = ativos.filter((c) => !ehHistorico(c) && entregue(c)).length;
+  const retorno = entreguesPeloSistema ? Math.min(100, Math.round((avaliacoes.length / entreguesPeloSistema) * 100)) : null;
 
   /* Receita pela ficha financeira (fichaFinanceira) — a mesma dos Indicadores e do Financeiro.
      Antes este painel somava só o valor gravado no registro da vistoria, que a vistoria feita
@@ -13072,7 +13160,6 @@ function AbaGerenciaPainelEstrategico({
   clientes.forEach((c) => { fichaPorCliente[c.id] = fichaFinanceira(c, docDoCliente(c, docs), precoPorChavePainel); });
   const realizados = clientes.filter((c) => fichaPorCliente[c.id]?.faturado);
   const valorRealizado = (c) => (fichaPorCliente[c?.id]?.faturado ? fichaPorCliente[c.id].valor : 0);
-  const receitaDoc = (d) => valorRealizado(clienteDoDoc(d, clientes));
   const comVistoria = realizados.filter((c) => !ehServicoDocumentacao(c) && valorRealizado(c) > 0);
   const comTrt = realizados.filter((c) => ehServicoDocumentacao(c) && valorRealizado(c) > 0);
   const receitaVistoria = comVistoria.reduce((soma, c) => soma + valorRealizado(c), 0);
@@ -13082,58 +13169,49 @@ function AbaGerenciaPainelEstrategico({
      puxaria a média para baixo e faria parecer que o serviço vale menos do que é cobrado. */
   const ticketVistoria = comVistoria.length ? Math.round(receitaVistoria / comVistoria.length) : 0;
   const ticketTrt = comTrt.length ? Math.round(receitaTrt / comTrt.length) : 0;
-  const clientesPagos = clientes.filter((c) => c.pagamento === "Pago").length;
-  const docsPagos = docs.filter((d) => d.pagamento === "Pago").length;
+  const pagos = ativos.filter((c) => c.pagamento === "Pago").length;
+  const pagosSoNoRegistro = ativos.filter((c) => fichaPorCliente[c.id].divergente).length;
 
   const notaMedia = avaliacoes.length
     ? avaliacoes.reduce((soma, a) => soma + (Number(a.nota) || 0), 0) / avaliacoes.length
     : null;
 
-  /* ---- Carteira por empreendimento ----
-     Agrupado pela chave normalizada (a mesma da tela de Padronização): "VILA DAS PALMEIRAS",
-     "Vila das Palmeiras" e "RESIDENCIAL VILA DAS PALMEIRAS" são o mesmo prédio, e contar cada
-     grafia como uma obra diferente quebra justamente o indicador de concentração. */
-  const carteira = {};
-  const grupo = (bruto) => {
-    const chave = normalizarChaveEmpreendimento(bruto);
-    return carteira[chave] || (carteira[chave] = { chave, nomes: {}, clientes: 0, atendidos: 0, laudos: 0, receita: 0 });
-  };
-  clientes.forEach((c) => {
-    const bruto = (c.empreendimento || "").trim() || "(sem empreendimento)";
-    const g = grupo(bruto);
-    g.nomes[bruto] = (g.nomes[bruto] || 0) + 1;
-    g.clientes += 1;
-    if (c.atendido) g.atendidos += 1;
-    g.receita += valorRealizado(c);
-  });
-  docs.forEach((d) => {
-    const g = grupo((d.empreendimento || "").trim() || "(sem empreendimento)");
-    g.laudos += 1;
-  });
-  const listaCarteira = Object.values(carteira)
-    .map((g) => ({ ...g, nome: Object.entries(g.nomes).sort((a, b) => b[1] - a[1])[0]?.[0] || g.chave }))
+  /* ---- Carteira por empreendimento ---- (o agrupamento é o de agruparPorEmpreendimento) */
+  const listaCarteira = agruparPorEmpreendimento(ativos)
+    .map((g) => ({
+      chave: g.chave, nome: g.nome, grafias: Object.keys(g.nomes).length, clientes: g.clientes.length,
+      entregues: g.clientes.filter(entregue).length,
+      laudos: g.clientes.filter((c) => ehTrabalhoDeVistoria(c) && docDoCliente(c, docs)).length,
+      receita: g.clientes.reduce((soma, c) => soma + valorRealizado(c), 0),
+    }))
     .sort((a, b) => b.clientes - a.clientes || b.receita - a.receita);
-  const grafias = new Set(clientes.map((c) => (c.empreendimento || "").trim()).filter(Boolean)).size;
+  const grafias = listaCarteira.reduce((soma, g) => soma + g.grafias, 0);
   const maior = listaCarteira[0];
   const concentracao = maior && total ? Math.round((maior.clientes / total) * 100) : 0;
 
   /* ---- Equipe ---- */
   const equipe = usuarios.filter(fazVistoria).map((u) => {
-    const meus = docs.filter((d) => String(d.vistoriadorId) === String(u.id));
+    const minhas = daEquipe.filter((v) => v.tecnicoId === String(u.id));
+    const feitas = minhas.filter((v) => !v.aberta);
     return {
       id: u.id, nome: u.nome, role: u.role, ativo: u.ativo,
-      laudos: meus.length,
-      receita: meus.reduce((soma, d) => soma + receitaDoc(d), 0),
-      agenda: clientes.filter((c) => String(c.vistoriadorId) === String(u.id) && ["Vistoria agendada", "Em vistoria"].includes(c.status)).length,
+      laudos: feitas.length, revistorias: feitas.filter((v) => v.revistoria).length,
+      receita: feitas.reduce((soma, v) => soma + valorRealizado(v.cliente), 0),
+      agenda: minhas.length - feitas.length,
     };
   }).sort((a, b) => b.laudos - a.laudos || b.agenda - a.agenda);
 
+  /* ---- Caminho do cliente ----
+     Só vistoria pedida pelo sistema: ART/TRT não passa por estas etapas, e a base antiga já chegou pronta.
+     Cada etapa conta também quem já passou dela, para a barra nunca crescer no meio do caminho. */
+  const pedidas = clientes.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c));
+  const noCaminho = pedidas.filter((c) => c.status !== "Cancelado");
+  const canceladas = pedidas.length - noCaminho.length;
   const funil = [
-    { chave: "Cadastros recebidos", valor: total },
-    { chave: "Passaram da análise", valor: clientes.filter((c) => !["Em análise", "Cancelado", "Cancelamento solicitado"].includes(c.status)).length },
-    { chave: "Agendadas ou em campo", valor: emAberto.length },
-    { chave: "Laudo elaborado", valor: docs.length },
-    { chave: "Entregue ao cliente", valor: entregues },
+    { chave: "Vistorias pedidas", valor: noCaminho.length },
+    { chave: "Agendadas", valor: noCaminho.filter((c) => estaNaAgenda(c, docs)).length },
+    { chave: "Feitas, com laudo", valor: noCaminho.filter((c) => etapaVistoriaCliente(c, docs) === "Vistoriado").length },
+    { chave: "Laudo entregue", valor: noCaminho.filter(entregue).length },
   ];
 
   const contar = (lista, campo, vazio) => {
@@ -13180,11 +13258,11 @@ function AbaGerenciaPainelEstrategico({
           conta nossa vem marcado como estimativa.
         </p>
         <div style={bloco}>
-          <KpiCard label="Clientes cadastrados" valor={total} Icon={Users} />
-          <KpiCard label="Já atendidos" valor={atendidos} cor="#2E7D32" Icon={Check}
-            percentual={total ? `${Math.round((atendidos / total) * 100)}%` : null} />
-          <KpiCard label="Laudos elaborados" valor={docs.length} cor={AZUL_MEDIO} Icon={ClipboardCheck} />
-          <KpiCard label="Entregues ao cliente" valor={entregues} cor="#2E7D32" Icon={Mail} />
+          <KpiCard label="Cadastros, sem os cancelados" valor={total} Icon={Users} />
+          <KpiCard label="Serviços já entregues" valor={entregues} cor="#2E7D32" Icon={Check}
+            percentual={total ? `${Math.round((entregues / total) * 100)}%` : null} />
+          <KpiCard label="Laudos elaborados" valor={comLaudo.length} cor={AZUL_MEDIO} Icon={ClipboardCheck} />
+          <KpiCard label="Laudos entregues ao cliente" valor={comLaudo.filter((v) => entregue(v.cliente)).length} cor="#2E7D32" Icon={Mail} />
           <KpiCard label="Faturado (realizado)" valor={fmtReal(receitaTotal)} Icon={DollarSign} />
           <KpiCard label="Vistorias em aberto" valor={emAberto.length} cor="#B26A00" Icon={CalendarDays} />
         </div>
@@ -13193,12 +13271,12 @@ function AbaGerenciaPainelEstrategico({
       <div style={duasColunas}>
         <Card icon={ClipboardList} titulo="Caminho do cliente: do cadastro ao laudo">
           <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
-            Quantos clientes chegaram a cada etapa, do cadastro até o laudo no e-mail.
+            Quantas vistorias chegaram a cada etapa, do pedido até o laudo no e-mail. ART/TRT e base antiga não entram.
           </p>
           <ListaRanking itens={funil} />
-          {cancelados > 0 && (
+          {canceladas > 0 && (
             <p style={{ fontSize: 12.5, color: "#8593a8", margin: "12px 0 0" }}>
-              {cancelados} cadastro(s) cancelado(s) estão fora das etapas acima.
+              {canceladas === 1 ? "1 pedido cancelado está" : `${canceladas} pedidos cancelados estão`} fora das etapas acima.
             </p>
           )}
         </Card>
@@ -13211,7 +13289,7 @@ function AbaGerenciaPainelEstrategico({
               <div style={{ ...bloco, marginBottom: 12 }}>
                 <KpiCard label="Da vistoria ao laudo aprovado" valor={`${(t.diasVistoriaAteAprovacao ?? 0).toLocaleString("pt-BR")} dia(s)`} Icon={CalendarDays} />
                 <KpiCard label="Do envio à aprovação" valor={`${(t.diasEnvioAteAprovacao ?? 0).toLocaleString("pt-BR")} dia(s)`} cor="#2E7D32" Icon={Check} />
-                <KpiCard label="Na fila da Gerência" valor={(ind?.aguardandoAnalise || 0) + (ind?.emAnalise || 0) + (ind?.reenviadas || 0)} cor="#B26A00" Icon={ClipboardList} />
+                {!dentroDosIndicadores && <KpiCard label="Na fila da Gerência" valor={(ind?.aguardandoAnalise || 0) + (ind?.emAnalise || 0) + (ind?.reenviadas || 0)} cor="#B26A00" Icon={ClipboardList} />}
                 <KpiCard label="Devolvidos para correção" valor={ind?.devolvidas || 0} cor={ind?.devolvidas ? "#C62828" : "#65758b"} Icon={Undo2} />
               </div>
               <p style={{ fontSize: 12.5, color: "#8593a8", margin: 0 }}>
@@ -13228,12 +13306,12 @@ function AbaGerenciaPainelEstrategico({
           <KpiCard label="Empreendimentos com cliente" valor={listaCarteira.length} Icon={Building2} />
           <KpiCard label="Grafias diferentes no cadastro" valor={grafias} cor={grafias > listaCarteira.length ? "#B26A00" : "#65758b"} Icon={AlertTriangle} />
           <KpiCard label="Concentração no maior" valor={`${concentracao}%`} cor={concentracao >= 50 ? "#C62828" : AZUL_MARINHO} Icon={Percent} />
-          <KpiCard label="Progresso da carteira" valor={total ? `${Math.round((atendidos / total) * 100)}%` : "—"} cor="#2E7D32" Icon={TrendingUp} />
+          <KpiCard label="Progresso da carteira" valor={total ? `${Math.round((entregues / total) * 100)}%` : "—"} cor="#2E7D32" Icon={TrendingUp} />
         </div>
         {grafias > listaCarteira.length && (
           <p style={{ fontSize: 12.5, color: "#7a5320", background: "#FFF4E5", border: "1px solid #F0C48A", borderRadius: 8, padding: "8px 12px", margin: "0 0 14px" }}>
             O mesmo prédio está cadastrado com grafias diferentes ({grafias} nomes para {listaCarteira.length} obras).
-            Aqui eles já foram somados como um só; no resto do sistema, não. A tela Gerência → Visão geral →
+            Nos relatórios eles já são somados como um só; nos cadastros continuam separados. Gerência → Visão geral →
             "Padronizar empreendimentos" unifica.
           </p>
         )}
@@ -13241,19 +13319,19 @@ function AbaGerenciaPainelEstrategico({
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
               <tr style={{ background: CINZA_CLARO }}>
-                {["Empreendimento", "Clientes", "Atendidos", "Progresso", "Laudos", "Receita"].map((h, i) => (
+                {["Empreendimento", "Clientes", "Entregues", "Progresso", "Laudos", "Receita"].map((h, i) => (
                   <th key={h} style={{ textAlign: i === 0 ? "left" : "right", padding: "8px 10px", color: AZUL_MARINHO, borderBottom: `2px solid ${CINZA_BORDA}`, whiteSpace: "nowrap" }}>{h}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {listaCarteira.slice(0, 12).map((e) => {
-                const p = e.clientes ? Math.round((e.atendidos / e.clientes) * 100) : 0;
+                const p = e.clientes ? Math.round((e.entregues / e.clientes) * 100) : 0;
                 return (
                   <tr key={e.chave} style={{ borderBottom: `1px solid ${CINZA_BORDA}` }}>
                     <td style={{ padding: "8px 10px", fontWeight: 600 }}>{e.nome}</td>
                     <td style={{ padding: "8px 10px", textAlign: "right" }}>{e.clientes}</td>
-                    <td style={{ padding: "8px 10px", textAlign: "right" }}>{e.atendidos}</td>
+                    <td style={{ padding: "8px 10px", textAlign: "right" }}>{e.entregues}</td>
                     <td style={{ padding: "8px 10px", width: 130 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <div style={{ flex: 1, height: 6, borderRadius: 3, background: CINZA_CLARO, overflow: "hidden" }}>
@@ -13280,8 +13358,8 @@ function AbaGerenciaPainelEstrategico({
               percentual={comVistoria.length ? `${comVistoria.length} vistorias` : null} />
             <KpiCard label="Ticket médio — ART/TRT" valor={fmtReal(ticketTrt)} cor={AZUL_MEDIO} Icon={FileText}
               percentual={comTrt.length ? `${comTrt.length} docs` : null} />
-            <KpiCard label="Cadastros com pagamento" valor={clientesPagos} cor={clientesPagos < docsPagos ? "#C62828" : "#2E7D32"} Icon={Check}
-              percentual={total ? `${Math.round((clientesPagos / total) * 100)}%` : null} />
+            <KpiCard label="Cadastros pagos" valor={pagos} cor={pagosSoNoRegistro ? "#C62828" : "#2E7D32"} Icon={Check}
+              percentual={total ? `${Math.round((pagos / total) * 100)}%` : null} />
           </div>
           <ListaRanking maxItens={6} vazio="Nenhum laudo com valor lançado ainda."
             itens={listaCarteira.filter((e) => e.receita > 0).map((e) => ({ chave: e.nome, valor: e.receita, rotulo: fmtReal(e.receita) }))} />
@@ -13290,10 +13368,10 @@ function AbaGerenciaPainelEstrategico({
             de hoje valem cerca de <strong style={{ color: AZUL_MARINHO }}>{fmtReal(emAberto.length * ticketVistoria)}</strong>
             <SeloEstimativa />. O sistema não guarda valor previsto por cadastro — isto é o ticket médio aplicado à fila.
           </p>
-          {clientesPagos < docsPagos && (
+          {pagosSoNoRegistro > 0 && (
             <p style={{ fontSize: 12.5, color: "#7a5320", background: "#FFF4E5", border: "1px solid #F0C48A", borderRadius: 8, padding: "8px 12px", margin: "12px 0 0" }}>
-              {docsPagos} laudo(s) constam pagos, mas só {clientesPagos} cadastro(s) de cliente estão marcados como
-              "Pago". Confira e acerte em Financeiro › Conferência de pagamentos — o Financeiro lê o cadastro.
+              {pagosSoNoRegistro} cadastro(s) com "Pago" só no registro da vistoria, e não no cadastro, que é o que o
+              Financeiro lê. Confira e acerte em Financeiro › Conferência de pagamentos.
             </p>
           )}
         </Card>}
@@ -13305,7 +13383,7 @@ function AbaGerenciaPainelEstrategico({
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: CINZA_CLARO }}>
-                    {["Quem", "Laudos", "Em aberto", "Receita gerada", ""].map((h, i) => (
+                    {["Quem", "Laudos", "Revistorias", "Em aberto", "Receita gerada", ""].map((h, i) => (
                       <th key={i} style={{ textAlign: i === 0 ? "left" : "right", padding: "8px 10px", color: AZUL_MARINHO, borderBottom: `2px solid ${CINZA_BORDA}`, whiteSpace: "nowrap" }}>{h}</th>
                     ))}
                   </tr>
@@ -13315,6 +13393,7 @@ function AbaGerenciaPainelEstrategico({
                     <tr key={u.id} style={{ borderBottom: `1px solid ${CINZA_BORDA}` }}>
                       <td style={{ padding: "8px 10px", fontWeight: 600 }}>{rotuloTecnico(u)}</td>
                       <td style={{ padding: "8px 10px", textAlign: "right" }}>{u.laudos}</td>
+                      <td style={{ padding: "8px 10px", textAlign: "right", color: "#65758b" }}>{u.revistorias || "—"}</td>
                       <td style={{ padding: "8px 10px", textAlign: "right", fontWeight: u.agenda > 20 ? 800 : 400, color: u.agenda > 20 ? "#B26A00" : "inherit" }}>{u.agenda}</td>
                       <td style={{ padding: "8px 10px", textAlign: "right", whiteSpace: "nowrap" }}>{u.receita ? fmtReal(u.receita) : "—"}</td>
                       <td style={{ padding: "8px 10px", textAlign: "right" }}>
@@ -13327,26 +13406,27 @@ function AbaGerenciaPainelEstrategico({
             </div>
           )}
           <p style={{ fontSize: 12.5, color: "#8593a8", margin: "12px 0 0" }}>
-            "Em aberto" é o que já está escalado e ainda não virou laudo — é por onde se enxerga sobrecarga
-            antes de o prazo estourar. A Gerência aparece aqui porque também vai a campo.
+            Cada atendimento conta uma vez, e as revistorias já estão dentro de "Laudos". "Em aberto" é o que já
+            está escalado e ainda não virou laudo — é por onde se enxerga sobrecarga antes de o prazo estourar.
+            A Gerência aparece aqui porque também vai a campo.
           </p>
         </Card>
       </div>
 
-      <Card icon={AlertTriangle} titulo="Qualidade técnica — o que os laudos encontram">
+      <Card icon={AlertTriangle} titulo={`Qualidade técnica — o que os laudos encontram${periodo.granularidade === "tudo" ? "" : ` · ${rotuloPeriodo(periodo)}`}`}>
+        <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
+          Só laudos aprovados, pelo dia da vistoria. Laudo devolvido ou em análise ainda vai mudar e não entra.
+        </p>
         {patologiasCarregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
-        {!patologiasCarregando && patologiasIndisponivel && (
+        {!patologiasCarregando && patologiasFalhou && (
           <p style={{ fontSize: 13, color: "#7a5320", background: "#FFF4E5", border: "1px solid #F0C48A", borderRadius: 8, padding: "10px 12px", margin: 0 }}>
-            Este bloco depende de uma rota nova da API (/api/painel/patologias) que ainda não está
-            publicada no servidor. O resto do painel não é afetado.
-            {recarregarPatologias && (
-              <button className="btn-ghost" style={{ width: "auto", padding: "5px 10px", marginLeft: 10 }} onClick={recarregarPatologias}>
-                <RefreshCcw size={13} /> Tentar de novo
-              </button>
-            )}
+            Não foi possível carregar este bloco agora. O resto da tela não depende dele.
+            <button className="btn-ghost" style={{ width: "auto", padding: "5px 10px", marginLeft: 10 }} onClick={recarregarPatologias}>
+              <RefreshCcw size={13} /> Tentar de novo
+            </button>
           </p>
         )}
-        {!patologiasCarregando && !patologiasIndisponivel && pt && (
+        {!patologiasCarregando && pt && (
           <>
             <div style={{ ...bloco, marginBottom: 16 }}>
               <KpiCard label="Não conformidades" valor={pt.totais?.itens ?? 0} Icon={AlertTriangle} />
@@ -13387,19 +13467,22 @@ function AbaGerenciaPainelEstrategico({
           {avaliacoes.length > 0 && (
             <>
               <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", marginBottom: 12 }}>
-                <div style={{ textAlign: "center" }}>
-                  <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{notaMedia.toFixed(1).replace(".", ",")}</div>
-                  <Estrelas valor={Math.round(notaMedia)} tamanho={16} />
-                </div>
+                {!dentroDosIndicadores && (
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{notaMedia.toFixed(1).replace(".", ",")}</div>
+                    <Estrelas valor={Math.round(notaMedia)} tamanho={16} />
+                  </div>
+                )}
                 <div style={{ fontSize: 13, color: "#65758b" }}>
-                  {avaliacoes.length} avaliação(ões) para {entregues} laudo(s) entregue(s)
-                  {entregues > 0 && ` — ${Math.round((avaliacoes.length / entregues) * 100)}% de retorno`}.
+                  {avaliacoes.length} avaliação(ões) para {entreguesPeloSistema} serviço(s) entregue(s) pelo sistema
+                  {retorno != null && <> — <strong style={{ color: AZUL_MARINHO }}>{retorno}% de retorno</strong></>}.
+                  {dentroDosIndicadores && " A nota está no começo desta página."}
                 </div>
               </div>
-              {entregues > 0 && avaliacoes.length / entregues < 0.25 && (
+              {retorno != null && retorno < 25 && (
                 <p style={{ fontSize: 12.5, color: "#65758b", margin: 0 }}>
-                  A nota é boa, mas a amostra é pequena demais para sustentar conclusão. Pedir a avaliação no
-                  próprio e-mail de entrega do laudo é o jeito mais barato de mudar isso.
+                  Pouca gente respondeu para tirar conclusão da nota. Pedir a avaliação no próprio e-mail de
+                  entrega do laudo é o jeito mais barato de mudar isso.
                 </p>
               )}
             </>
@@ -13438,7 +13521,7 @@ function AbaGerenciaPainelEstrategico({
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
         <button className="btn-ghost" style={{ width: "auto", padding: "7px 12px", color: AZUL_MARINHO, background: CINZA_CLARO }}
-          onClick={() => { carregarPainel && carregarPainel(); recarregarPatologias && recarregarPatologias(); }}>
+          onClick={() => { carregarPainel && carregarPainel(); recarregarPatologias(); }}>
           <RefreshCcw size={14} className={painelCarregando || patologiasCarregando ? "spin" : ""} /> Atualizar indicadores
         </button>
       </div>
@@ -13446,47 +13529,42 @@ function AbaGerenciaPainelEstrategico({
   );
 }
 
-function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEmpreendimento, recarregarBase, empreendimentosRef = [], carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco }) {
+function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEmpreendimento, recarregarBase, empreendimentosRef = [], carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco }) {
   /* Pelo cadastro, e não pelo registro da vistoria: o registro só nasce com o laudo, e aqui toda vistoria
      aparecia "Concluída" e nenhuma "Agendada". */
   const porVistoria = Object.fromEntries(ETAPAS_VISTORIA.map((e) => [e, 0]));
   clientes.forEach((c) => { const e = etapaVistoriaCliente(c, docs); if (e) porVistoria[e] = (porVistoria[e] || 0) + 1; });
 
   // Ranking por cadastros reais (clientes), não por docs — mesma causa raiz dos indicadores gerais.
-  const porEmpreendimento = clientes.reduce((acc, c) => {
-    const k = c.empreendimento?.trim() || "(sem empreendimento)";
-    acc[k] = (acc[k] || 0) + 1;
-    return acc;
-  }, {});
-  const rankingEmpreendimentos = Object.entries(porEmpreendimento).sort((a, b) => b[1] - a[1]).slice(0, 6);
+  const rankingEmpreendimentos = agruparPorEmpreendimento(clientes)
+    .map((g) => [g.nome, g.clientes.length]).sort((a, b) => b[1] - a[1]).slice(0, 6);
 
-  // Os 4 números que decidem o dia — o resto da tela é apoio, isto é o que puxa atenção
-  // primeiro. Só métricas já calculadas em outro lugar da tela (mesma fonte, sem duplicar
-  // a lógica de faturamento/comissão, que mora no Financeiro e no marketplace de parceiros).
-  const emVistoriaAgora = clientes.filter((c) => c.status === "Em vistoria").length;
+  /* O que decide o dia vem primeiro; o resto da tela é apoio. Cada número num lugar só (auditoria de
+     26/12/2026): os laudos esperando aprovação são a própria lista, logo abaixo, com o total no título. */
+  const emVistoriaAgora = clientes.filter((c) => c.status === "Em vistoria" && vistoriaEmAberto(c, docs)).length;
   const cancelamentosPendentes = clientes.filter((c) => c.status === "Cancelamento solicitado").length;
   const mediaAvaliacoes = avaliacoes.length ? avaliacoes.reduce((s, a) => s + a.nota, 0) / avaliacoes.length : null;
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
-        <KpiCard label="Laudos aguardando aprovação" valor={laudosPendentes.length} Icon={FileText}
-          cor={laudosPendentes.length > 0 ? "#C62828" : AZUL_MARINHO} />
         <KpiCard label="Vistorias em andamento agora" valor={emVistoriaAgora} Icon={Camera} />
         <KpiCard label="Cancelamentos para decidir" valor={cancelamentosPendentes} Icon={AlertTriangle}
           cor={cancelamentosPendentes > 0 ? "#B26A00" : AZUL_MARINHO} />
-        <KpiCard label="Avaliação média dos clientes" valor={mediaAvaliacoes != null ? mediaAvaliacoes.toFixed(1) : "—"} Icon={Star} />
+        <KpiCard label="Avaliação média dos clientes" valor={mediaAvaliacoes != null ? mediaAvaliacoes.toFixed(1).replace(".", ",") : "—"} Icon={Star}
+          percentual={avaliacoes.length ? `${avaliacoes.length} avaliação(ões)` : null} />
       </div>
 
       {carregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando indicadores…</p>}
+
+      <CardLaudosPendentes laudosPendentes={laudosPendentes} carregando={laudosPendentesCarregando} aprovarLaudo={aprovarLaudo} devolverLaudo={devolverLaudo} editarLaudo={editarLaudo} reenviarDrive={reenviarDrive} marcarEmAnalise={marcarEmAnalise}
+        clientes={clientes} docs={docs} token={token}
+      painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel} assinatura={assinatura} notify={notify} patologiasBanco={patologiasBanco} />
 
       <CardEntregaEmails token={token} notify={notify} clientes={clientes} docs={docs} />
       <CardVistoriasSemLaudo token={token} />
 
       <CardPainelLaudos painel={painel} carregando={painelCarregando} recarregar={carregarPainel} usuarios={usuarios} notify={notify} />
-      <CardLaudosPendentes laudosPendentes={laudosPendentes} carregando={laudosPendentesCarregando} aprovarLaudo={aprovarLaudo} devolverLaudo={devolverLaudo} editarLaudo={editarLaudo} reenviarDrive={reenviarDrive} marcarEmAnalise={marcarEmAnalise}
-        clientes={clientes} docs={docs} token={token}
-      painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel} assinatura={assinatura} notify={notify} patologiasBanco={patologiasBanco} />
 
       <CardCancelamentosPendentes clientes={clientes} usuarios={usuarios} updCliente={updCliente} notify={notify} />
 
@@ -13495,26 +13573,9 @@ function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEm
       <CardPadronizarEmpreendimentos clientes={clientes} empreendimentosRef={empreendimentosRef}
         padronizar={padronizarEmpreendimento} token={token} recarregarBase={recarregarBase} notify={notify} />
 
-      <CardIndicadoresGerais clientes={clientes} />
+      <CardIndicadoresGerais clientes={clientes} docs={docs} />
 
-      <CardCadastrosClientes clientes={clientes} />
-
-      <Card icon={Star} titulo="Agendamento — avaliações dos clientes">
-        {avaliacoesCarregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
-        {!avaliacoesCarregando && avaliacoes.length === 0 && <p style={{ color: "#8593a8", fontSize: 14 }}>Nenhuma avaliação recebida ainda.</p>}
-        {avaliacoes.length > 0 && (() => {
-          const media = avaliacoes.reduce((s, a) => s + a.nota, 0) / avaliacoes.length;
-          return (
-            <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
-              <div style={{ textAlign: "center" }}>
-                <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{media.toFixed(1)}</div>
-                <Estrelas valor={Math.round(media)} tamanho={16} />
-              </div>
-              <div style={{ fontSize: 13, color: "#65758b" }}>{avaliacoes.length} avaliação(ões) recebida(s). Veja os comentários completos na aba Agendamento.</div>
-            </div>
-          );
-        })()}
-      </Card>
+      <CardCadastrosClientes clientes={clientes} docs={docs} />
 
       <Card icon={BarChart3} titulo="Status operacional">
         {clientes.length === 0 ? (
@@ -14582,6 +14643,25 @@ function normalizarChaveEmpreendimento(s) {
   const semAcento = String(s || "").trim().toLowerCase()
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   return semAcento.replace(/^(residencial|condominio|edificio|cond\.?|ed\.?|res\.?)\s+/, "").trim();
+}
+/* Cadastros por prédio, sem os cancelados, com a grafia mais usada como nome. Uma regra só para a Visão geral,
+   os Indicadores e o Painel estratégico: cada tela juntava de um jeito, e no ranking o mesmo prédio aparecia
+   duas vezes (auditoria de 26/12/2026). */
+function agruparPorEmpreendimento(clientes = []) {
+  const mapa = new Map();
+  clientes.forEach((c) => {
+    if (c.status === "Cancelado") return;
+    const nome = (c.empreendimento || "").trim() || "(sem empreendimento)";
+    const chave = normalizarChaveEmpreendimento(nome);
+    if (!mapa.has(chave)) mapa.set(chave, { chave, nomes: {}, construtoras: {}, clientes: [] });
+    const g = mapa.get(chave);
+    g.nomes[nome] = (g.nomes[nome] || 0) + 1;
+    const construtora = (c.construtora || "").trim();
+    if (construtora) g.construtoras[construtora] = (g.construtoras[construtora] || 0) + 1;
+    g.clientes.push(c);
+  });
+  const maisComum = (obj) => Object.entries(obj).sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+  return [...mapa.values()].map((g) => ({ ...g, nome: maisComum(g.nomes), construtora: maisComum(g.construtoras) }));
 }
 
 /* Custos desta tela vêm do servidor (useCustosOperacionais → src/custos.js no backend), os
@@ -18417,7 +18497,8 @@ function AbaGerenciaReformas({ usuarioAtual, perfil, token }) {
    GERÊNCIA · INDICADORES
    Todos os indicadores num lugar só (pedido da Gerência, 22/12/2026). De cima para baixo: como a FN
    está agora, o filtro de período, vistorias em gráficos, ritmo, dinheiro, FN Home, empreendimentos
-   e, por fim, os blocos do Painel estratégico que não repetem o que já apareceu ("children").
+   e, por fim, os blocos do Painel estratégico que não repetem o que já apareceu ("children", uma função
+   que recebe o período: lá embaixo, só "Qualidade técnica" obedece a ele).
    O recorte de período (mês, trimestre, ano) e a origem valem do filtro até os empreendimentos.
    ============================================================ */
 function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuarios = [], avaliacoes = [], laudosPendentes = [], carregando, clientesProntos, token, aoAbrirFnHome, children }) {
@@ -18503,7 +18584,8 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
   const chegadasNaFila = useMemo(() => naFila.map((c) => diaLocalDe(c.criadoEm)), [naFila]);
   /* Cancelamento se mede sobre o que foi pedido, e "ativos" já vem sem os cancelados. A base antiga
      só trouxe serviço prestado: entraria só no total e faria a taxa parecer menor. */
-  const pedidosDoPeriodo = clientes.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && origem !== "historico" && dentroDoPeriodo(dataDeReferencia(c, docs), periodo));
+  /* Pelo dia do pedido: quem cancela antes de agendar não tem dia de vistoria, e ficava fora do mês. */
+  const pedidosDoPeriodo = clientes.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && origem !== "historico" && dentroDoPeriodo(diaLocalDe(c.criadoEm), periodo));
   /* O número único do sistema (contasAReceber), sem depender do filtro de período nem de origem. */
   const aReceberTotal = useMemo(() => contasAReceber(clientes, docs, precoPorChave).total, [clientes, docs, precoPorChave]);
   const agora = new Date();
@@ -18515,29 +18597,19 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
   if (clientesProntos && !carregando) jaCarregou.current = true;
   const pronto = jaCarregou.current;
 
-  const carteira = useMemo(() => {
-    const mapa = {};
-    daOrigem.filter((c) => dentroDoPeriodo(dataDeReferencia(c, docs), periodo)).forEach((c) => {
-      /* Agrupado pela chave normalizada, a mesma da tela de Padronização: "VILA DAS PALMEIRAS"
-         e "Residencial Vila das Palmeiras" são o mesmo prédio, e contar cada grafia como uma
-         obra diferente quebra justamente o indicador de concentração. */
-      const bruto = (c.empreendimento || "").trim() || "(sem empreendimento)";
-      const chave = normalizarChaveEmpreendimento(bruto);
-      const g = mapa[chave] || (mapa[chave] = { chave, nomes: {}, construtoras: {}, vistorias: 0, documentacoes: 0, cobrado: 0, previsto: 0, recebido: 0 });
-      g.nomes[bruto] = (g.nomes[bruto] || 0) + 1;
-      const construtora = (c.construtora || "").trim();
-      if (construtora) g.construtoras[construtora] = (g.construtoras[construtora] || 0) + 1;
-      const f = fichaFinanceira(c, docDoCliente(c, docs), precoPorChave);
-      if (f.faturado) g.cobrado += f.valor; else if (!f.cancelado) g.previsto += f.valor;
-      if (!f.cancelado) g.recebido += f.recebido;
-      if (ehServicoDocumentacao(c)) g.documentacoes += 1;
-      else if (ehTrabalhoDeVistoria(c)) g.vistorias += 1;
-    });
-    const maisComum = (obj) => Object.entries(obj).sort((a, b) => b[1] - a[1])[0]?.[0] || "";
-    return Object.values(mapa)
-      .map((g) => ({ ...g, nome: maisComum(g.nomes) || g.chave, construtora: maisComum(g.construtoras) }))
-      .sort((a, b) => b.cobrado - a.cobrado || (b.vistorias + b.documentacoes) - (a.vistorias + a.documentacoes));
-  }, [daOrigem, docs, periodo, precoPorChave]);
+  const carteira = useMemo(() => agruparPorEmpreendimento(daOrigem.filter((c) => dentroDoPeriodo(dataDeReferencia(c, docs), periodo)))
+    .map((g) => {
+      const soma = { chave: g.chave, nome: g.nome, construtora: g.construtora, vistorias: 0, documentacoes: 0, cobrado: 0, previsto: 0, recebido: 0 };
+      g.clientes.forEach((c) => {
+        const f = fichaFinanceira(c, docDoCliente(c, docs), precoPorChave);
+        if (f.faturado) soma.cobrado += f.valor; else if (!f.cancelado) soma.previsto += f.valor;
+        if (!f.cancelado) soma.recebido += f.recebido;
+        if (ehServicoDocumentacao(c)) soma.documentacoes += 1;
+        else if (ehTrabalhoDeVistoria(c)) soma.vistorias += 1;
+      });
+      return soma;
+    })
+    .sort((a, b) => b.cobrado - a.cobrado || (b.vistorias + b.documentacoes) - (a.vistorias + a.documentacoes)), [daOrigem, docs, periodo, precoPorChave]);
 
   const termo = buscaObra.trim().toLowerCase();
   const carteiraVisivel = termo
@@ -18630,7 +18702,7 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
         {...datasDoPeriodo(periodo)} hoje={hojeISO} limiteFuturo={limiteFuturo} carregando={!pronto}
         modoInicial={periodo.granularidade === "mes" ? "dia" : periodo.granularidade === "trimestre" ? "semana" : "mes"} />
 
-      <RitmoDasVistorias vistorias={graficoDoPeriodo} pedidos={pedidosDoPeriodo.length} rotulo={rotuloPeriodo(periodo)} pronto={pronto}
+      <RitmoDasVistorias vistorias={graficoDoPeriodo} pedidos={pedidosDoPeriodo.length} rotulo={rotuloPeriodo(periodo)} pronto={pronto} hoje={hojeISO}
         cancelados={pedidosDoPeriodo.filter((c) => c.status === "Cancelado").length} />
 
       <Card icon={DollarSign} titulo={`Serviços e dinheiro — ${rotuloPeriodo(periodo)}`}>
@@ -18690,7 +18762,7 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
         )}
       </Card>
 
-      {children}
+      {children(periodo)}
     </>
   );
 }
@@ -19566,24 +19638,26 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   );
 }
 
-function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarregarVendas, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
+function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarregarVendas, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
   if (sub === "painel" || sub === "indicadores") {
-    const painelEstrategico = <AbaGerenciaPainelEstrategico dentroDosIndicadores={sub === "indicadores"} clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
+    const painelEstrategico = (periodo) => <AbaGerenciaPainelEstrategico dentroDosIndicadores={sub === "indicadores"} token={token} periodo={periodo} clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
       avaliacoes={avaliacoes} prospeccao={prospeccao} prospeccaoParceiros={prospeccaoParceiros}
       parceiros={parceiros} vales={vales}
-      painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel}
-      patologias={painelPatologias} patologiasCarregando={painelPatologiasCarregando}
-      patologiasIndisponivel={painelPatologiasIndisponivel} recarregarPatologias={carregarPainelPatologias} />;
-    if (sub === "painel") return painelEstrategico;
+      painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel} />;
+    if (sub === "painel") return painelEstrategico();
     return (
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 16 }}>
         <AbaGerenciaIndicadores clientes={clientes} docs={docs} precos={precos} usuarios={usuarios} avaliacoes={avaliacoes}
           laudosPendentes={laudosPendentes} carregando={carregando} clientesProntos={clientesProntos} token={token} aoAbrirFnHome={aoAbrirFnHome}>
-          <div>
-            <h2 style={{ margin: "8px 0 2px", fontSize: 17, color: AZUL_MARINHO }}>Laudos, equipe, clientes e prospecção</h2>
-            <p style={{ margin: 0, fontSize: 13, color: "#65758b" }}>Daqui para baixo os números são de todo o período: não mudam com o filtro acima.</p>
-          </div>
-          {painelEstrategico}
+          {(periodo) => (
+            <>
+              <div>
+                <h2 style={{ margin: "8px 0 2px", fontSize: 17, color: AZUL_MARINHO }}>Laudos, equipe, clientes e prospecção</h2>
+                <p style={{ margin: 0, fontSize: 13, color: "#65758b" }}>Daqui para baixo os números são de todo o período. Só "Qualidade técnica" muda com o filtro acima.</p>
+              </div>
+              {painelEstrategico(periodo)}
+            </>
+          )}
         </AbaGerenciaIndicadores>
       </div>
     );
@@ -19621,7 +19695,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarre
     return <AbaColaboradores token={token} apiFetch={apiFetch} notify={notify}
       usuarios={usuarios} carregando={usuariosCarregando} criarUsuario={criarUsuario} atualizarUsuario={atualizarUsuario}
       salvarPerfilTecnico={salvarPerfilTecnico} usuarioAtualId={usuarioAtualId}
-      clientes={clientes} docs={docs} fin={fin} aoAbrirFolha={aoAbrirFolha} />;
+      clientes={clientes} docs={docs} vistoriasDaEquipe={vistoriasDaEquipe} fin={fin} aoAbrirFolha={aoAbrirFolha} />;
   }
   if (sub === "empreendimentos") {
     return <AbaEmpreendimentosCadastro token={token} apiFetch={apiFetch} notify={notify} aoMudar={carregarEmpreendimentosRef} />;
@@ -19674,7 +19748,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarre
     <AbaGerenciaVisaoGeral token={token} docs={docs} clientes={clientes} updCliente={updCliente} carregando={carregando}
       padronizarEmpreendimento={padronizarEmpreendimento} recarregarBase={recarregarBase} empreendimentosRef={empreendimentosRef} assinatura={assinatura} salvarAssinatura={salvarAssinatura} removerAssinatura={removerAssinatura} notify={notify}
       usuarios={usuarios} usuariosCarregando={usuariosCarregando} criarUsuario={criarUsuario} atualizarUsuario={atualizarUsuario} excluirUsuario={excluirUsuario} salvarPerfilTecnico={salvarPerfilTecnico} usuarioAtualId={usuarioAtualId}
-      avaliacoes={avaliacoes} avaliacoesCarregando={avaliacoesCarregando}
+      avaliacoes={avaliacoes}
       laudosPendentes={laudosPendentes} laudosPendentesCarregando={laudosPendentesCarregando} aprovarLaudo={aprovarLaudo} devolverLaudo={devolverLaudo} editarLaudo={editarLaudo} reenviarDrive={reenviarDrive} marcarEmAnalise={marcarEmAnalise}
       painel={painel} painelCarregando={painelCarregando} carregarPainel={carregarPainel}
       acessos={acessos} acessosCarregando={acessosCarregando} patologiasBanco={patologiasBanco} />

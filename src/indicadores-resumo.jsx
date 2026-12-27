@@ -45,13 +45,15 @@ export function resumirAgora({ vistorias, fila, hoje }) {
   };
 }
 
-/* vistorias: as do período. pedidos: todo pedido de vistoria do período, com os cancelados. */
-export function resumirRitmo({ vistorias, pedidos, cancelados }) {
+/* vistorias: as do período, pelo dia da visita. pedidos: os feitos no período, com os cancelados. */
+export function resumirRitmo({ vistorias, pedidos, cancelados, hoje }) {
   /* A base antiga não tem o dia do pedido: o "criado em" dela é o dia da importação. */
   const esperas = vistorias
     .filter((v) => v.situacao === "feita" && !v.antiga && diaValido(v.pedidoEm) && diaValido(v.dia) && v.pedidoEm <= v.dia)
     .map((v) => diasEntre(v.pedidoEm, v.dia));
   const comDia = vistorias.filter((v) => diaValido(v.dia));
+  /* A agenda do resto do mês ainda enche: um dia futuro com uma vistoria só puxava a média para baixo. */
+  const passadas = comDia.filter((v) => v.dia <= hoje);
   const semana = [1, 2, 3, 4, 5, 6, 0].map((d) => ({ nome: DIAS[d], total: 0, d }));
   comDia.forEach((v) => { semana.find((s) => s.d === new Date(emMs(v.dia)).getUTCDay()).total += 1; });
   const horas = new Map();
@@ -65,7 +67,7 @@ export function resumirRitmo({ vistorias, pedidos, cancelados }) {
       .map((h) => ({ nome: `${h}h`, total: horas.get(h) || 0 })) : [];
   return {
     espera: esperas.length ? { media: esperas.reduce((a, b) => a + b, 0) / esperas.length, quantas: esperas.length } : null,
-    porDia: comDia.length ? comDia.length / new Set(comDia.map((v) => v.dia)).size : null,
+    porDia: passadas.length ? passadas.length / new Set(passadas.map((v) => v.dia)).size : null,
     revistorias: vistorias.filter((v) => v.revistoria).length, total: vistorias.length,
     pedidos, cancelados,
     /* Domingo não tem expediente: só aparece se alguém marcou. */
@@ -150,16 +152,17 @@ export function AgoraNaFn({ vistorias, fila, hoje, laudosParaAprovar, aReceber, 
   );
 }
 
-export function RitmoDasVistorias({ vistorias, pedidos, cancelados, rotulo, pronto }) {
-  const r = useMemo(() => resumirRitmo({ vistorias, pedidos, cancelados }), [vistorias, pedidos, cancelados]);
+export function RitmoDasVistorias({ vistorias, pedidos, cancelados, rotulo, pronto, hoje }) {
+  const r = useMemo(() => resumirRitmo({ vistorias, pedidos, cancelados, hoje }), [vistorias, pedidos, cancelados, hoje]);
   const v = (x) => (pronto ? x : "…");
   return (
     <Quadro Icon={Gauge} titulo={`Ritmo das vistorias — ${rotulo}`} apoio="Quanto o cliente espera, quanto se perde no caminho e quando a agenda enche.">
       <div style={{ ...GRADE, marginBottom: 22 }}>
         <Numero Icon={Clock} rotulo="Espera até a vistoria" valor={v(r.espera ? `${decimal(r.espera.media)} ${decimal(r.espera.media) === "1" ? "dia" : "dias"}` : "–")}
           explica={r.espera ? `em média, do pedido até o dia da visita (${conta(r.espera.quantas, "vistoria", "vistorias")})` : "nenhuma vistoria feita pelo sistema no período"} />
-        <Numero Icon={CalendarDays} rotulo="Vistorias por dia de trabalho" valor={v(r.porDia ? decimal(r.porDia) : "–")} explica="em média, contando só os dias com vistoria" />
-        <Numero Icon={AlertTriangle} rotulo="Pedidos cancelados" valor={v(`${parte(r.cancelados, r.pedidos)}%`)} explica={`${r.cancelados} de ${conta(r.pedidos, "pedido", "pedidos")} de vistoria`} />
+        <Numero Icon={CalendarDays} rotulo="Vistorias por dia de trabalho" valor={v(r.porDia ? decimal(r.porDia) : "–")} explica="em média, nos dias com vistoria até hoje" />
+        <Numero Icon={AlertTriangle} rotulo="Pedidos cancelados" valor={v(r.pedidos ? `${parte(r.cancelados, r.pedidos)}%` : "–")}
+          explica={r.pedidos ? `${r.cancelados} de ${conta(r.pedidos, "vistoria pedida", "vistorias pedidas")} no período` : "nenhuma vistoria pedida no período"} />
         <Numero Icon={FileText} rotulo="Foram revistoria" valor={v(`${parte(r.revistorias, r.total)}%`)} explica={`${r.revistorias} de ${conta(r.total, "vistoria", "vistorias")}: retorno ao mesmo imóvel`} />
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 24 }}>

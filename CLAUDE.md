@@ -312,6 +312,9 @@ o técnico", e o cliente passava a ler "Agendado" sem dia nem técnico.
   estivesse marcada — mas a agenda do técnico só traz "Vistoria agendada"/"Em vistoria", e uma revistoria
   das 08:00 ficou sem ninguém confirmar. Enquanto está na fila, fica fora da grade, dos contadores, do
   painel do dia e do formulário "Agendar vistoria" do Calendário; o aviso do Calendário diz quantas esperam.
+- **O Calendário conta só compromisso** (`apareceNoCalendario`, 27/12/2026): vistoria marcada, em campo ou já
+  feita. Quem pediu o dia e ainda espera aparece à parte ("N na fila" no dia, lista própria no painel do dia), e
+  cancelamento pedido é só um aviso. Com uma etapa filtrada, a grade mostra aquela etapa.
 - **Calendário com sete colunas iguais** (`COLUNAS_CALENDARIO = repeat(7, minmax(0, 1fr))`, 27/11/2026). Com
   `repeat(7, 1fr)` cada coluna se alargava até caber o balão mais comprido dela (o texto do balão não
   quebra): a de quinta ficava larga, a de segunda espremida, e no celular a semana passava da tela. As
@@ -355,6 +358,13 @@ cliente e em pastas separadas no Drive.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
   CPF: vistoria e revistoria compartilham o CPF, e o `find` devolvia sempre a primeira,
   fazendo a revistoria nascer com cara de "já vistoriada".
+- **O status do cadastro para em "Vistoria agendada"/"Em vistoria" quando o laudo nasce: nunca contar por ele,
+  nem pela marca "atendido"** (era a causa da maioria dos indicadores errados, auditoria de 26/12/2026). As
+  regras ficam juntas no App.jsx: `etapaVistoriaCliente`, `vistoriaEmAberto` (marcada e sem laudo),
+  `estaNaAgenda` (marcada ou feita), `horaDaVistoriaPassou`, `servicoEntregue` (laudo no e-mail do cliente, ou
+  documentação pronta) e `vistoriasDaEquipe` (uma linha por atendimento, com quem foi a campo — Painel
+  estratégico e ficha do colaborador).
+- **`docs.data` vem vazio quando o laudo nasce no sistema**: o dia da vistoria é `dataDeReferencia(cliente, docs)`.
 
 ## Perfil do cliente (Gerência)
 
@@ -546,6 +556,14 @@ que já apareceu (`dentroDosIndicadores`). O Painel estratégico continua no men
 - Os gráficos se filtram entre si, e cada um ignora o próprio filtro (senão não há com o que comparar).
 - Data a mais de `MESES_DATA_DISTANTE` meses conta no total e não entra no gráfico do tempo.
 - A espera até a vistoria ignora a base antiga: o "criado em" dela é o dia da importação.
+- "Pedidos cancelados" conta pelo dia do **pedido** (quem cancela antes de agendar não tem dia de vistoria), e
+  "Vistorias por dia de trabalho" só os dias até hoje.
+- Prédio se agrupa por `agruparPorEmpreendimento` (sem os cancelados, com a grafia mais usada): a mesma conta na
+  Visão geral, aqui e no Painel estratégico.
+- Os blocos do Painel estratégico são de todo o período, menos "Qualidade técnica", que segue o filtro
+  (`usePatologiasDosLaudos`, só laudos aprovados, pelo dia da vistoria). Por isso o `children` da tela é uma
+  função que recebe o período.
+- Cada número aparece num lugar só: a fila de aprovação fica na Visão geral, logo abaixo dos números do dia.
 
 ## Empreendimentos do cadastro público
 
