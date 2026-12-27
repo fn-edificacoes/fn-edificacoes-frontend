@@ -405,8 +405,8 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   aviso no sino. Pago antigo sem data nasce com o campo vazio — preencher "hoje" inventaria a data. A aba **Antes
   da vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado.
 - **A sugestão de valor também é a ficha.** `sugestaoDeCobranca(cliente, doc, precoPorChave)` devolve
-  o que a ficha usaria sem lançamento — registro da vistoria → preço de tabela (vistoria e revistoria
-  pelo preço da vistoria, ART/TRT pelo da documentação) — e a origem, que a linha mostra embaixo do
+  o que a ficha usaria sem lançamento — registro da vistoria → preço de tabela (cada serviço pelo seu preço, no valor do
+  dia do pedido: `precoNaEpoca`; revistoria sem preço próprio fica em "Falta lançar") — e a origem, que a linha mostra embaixo do
   campo. O campo já nasce preenchido e **Lançar** confirma sem editar; campo vazio não grava R$ 0
   (cortesia se lança digitando 0). Os totais da tela (cobrado, recebido, a receber) saem da ficha
   completa, com registro e tabela (`indexarPrecos`, nome normalizado).
@@ -439,7 +439,7 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
 **Controle financeiro** (`src/controle-financeiro.jsx`, arquivo próprio como a Rede Nacional):
 - `AbaArtsVistoria` (módulo `arts`, Gerência, Documentação e Atendimento): ART múltipla de vistoria por
   empreendimento — quem está sem ART (do pré-cadastro em diante), emitir ART (até 50 pessoas,
-  30 dias da emissão, R$ 69) ou incluir numa ART vigente com vaga. Cada ART vira despesa no servidor.
+  30 dias da emissão, taxa do ano) ou incluir numa ART vigente com vaga. Cada ART vira despesa no servidor.
   Excluir a ART lançada por engano (some junto a despesa): Gerência e Atendimento.
   **ART individual**: com gente marcada, emite uma ART por pessoa (construtora que não aceita a
   coletiva); a linha mostra o selo "Individual" e o nome no lugar da ocupação, e ela não entra na
@@ -455,14 +455,18 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   **Fechamento do dia**: o vistoriador recebe no fim de cada dia — escolhe o dia, paga, anexa o
   comprovante na mesma linha. "Marcar o mês todo como pago" (mês já pago fora do sistema) registra
   um pagamento por dia para cada vistoriador. `FormPagamento` tem "Lançar como despesa" — desmarcar
-  quando o pagamento já foi lançado à mão em Despesas. `SalariosFixos` tem o mês de início ("Desde").
+  quando o pagamento já foi lançado à mão em Despesas. Em `SalariosFixos`
+  a mudança de valor vale a partir do mês escolhido; os anteriores ficam como estavam.
 - `AbaDespesasFixas` (Financeiro › Despesas fixas, só Gerência): o que se paga todo mês — telefone, marketing, DAS…
   Por mês do vencimento: paga / a pagar / vencida, "Pagar" com valor, data, forma e o comprovante (`CampoComprovante`,
   na hora ou depois, na mesma linha) e "Desfazer" (a despesa vai para a Lixeira). Cadastro com modelos prontos (`MODELOS_FIXA`).
   O pagamento é despesa comum (`fixaId` na lista de Despesas mostra "Despesa fixa · mês").
 - Não existe mais custo fixo por empreendimento: a coluna saiu de Preços por empreendimento e a
   Rede Nacional mostra o valor do técnico pela regra do dia (`valor_tecnico_regra`).
-- `CardValoresCustos` (Configurações Fiscais): valores do técnico, da ART e o salário fixo do Atendimento.
+- `CardValoresCustos` (Configurações Fiscais): valores do técnico, da ART e o salário fixo do Atendimento. Cada mudança
+  tem a data em que começa e pode ser desfeita. Em Receitas, o preço novo vale para pedidos a partir de um dia, ou
+  ("digitado errado") corrige o período atual. Regras no servidor: "Valor com data de início", no CLAUDE.md de lá.
+- Trocar a função de alguém (Usuários e Colaboradores) pede confirmação.
 - `useCustosOperacionais`: o que `CardReceitaEstimada` usa para custo de técnico e de ART — a
   regra não se repete no front.
 - Financeiro › **Conferência de pagamentos** (`AbaConferenciaPagamentos`, no App.jsx): "Pago" só no

@@ -316,12 +316,17 @@ function etapaVistoriaCliente(cliente, docs = []) {
   if (cliente.status === "Cancelado" || cliente.status === "Cancelamento solicitado") return null;
   return "Solicitação de vistoria";
 }
-/* Converte um registro de preço de vistoria por empreendimento vindo do banco (snake_case) */
+/* Converte um registro de preço por empreendimento vindo do banco (snake_case). `historico` traz os
+   preços de cada época, por campo; `removido` já não tem preço, mas ainda responde pelos cadastros antigos. */
 function mapPrecoDaApi(p) {
+  const h = p.historico || {};
   return {
     id: p.id, empreendimento: p.empreendimento || "",
     precoVistoria: Number(p.preco_vistoria) || 0,
     precoDocumentacao: Number(p.preco_documentacao) || 0,
+    precoRevistoria: Number(p.preco_revistoria) || 0,
+    historico: { precoVistoria: h.preco_vistoria, precoDocumentacao: h.preco_documentacao, precoRevistoria: h.preco_revistoria },
+    removido: !!p.removido_em,
     atualizadoEm: p.atualizado_em || null,
   };
 }
@@ -3435,7 +3440,7 @@ function AppInterno({ session, onLogout }) {
     setPrecosCarregando(true);
     try {
       const r = await apiFetch("/api/precos-empreendimento", { token });
-      setPrecos((r.precos || []).map(mapPrecoDaApi));
+      setPrecos([...(r.removidos || []), ...(r.precos || [])].map(mapPrecoDaApi));
     } catch (e) {
       /* Servidor ainda sem a liberação de leitura para o Atendimento: a cobrança só fica sem a
          sugestão, como era antes. Aviso na tela a cada abertura não ajudaria ninguém. */
@@ -3452,7 +3457,8 @@ function AppInterno({ session, onLogout }) {
     ativo: perfil === "gerencia" && clientes.length > 0 && !clientesCarregando && !docsCarregando && !precosCarregando,
     token, clientes, docs, precos, notify,
   });
-  /* precos: { precoVistoria?, precoDocumentacao? } — o que não vier mantém o valor atual. */
+  /* precos: { precoVistoria?, precoDocumentacao?, precoRevistoria?, desde?, correcao? } — o que não vier
+     mantém o valor atual. */
   const salvarPreco = async (empreendimento, precos) => {
     try {
       const r = await apiFetch("/api/precos-empreendimento", { method: "POST", token, body: { empreendimento, ...precos } });
@@ -6193,8 +6199,8 @@ function momentoDeCobrar(c) {
 }
 /* O valor sugerido é o mesmo que o Financeiro já conta para este atendimento enquanto ninguém
    lança (ver fichaFinanceira): o do registro da vistoria, quando a Gerência gravou um lá, e, sem
-   ele, o preço do empreendimento em "Preços por empreendimento" — vistoria e revistoria pelo
-   preço da vistoria, ART/TRT pelo da documentação. Antes a sugestão olhava só a tabela da
+   ele, o preço do empreendimento em "Preços por empreendimento" no dia do pedido — cada serviço
+   pelo preço dele; revistoria sem preço próprio fica sem sugestão. Antes a sugestão olhava só a tabela da
    vistoria: o Financeiro somava os R$ 250 do registro e esta tela dizia "Sem preço" para o mesmo
    serviço (16 dos 57 "Falta lançar" em out/2026). Sugestão, não imposição: quem fecha o valor é
    quem atende o cliente. */
@@ -6205,7 +6211,8 @@ function sugestaoDeCobranca(cliente, doc, precoPorChave = {}) {
     : { valor: 0, origem: null };
 }
 /* "Preços por empreendimento" pelo nome normalizado — o mesmo casamento da ficha
-   (normalizarChaveEmpreendimento): "RESIDENCIAL VIENNA" e "Vienna" acham o mesmo preço. */
+   (normalizarChaveEmpreendimento): "RESIDENCIAL VIENNA" e "Vienna" acham o mesmo preço. Os removidos vêm
+   primeiro na lista: havendo um preço ativo com o mesmo nome, é ele que fica. */
 function indexarPrecos(precos = []) {
   const mapa = {};
   precos.forEach((p) => { mapa[normalizarChaveEmpreendimento(p.empreendimento)] = p; });
@@ -10242,13 +10249,15 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                   /* O valor da vistoria/TRT some da tabela de preços por empreendimento assim que
                      o nome bate certinho com um cadastro lá — poupa o gerente de digitar de novo
                      o que já está definido. Se o empreendimento não tiver preço definido, ou o
-                     nome não bater, o campo de valor não muda: continua editável na mão. */
+                     nome não bater, o campo de valor não muda: continua editável na mão. Entra só o
+                     preço do serviço do registro: com os dois preenchidos, a receita somava os dois. */
                   const preco = precos.find((p) => p.empreendimento === v.trim());
+                  const comArt = !!editando.art && editando.art !== "Não solicitada";
                   setEditando((ed) => ({
                     ...ed,
                     empreendimento: v,
-                    ...(!donoEditando && preco?.precoVistoria ? { valorVistoria: preco.precoVistoria } : {}),
-                    ...(!donoEditando && preco?.precoDocumentacao ? { valorTrt: preco.precoDocumentacao } : {}),
+                    ...(!donoEditando && !comArt && preco?.precoVistoria && !Number(ed.valorTrt) ? { valorVistoria: preco.precoVistoria } : {}),
+                    ...(!donoEditando && comArt && preco?.precoDocumentacao && !Number(ed.valorVistoria) ? { valorTrt: preco.precoDocumentacao } : {}),
                   }));
                 }} />
               <Field label="Bloco / Apto / Complemento" value={editando.blocoTorre} onChange={(v) => setEditando({ ...editando, blocoTorre: v })} />
@@ -10470,6 +10479,17 @@ function diaLocalDe(instante) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 const hojeLocal = () => diaLocalDe(new Date());
+/* O preço que valia no dia do pedido, e não o de hoje: reajustar um prédio mudava a receita de meses já
+   fechados, em todo cadastro sem valor lançado (auditoria de 26/12/2026). Serviço de antes do cadastro
+   (base antiga, carregada depois) usa o dia do serviço. Mesma regra do servidor (src/precos.js). */
+function precoNaEpoca(preco, campo, cliente, dataServico) {
+  const linhas = preco?.historico?.[campo];
+  if (!linhas?.length) return Number(preco?.[campo]) || 0;
+  const dia = [diaLocalDe(cliente?.criadoEm), String(dataServico || "").slice(0, 10)].filter(Boolean).sort()[0] || hojeLocal();
+  let vigente = linhas[0];
+  for (const l of linhas) { if (l.desde > dia) break; vigente = l; }
+  return Number(vigente.valor) || 0;
+}
 function fichaFinanceira(cliente, doc, precoPorChave = {}) {
   const documentacao = ehServicoDocumentacao(cliente);
   const vistoria = ehTrabalhoDeVistoria(cliente);
@@ -10483,9 +10503,12 @@ function fichaFinanceira(cliente, doc, precoPorChave = {}) {
   const lancado = cliente?.valorCobrado != null ? Number(cliente.valorCobrado) || 0 : null;
   /* Quem não recebe o registro da vistoria (o Atendimento) lê o valor e a data dele no cadastro. */
   const noRegistro = docProprio ? (Number(docProprio.valorVistoria) || 0) + (Number(docProprio.valorTrt) || 0) : Number(cliente?.valorRegistro) || 0;
+  const dataServico = docProprio?.data || (!docProprio && cliente?.dataRegistro) || cliente?.dataDesejada || "";
   const precoDoEmp = precoPorChave[normalizarChaveEmpreendimento(cliente?.empreendimento || "")];
-  const tabela = documentacao ? Number(precoDoEmp?.precoDocumentacao) || 0
-    : vistoria ? Number(precoDoEmp?.precoVistoria) || 0 : 0;
+  /* Revistoria tem preço próprio. Sem ele fica "sem valor", e aparece em "Falta lançar": antes entrava pelo
+     preço cheio da vistoria, sem ninguém ter combinado isso com o cliente. */
+  const campoPreco = documentacao ? "precoDocumentacao" : ehRevistoria(cliente) ? "precoRevistoria" : vistoria ? "precoVistoria" : null;
+  const tabela = campoPreco ? precoNaEpoca(precoDoEmp, campoPreco, cliente, dataServico) : 0;
   const valor = lancado != null ? lancado : noRegistro > 0 ? noRegistro : tabela;
   const origemValor = lancado != null ? "lancado" : noRegistro > 0 ? "registro" : tabela > 0 ? "tabela" : "sem valor";
   const situacao = cliente?.pagamento || "Pendente";
@@ -10503,7 +10526,7 @@ function fichaFinanceira(cliente, doc, precoPorChave = {}) {
        Quem pagou a mais não abate a dívida de outro — o excesso é dinheiro a devolver, e vai à parte. */
     aReceber: faturado && !ehHistorico(cliente) ? Math.max(0, falta) : 0,
     aMais: !cancelado && lancado != null ? Math.max(0, -falta) : 0,
-    dataServico: docProprio?.data || (!docProprio && cliente?.dataRegistro) || cliente?.dataDesejada || "",
+    dataServico,
     dataPagamento: diaLocalDe(cliente?.pagoEm),
     formaPagamento: cliente?.formaPagamento || "",
     divergente: docProprio?.pagamento === "Pago" && situacao !== "Pago",
@@ -14311,53 +14334,66 @@ function CardVendasComissoes({ vendas, carregando, atualizarVenda, notify }) {
 }
 
 /* ---- Gerência · Financeiro ---- */
-/* Uma linha da tabela de preços: o empreendimento vem da lista oficial (planilha do Drive)
-   e a Gerência fixa os dois valores — vistoria e documentação ART/TRT. */
+/* Uma linha da tabela de preços: o empreendimento vem da lista oficial (planilha do Drive) e a
+   Gerência fixa o valor de cada serviço. Mudar um preço que já existe pergunta a partir de quando: os
+   pedidos de antes continuam com o preço da época. */
+const SERVICOS_COM_PRECO = [["precoVistoria", "Vistoria"], ["precoDocumentacao", "Documentação ART/TRT"], ["precoRevistoria", "Revistoria"]];
+const temAlgumPreco = (p) => !!p && SERVICOS_COM_PRECO.some(([campo]) => p[campo]);
 function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPreco, onRemover, notify }) {
   const [editando, setEditando] = useState(false);
-  const [vistoria, setVistoria] = useState(null);
-  const [documentacao, setDocumentacao] = useState(null);
+  const [valores, setValores] = useState({});
+  const [desde, setDesde] = useState("");
+  const [correcao, setCorrecao] = useState(false);
   const [salvando, setSalvando] = useState(false);
 
-  const gravado = { precoVistoria: Number(preco?.precoVistoria) || null, precoDocumentacao: Number(preco?.precoDocumentacao) || null };
-  const abrir = () => {
-    setVistoria(gravado.precoVistoria);
-    setDocumentacao(gravado.precoDocumentacao);
-    setEditando(true);
-  };
+  const gravado = Object.fromEntries(SERVICOS_COM_PRECO.map(([campo]) => [campo, Number(preco?.[campo]) || null]));
+  const mudou = SERVICOS_COM_PRECO.map(([campo]) => campo).filter((campo) => editando && valores[campo] !== gravado[campo]);
+  /* Só o preço que já existia tem um "antes" para preservar; o primeiro preço vale para todos os pedidos. */
+  const perguntaDesde = mudou.some((campo) => gravado[campo] || preco?.historico?.[campo]?.length);
+  const abrir = () => { setValores(gravado); setDesde(hojeLocal()); setCorrecao(false); setEditando(true); };
   const confirmar = async () => {
-    if ([vistoria, documentacao].some(Number.isNaN)) { notify("Confira os valores."); return; }
-    /* Vai só o que mudou. Campo apagado tira o preço (antes ele era ignorado e o preço antigo ficava). */
-    const corpo = {};
-    if (vistoria !== gravado.precoVistoria) corpo.precoVistoria = vistoria ?? 0;
-    if (documentacao !== gravado.precoDocumentacao) corpo.precoDocumentacao = documentacao ?? 0;
-    if (Object.keys(corpo).length === 0) {
-      if (vistoria == null && documentacao == null) notify("Informe pelo menos um valor"); else setEditando(false);
+    if (Object.values(valores).some(Number.isNaN)) { notify("Confira os valores."); return; }
+    if (!mudou.length) {
+      if (Object.values(valores).every((v) => v == null)) notify("Informe pelo menos um valor"); else setEditando(false);
       return;
     }
+    if (perguntaDesde && !correcao && !desde) { notify("Escolha a partir de quando o preço vale."); return; }
+    /* Vai só o que mudou. Campo apagado tira o preço (antes ele era ignorado e o preço antigo ficava). */
     setSalvando(true);
-    const ok = await salvarPreco(empreendimento, corpo);
+    const ok = await salvarPreco(empreendimento, {
+      ...Object.fromEntries(mudou.map((campo) => [campo, valores[campo] ?? 0])),
+      ...(perguntaDesde ? (correcao ? { correcao: true } : { desde }) : {}),
+    });
     setSalvando(false);
     if (ok) { setEditando(false); notify("Preço salvo ✓"); }
   };
 
-  const semPreco = !preco || (!preco.precoVistoria && !preco.precoDocumentacao);
+  const semPreco = !temAlgumPreco(preco);
   return (
-    <tr style={{ borderBottom: `1px solid ${CINZA_BORDA}` }}>
+    <>
+    <tr style={{ borderBottom: `1px solid ${editando && perguntaDesde ? "transparent" : CINZA_BORDA}` }}>
       <td style={{ padding: "8px 10px" }}>
         <div style={{ fontWeight: 600 }}>{empreendimento}</div>
         {construtora && <div style={{ fontSize: 11.5, color: "#8593a8" }}>{construtora}</div>}
       </td>
-      <td style={{ padding: "8px 10px" }}>
-        {editando
-          ? <CampoDinheiro style={{ ...inp, width: 120, padding: "5px 8px" }} valor={vistoria} aoMudar={setVistoria} autoFocus aria-label={`Preço da vistoria em ${empreendimento}`} />
-          : (preco?.precoVistoria ? fmtReal(preco.precoVistoria) : <span style={{ color: "#9AA6B5" }}>—</span>)}
-      </td>
-      <td style={{ padding: "8px 10px" }}>
-        {editando
-          ? <CampoDinheiro style={{ ...inp, width: 120, padding: "5px 8px" }} valor={documentacao} aoMudar={setDocumentacao} aria-label={`Preço da documentação em ${empreendimento}`} />
-          : (preco?.precoDocumentacao ? fmtReal(preco.precoDocumentacao) : <span style={{ color: "#9AA6B5" }}>—</span>)}
-      </td>
+      {SERVICOS_COM_PRECO.map(([campo, rotulo], i) => {
+        const epocas = preco?.historico?.[campo] || [];
+        const ultima = epocas.length > 1 ? epocas[epocas.length - 1] : null;
+        return (
+          <td key={campo} style={{ padding: "8px 10px" }}>
+            {editando
+              ? <CampoDinheiro style={{ ...inp, width: 110, padding: "5px 8px" }} valor={valores[campo] ?? null} autoFocus={i === 0}
+                  aoMudar={(v) => setValores((x) => ({ ...x, [campo]: v }))} aria-label={`Preço de ${rotulo} em ${empreendimento}`} />
+              : (preco?.[campo] ? fmtReal(preco[campo]) : <span style={{ color: "#9AA6B5" }}>—</span>)}
+            {!editando && ultima && (
+              <div style={{ fontSize: 11, color: "#8593a8" }}>
+                {ultima.desde > hojeLocal() ? `${ultima.valor ? fmtReal(ultima.valor) : "sem preço"} a partir de ${Fin.dataBr(ultima.desde)}`
+                  : `desde ${Fin.dataBr(ultima.desde)}; antes ${epocas[epocas.length - 2].valor ? fmtReal(epocas[epocas.length - 2].valor) : "sem preço"}`}
+              </div>
+            )}
+          </td>
+        );
+      })}
       <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
         {editando ? (
           <>
@@ -14380,6 +14416,23 @@ function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPr
         )}
       </td>
     </tr>
+    {editando && perguntaDesde && (
+      <tr style={{ borderBottom: `1px solid ${CINZA_BORDA}` }}>
+        <td colSpan={SERVICOS_COM_PRECO.length + 2} style={{ padding: "0 10px 10px" }}>
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", fontSize: 12.5, color: "#4a5a70" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              O preço novo vale para pedidos a partir de
+              <input type="date" style={{ ...inp, width: "auto", padding: "4px 8px" }} value={desde} disabled={correcao} onChange={(e) => setDesde(e.target.value)} />
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={correcao} onChange={(e) => setCorrecao(e.target.checked)} />
+              O preço estava digitado errado (corrige também os pedidos que já usam ele)
+            </label>
+          </div>
+        </td>
+      </tr>
+    )}
+    </>
   );
 }
 
@@ -14399,7 +14452,7 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
     const nome = (e.empreendimento || "").trim();
     if (nome && !porNome.has(nome)) porNome.set(nome, e.construtora || "");
   });
-  precos.forEach((p) => { if (p.empreendimento && !porNome.has(p.empreendimento)) porNome.set(p.empreendimento, ""); });
+  precos.forEach((p) => { if (p.empreendimento && !p.removido && !porNome.has(p.empreendimento)) porNome.set(p.empreendimento, ""); });
   clientes.forEach((c) => {
     const nome = (c.empreendimento || "").trim();
     if (nome && !porNome.has(nome)) porNome.set(nome, c.construtora || "");
@@ -14412,16 +14465,17 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
   const linhas = [...porNome.entries()]
     .map(([empreendimento, construtora]) => ({ empreendimento, construtora, preco: precoPorNome[empreendimento] }))
     .filter((l) => !termo || `${l.empreendimento} ${l.construtora}`.toLowerCase().includes(termo))
-    .filter((l) => !soComPreco || (l.preco && (l.preco.precoVistoria || l.preco.precoDocumentacao)))
+    .filter((l) => !soComPreco || temAlgumPreco(l.preco))
     .sort((a, b) => a.empreendimento.localeCompare(b.empreendimento, "pt-BR"));
 
-  const comPreco = [...porNome.keys()].filter((n) => precoPorNome[n] && (precoPorNome[n].precoVistoria || precoPorNome[n].precoDocumentacao)).length;
+  const comPreco = [...porNome.keys()].filter((n) => temAlgumPreco(precoPorNome[n])).length;
 
   return (
     <Card icon={DollarSign} titulo="Preços por empreendimento">
       <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-        Empreendimentos da lista oficial (planilha do Drive e os adicionados em Gerência → Empreendimentos). Defina o valor da vistoria e o da documentação ART/TRT —
-        o setor de Documentação vê o preço fixado aqui ao trabalhar no serviço, e os valores alimentam a receita no Financeiro.
+        Empreendimentos da lista oficial (planilha do Drive e os adicionados em Gerência → Empreendimentos). O preço daqui é o sugerido na
+        cobrança e, enquanto ninguém lança o valor do cliente, é o que conta na receita. Ao mudar um preço, os pedidos anteriores continuam
+        com o preço da época. Revistoria sem preço fica em "Falta lançar", na cobrança, até alguém pôr o valor.
       </p>
 
       {adicionarEmpreendimento && (
@@ -14468,7 +14522,7 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
       <ConfirmModal aberto={!!removendo}
         titulo="Remover da lista de empreendimentos"
         mensagem={removendo
-          ? `Remover "${removendo}" da lista oficial? O preço e as tipologias dele também saem. Cadastros de clientes não são apagados.`
+          ? `Remover "${removendo}" da lista oficial? O preço deixa de valer a partir de hoje, e as tipologias dele também saem. Cadastros de clientes não são apagados e continuam com o preço da época.`
           : ""}
         onConfirm={() => { const alvo = removendo; setRemovendo(null); removerEmpreendimento(alvo); }}
         onCancel={() => setRemovendo(null)} />
@@ -14478,7 +14532,7 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
               <tr style={{ background: CINZA_CLARO }}>
-                {["Empreendimento", "Vistoria", "Documentação ART/TRT", ""].map((h) => (
+                {["Empreendimento", ...SERVICOS_COM_PRECO.map(([, rotulo]) => rotulo), ""].map((h) => (
                   <th key={h} style={{ textAlign: "left", padding: "8px 10px", color: AZUL_MARINHO, borderBottom: `2px solid ${CINZA_BORDA}`, position: "sticky", top: 0, background: CINZA_CLARO }}>{h}</th>
                 ))}
               </tr>
@@ -14552,7 +14606,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
      nasce quando o técnico finaliza, e é também quando ele passa a ter o que receber —, e
      documentação pronta. O laudo de um cadastro continua se achando por cliente_id
      (docDoCliente), nunca por CPF: casando por CPF, quem comprou duas unidades contava duas vezes. */
-  const artValor = Number(custos?.config?.artValor ?? 69);
+  const artValor = Number(custos?.config?.artValor ?? 68.17);
   const custoTecnicoPorCliente = {};
   (custos?.vistorias || []).forEach((v) => { if (v.clienteId) custoTecnicoPorCliente[v.clienteId] = v; });
 
@@ -18788,9 +18842,10 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
       const g = mapaG[r.grupo] || (mapaG[r.grupo] = {
         chave: r.grupo, chaveEmp: r.chaveEmp, servico: r.servico,
         nome: r.empreendimento.trim() || "(sem empreendimento)",
-        linhas: 0, semValor: 0, valores: new Set(),
+        linhas: 0, semValor: 0, valores: new Set(), ultimaData: "",
       });
       g.linhas += 1;
+      if (String(r.data || "") > g.ultimaData) g.ultimaData = r.data;
       if (r.valorPlanilha == null) g.semValor += 1; else g.valores.add(r.valorPlanilha);
     });
     return Object.values(mapaG).sort((a, b) => b.linhas - a.linhas);
@@ -18806,7 +18861,8 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
       grupos.forEach((g) => {
         if (novo[g.chave] != null && novo[g.chave] !== "") return;
         const tabela = precoPorChave[g.chaveEmp];
-        const daTabela = g.servico === "documentacao" ? tabela?.precoDocumentacao : tabela?.precoVistoria;
+        /* O preço da época do serviço mais recente do grupo, e não o de hoje. */
+        const daTabela = precoNaEpoca(tabela, g.servico === "documentacao" ? "precoDocumentacao" : "precoVistoria", null, g.ultimaData);
         const unico = g.valores.size === 1 ? [...g.valores][0] : null;
         novo[g.chave] = Number(daTabela) > 0 ? String(daTabela) : unico != null ? String(unico) : "";
       });
@@ -19344,8 +19400,11 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
     setSalvando(false);
   };
 
-  const trocarPapel = async (id, role) => {
-    try { await atualizarUsuario(id, { role }); } catch (e) { notify(`Erro: ${e.message}`); }
+  /* A troca acontecia ao rolar a seleção com o mouse, sem perguntar — e mudava o acesso na hora. */
+  const [trocando, setTrocando] = useState(null);
+  const trocarPapel = async ({ u, role }) => {
+    setTrocando(null);
+    try { await atualizarUsuario(u.id, { role }); notify(`${u.nome} agora é ${ROLE_LABEL[role]} ✓`); } catch (e) { notify(`Erro: ${e.message}`); }
   };
   const alternarAtivo = async (u) => {
     try { await atualizarUsuario(u.id, { ativo: !u.ativo }); } catch (e) { notify(`Erro: ${e.message}`); }
@@ -19404,7 +19463,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
                   </td>
                   <td style={{ padding: "8px 10px" }}>{u.email}</td>
                   <td style={{ padding: "8px 10px" }}>
-                    <select value={u.role} onChange={(e) => trocarPapel(u.id, e.target.value)} disabled={u.id === usuarioAtualId}
+                    <select value={u.role} onChange={(e) => setTrocando({ u, role: e.target.value })} disabled={u.id === usuarioAtualId}
                       style={{ ...inp, padding: "5px 8px", fontSize: 12.5 }} title={ROLE_DESCRICAO[u.role]}>
                       {Object.entries(ROLE_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
                     </select>
@@ -19498,6 +19557,10 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
       <ConfirmModal aberto={!!removendo} titulo="Remover do sistema"
         mensagem={removendo ? `"${removendo.nome}" perde o acesso imediatamente. O histórico e os laudos assinados por essa pessoa continuam guardados, como exige a responsabilidade técnica. Você pode reativar o acesso depois.` : ""}
         onConfirm={remover} onCancel={() => setRemovendo(null)} />
+
+      <ConfirmModal aberto={!!trocando} titulo="Mudar a função?" rotuloConfirmar="Sim, mudar" corConfirmar={AZUL_MEDIO}
+        mensagem={trocando ? `"${trocando.u.nome}" passa de ${ROLE_LABEL[trocando.u.role]} para ${ROLE_LABEL[trocando.role]}. O que essa pessoa vê no sistema muda na hora. As vistorias que ela já fez continuam sendo pagas pela função de antes.` : ""}
+        onConfirm={() => trocarPapel(trocando)} onCancel={() => setTrocando(null)} />
 
       {perfilTecnicoDe && (
         <ModalPerfilTecnicoVistoriador usuario={perfilTecnicoDe} salvarPerfilTecnico={salvarPerfilTecnico}

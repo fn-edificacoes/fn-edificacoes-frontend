@@ -203,7 +203,7 @@ function AbaPainel({ token, apiFetch, notify, ehNacional }) {
           ))}
         </div>
         <p style={{ fontSize: 11.5, color: "#7a889c", margin: "10px 0 0" }}>
-          Receita = valor cobrado lançado no mês. Repasse = valor do técnico na OS ou, sem ele, o custo da tabela do empreendimento — por isso “estimado”.
+          Receita = valor cobrado das vistorias feitas no mês e das ART/TRT entregues no mês. Repasse = o que o técnico recebe por essas mesmas vistorias (o valor combinado na OS ou a regra do dia).
         </p>
       </Caixa>
       {(dados?.alertas || []).length > 0 && (

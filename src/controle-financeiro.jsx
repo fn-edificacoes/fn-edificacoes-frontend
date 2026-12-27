@@ -7,7 +7,7 @@
 
    A regra do dinheiro mora no servidor (src/custos.js no backend): R$ 100 a 1ª vistoria do
    técnico no dia, R$ 80 as seguintes, revistoria sempre R$ 80; ART múltipla de vistoria de
-   R$ 69 para até 50 pessoas do mesmo empreendimento, válida por 30 dias a partir da emissão.
+   taxa do ano (R$ 68,17 em 2026) para até 50 pessoas do mesmo empreendimento, válida por 30 dias a partir da emissão.
    Aqui a tela só mostra o que o servidor calculou e manda as ações. Cada pagamento de técnico
    e cada ART emitida vira UMA despesa no Financeiro, lançada pelo próprio sistema. */
 import React, { useEffect, useMemo, useState } from "react";
@@ -89,7 +89,7 @@ const ROTULO_ETAPA = {
 
 export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = [], chaveEmpreendimento, dataDoAtendimento, ehVistoria, jaVistoriado }) {
   const [arts, setArts] = useState([]);
-  const [config, setConfig] = useState({ artValor: 69, artCapacidade: 50, artValidadeDias: 30 });
+  const [config, setConfig] = useState({ artValor: 68.17, artCapacidade: 50, artValidadeDias: 30 });
   const [carregando, setCarregando] = useState(false);
   const [busca, setBusca] = useState("");
   const [soPendentes, setSoPendentes] = useState(true);
@@ -532,7 +532,7 @@ function LinhaArt({ art, perfil, clientePorId, tirar, excluir, salvar, anexo = n
    Pagamento feito antes da folha existir (setembro, por exemplo) se registra como pago com a
    data em que foi feito, escolhendo se lança ou não a despesa — se já foi lançado à mão em
    Despesas, lançar de novo contaria duas vezes. Nada disso aparece para o atendente ou o técnico. */
-const ROTULO_REGRA = { primeira: "1ª do dia", seguinte: "demais do dia", revistoria: "revistoria" };
+const ROTULO_REGRA = { primeira: "1ª do dia", seguinte: "demais do dia", revistoria: "revistoria", combinado: "valor combinado" };
 const FORMAS = ["Pix", "Transferência", "Dinheiro", "Boleto", "Outro"];
 const ROTULO_PAPEL = {
   vistoriador: "Vistoriador", atendimento: "Atendimento", documentacao: "Documentação", qualidade: "Qualidade",
@@ -919,10 +919,22 @@ function DiasDoTecnico({ vistorias, pagarDia, formDoDia }) {
 
 /* Quem tem salário fixo, quanto e desde quando. Sem ajuste, o Atendimento ativo recebe o valor
    padrão (Configurações Fiscais › Valores dos custos) a partir do mês em que o usuário foi
-   criado; aqui se muda o valor, o mês de início (quem entrou em setembro), se inclui outra
-   pessoa ou se tira alguém da folha fixa. */
+   criado; aqui se muda o valor, o mês de entrada (quem entrou em setembro), se inclui outra
+   pessoa ou se tira alguém da folha fixa. Toda mudança vale a partir do mês escolhido em "As mudanças
+   valem a partir de": antes o aumento dado hoje mudava também os meses passados ainda em aberto. */
+function MudancasDoSalario({ mudancas = [] }) {
+  if (!mudancas.length) return null;
+  const frase = (m) => (m.campo === "ativo" ? (m.valor ? "voltou à folha fixa" : "saiu da folha fixa")
+    : `${m.valor == null ? "valor padrão" : brl(m.valor)}`);
+  return (
+    <div style={{ fontSize: 11, color: "#8593a8", whiteSpace: "nowrap" }}>
+      {mudancas.slice(0, 3).map((m) => <div key={`${m.campo}-${m.desde}`}>{frase(m)} {m.desde > hoje().slice(0, 7) ? "a partir de" : "desde"} {mesBr(m.desde)}</div>)}
+    </div>
+  );
+}
 function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizados, inicioPadrao, recarregar }) {
-  const [form, setForm] = useState({ usuarioId: "", valor: null, inicio: "" });
+  const [form, setForm] = useState({ usuarioId: "", valor: null });
+  const [desde, setDesde] = useState(() => hoje().slice(0, 7));
   const padrao = Number(config?.salarioFixoAtendimento ?? 400);
   const porId = Object.fromEntries(personalizados.map((s) => [s.usuarioId, s]));
   const inicioDe = Object.fromEntries(inicioPadrao.map((x) => [x.usuarioId, x.inicio]));
@@ -934,25 +946,36 @@ function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizad
     return { u, s, valor, ativo, inicio: s?.inicio || inicioDe[u.id] || "" };
   }).filter((l) => l.valor > 0 || l.s);
 
-  const salvar = async (usuarioId, corpo, aviso = "Salário fixo atualizado ✓") => {
-    try { await apiFetch(`/api/folha/salarios/${usuarioId}`, { method: "PUT", token, body: corpo }); notify(aviso); await recarregar(); return true; }
+  const salvar = async (usuarioId, corpo, aviso = `Salário fixo atualizado a partir de ${mesBr(desde)} ✓`) => {
+    if (!desde) { notify("Escolha o mês a partir do qual a mudança vale."); return false; }
+    try { await apiFetch(`/api/folha/salarios/${usuarioId}`, { method: "PUT", token, body: { desde, ...corpo } }); notify(aviso); await recarregar(); return true; }
     catch (e) { notify(e.message); return false; }
   };
   const voltarAoPadrao = async (usuarioId) => {
-    try { await apiFetch(`/api/folha/salarios/${usuarioId}`, { method: "DELETE", token }); await recarregar(); }
-    catch (e) { notify(e.message); }
+    if (!desde) { notify("Escolha o mês a partir do qual a mudança vale."); return; }
+    try {
+      await apiFetch(`/api/folha/salarios/${usuarioId}?desde=${desde}`, { method: "DELETE", token });
+      notify(`Valor padrão a partir de ${mesBr(desde)} ✓`);
+      await recarregar();
+    } catch (e) { notify(e.message); }
   };
 
   return (
     <Caixa icon={Users} titulo="Salários fixos">
       <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
         Todo o Atendimento recebe {brl(padrao)} por mês (o padrão fica em Configurações Fiscais › Valores dos custos), a partir do mês em que entrou.
-        Ajuste aqui o mês de entrada ("Desde"), o valor de alguém, inclua outra pessoa ou tire da folha fixa. Salário já pago não muda.
+        Ajuste aqui o mês de entrada, o valor de alguém, inclua outra pessoa ou tire da folha fixa. Salário já pago não muda.
       </p>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13, fontWeight: 600, color: AZUL_MARINHO, background: "#F6F9FD", borderRadius: 8, padding: "8px 10px", marginBottom: 12 }}>
+        As mudanças de valor valem a partir de
+        <input type="month" style={{ ...inp, padding: "4px 8px" }} value={desde} onChange={(e) => setDesde(e.target.value)} />
+        <span style={{ fontWeight: 400, color: "#65758b" }}>Os meses anteriores continuam como estavam.</span>
+      </label>
       {linhas.length === 0 && <div style={{ fontSize: 13, color: "#8593a8", marginBottom: 10 }}>Ninguém com salário fixo.</div>}
       {linhas.length > 0 && (
+        <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 12 }}>
-          <thead><tr>{["Pessoa", "Setor", "Salário/mês", "Desde", ""].map((h, i) => <th key={i} style={{ ...th, textAlign: i === 2 ? "right" : "left" }}>{h}</th>)}</tr></thead>
+          <thead><tr>{["Pessoa", "Setor", "Salário/mês", "Mês em que entrou", ""].map((h, i) => <th key={i} style={{ ...th, textAlign: i === 2 ? "right" : "left" }}>{h}</th>)}</tr></thead>
           <tbody>
             {linhas.map(({ u, s, valor, ativo, inicio }) => (
               <tr key={u.id}>
@@ -961,21 +984,23 @@ function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizad
                 <td style={tdN}>
                   {valor > 0 ? brl(valor) : <span style={{ color: "#8593a8" }}>fora da folha fixa</span>}
                   {s && s.valor != null && valor > 0 && <div style={{ fontSize: 11, color: "#8593a8" }}>valor próprio</div>}
+                  <MudancasDoSalario mudancas={s?.mudancas} />
                 </td>
                 <td style={td}>
                   {ativo ? (
                     <input type="month" style={{ ...inp, padding: "4px 8px" }} value={inicio}
-                      onChange={(e) => e.target.value && salvar(u.id, { inicio: e.target.value, ativo: true }, `Início de ${u.nome}: ${mesBr(e.target.value)} ✓`)} />
+                      onChange={(e) => e.target.value && salvar(u.id, { inicio: e.target.value }, `Início de ${u.nome}: ${mesBr(e.target.value)} ✓`)} />
                   ) : "—"}
                 </td>
                 <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>
-                  {s && <button style={{ ...btnLeve, padding: "3px 8px", fontSize: 12 }} onClick={() => voltarAoPadrao(u.id)}>Voltar ao padrão</button>}{" "}
+                  {s && (s.valor != null || !s.ativo) && <button style={{ ...btnLeve, padding: "3px 8px", fontSize: 12 }} onClick={() => voltarAoPadrao(u.id)}>Voltar ao padrão</button>}{" "}
                   {valor > 0 && <button style={{ ...btnLeve, padding: "3px 8px", fontSize: 12 }} onClick={() => salvar(u.id, { ativo: false })}>Tirar da folha fixa</button>}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+        </div>
       )}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
         <div style={{ display: "grid", gap: 4, minWidth: 200 }}><label style={lab}>Pessoa</label>
@@ -985,14 +1010,9 @@ function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizad
           </select></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Salário/mês (R$)</label>
           <CampoDinheiro style={{ ...inp, width: 130 }} valor={form.valor} placeholder={brl(padrao)} aoMudar={(v) => setForm((x) => ({ ...x, valor: v }))} aria-label="Salário por mês" /></div>
-        <div style={{ display: "grid", gap: 4 }}><label style={lab}>Desde (mês)</label>
-          <input style={inp} type="month" value={form.inicio} onChange={(e) => setForm({ ...form, inicio: e.target.value })} /></div>
-        <button style={btn} disabled={!form.usuarioId || Number.isNaN(form.valor) || (!form.valor && !form.inicio)}
-          onClick={async () => {
-            const corpo = { ativo: true, ...(form.valor ? { valor: form.valor } : {}), ...(form.inicio ? { inicio: form.inicio } : {}) };
-            if (await salvar(form.usuarioId, corpo)) setForm({ usuarioId: "", valor: null, inicio: "" });
-          }}>
-          <Save size={14} /> Definir
+        <button style={btn} disabled={!form.usuarioId || !desde || !form.valor}
+          onClick={async () => { if (await salvar(form.usuarioId, { ativo: true, valor: form.valor })) setForm({ usuarioId: "", valor: null }); }}>
+          <Save size={14} /> Definir a partir de {desde ? mesBr(desde) : "…"}
         </button>
       </div>
     </Caixa>
@@ -1341,26 +1361,54 @@ const CAMPOS_CUSTO = [
   ["artValidadeDias", "Validade da ART múltipla (dias)"],
   ["salarioFixoAtendimento", "Salário fixo do Atendimento (R$/mês)"],
 ];
+const ROTULO_CUSTO = Object.fromEntries(CAMPOS_CUSTO);
+const valorDoCusto = (campo, v) => (CUSTOS_SEM_REAIS.includes(campo) ? String(v ?? "—") : brl(v));
 export function CardValoresCustos({ token, apiFetch, notify }) {
   const [f, setF] = useState(null);
+  /* O que vale hoje, para mandar só o que mudou: mandar tudo registraria "mudança" do que ninguém tocou. */
+  const [deHoje, setDeHoje] = useState({});
+  const [mudancas, setMudancas] = useState([]);
+  const [desde, setDesde] = useState(hoje);
   const [salvando, setSalvando] = useState(false);
+  const mostrar = (r) => { setF(r.config); setDeHoje(r.config); setMudancas(r.mudancas || []); };
   useEffect(() => {
-    apiFetch("/api/financeiro/custos-config", { token }).then((r) => setF(r.config)).catch((e) => notify(`Não foi possível carregar os valores: ${e.message}`));
+    apiFetch("/api/financeiro/custos-config", { token }).then(mostrar).catch((e) => notify(`Não foi possível carregar os valores: ${e.message}`));
   }, []);
   const salvar = async () => {
     /* Valor em branco viraria zero, e o técnico passaria a "receber" R$ 0,00 por vistoria. */
     if (CAMPOS_CUSTO.some(([k]) => f[k] === "" || f[k] == null || Number.isNaN(f[k]))) { notify("Preencha todos os valores."); return; }
+    if (!desde) { notify("Escolha o dia a partir do qual os valores valem."); return; }
+    const mudou = CAMPOS_CUSTO.map(([k]) => k).filter((k) => Number(f[k]) !== Number(deHoje[k]));
+    if (!mudou.length) { notify("Nenhum valor foi alterado."); return; }
     setSalvando(true);
-    try { const r = await apiFetch("/api/financeiro/custos-config", { method: "PUT", token, body: f }); setF(r.config); notify("Valores dos custos salvos ✓"); }
-    catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
+    try {
+      mostrar(await apiFetch("/api/financeiro/custos-config", { method: "PUT", token, body: { ...Object.fromEntries(mudou.map((k) => [k, f[k]])), desde } }));
+      notify(`Valores salvos: valem a partir de ${dataBr(desde)} ✓`);
+      setDesde(hoje());
+    } catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
     setSalvando(false);
   };
+  const desfazer = async (m) => {
+    setSalvando(true);
+    try { mostrar(await apiFetch(`/api/financeiro/custos-config/${m.campo}/${m.desde}`, { method: "DELETE", token })); notify("Mudança desfeita ✓"); }
+    catch (e) { notify(`Não foi possível desfazer: ${e.message}`); }
+    setSalvando(false);
+  };
+  /* A taxa da ART muda todo começo de ano, e ninguém lembrava de trocar aqui. */
+  const ano = hoje().slice(0, 4);
+  const taxas = mudancas.filter((m) => m.campo === "artValor");
+  const faltaTaxaDoAno = taxas.length > 0 && !taxas.some((m) => m.desde.startsWith(ano));
   return (
     <Caixa icon={Settings} titulo="Valores dos custos da operação">
       <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
-        É daqui que saem o pagamento dos técnicos e o custo das ARTs — o sistema lança as despesas com estes valores. Mudar um valor vale para o que
-        ainda não foi pago: pagamento já registrado e ART já emitida guardam o valor da época.
+        É daqui que saem o pagamento dos técnicos e o custo das ARTs — o sistema lança as despesas com estes valores. Ao mudar um valor, escolha a
+        partir de que dia ele vale: vistoria, ART e salário de antes desse dia continuam com o valor da época.
       </p>
+      {faltaTaxaDoAno && (
+        <div style={{ marginBottom: 12 }}>
+          <Aviso>A taxa da ART ainda é a do ano passado ({brl(deHoje.artValor)}). Quando sair a de {ano}, ponha o valor novo abaixo com a data 01/01/{ano}.</Aviso>
+        </div>
+      )}
       {!f ? <span style={{ color: "#8593a8", fontSize: 13 }}>Carregando…</span> : (
         <>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
@@ -1371,7 +1419,27 @@ export function CardValoresCustos({ token, apiFetch, notify }) {
                   : <CampoDinheiro style={inp} valor={valorNoCampo(f[k])} aoMudar={(v) => setF((x) => ({ ...x, [k]: v }))} aria-label={rotulo} />}</div>
             ))}
           </div>
-          <div style={{ marginTop: 12 }}><button style={btn} disabled={salvando} onClick={salvar}><Save size={14} /> Salvar valores</button></div>
+          <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, fontWeight: 600, color: AZUL_MARINHO }}>
+              O que eu mudar vale a partir de
+              <input type="date" style={{ ...inp, padding: "6px 8px" }} value={desde} onChange={(e) => setDesde(e.target.value)} />
+            </label>
+            <button style={btn} disabled={salvando} onClick={salvar}><Save size={14} /> Salvar valores</button>
+          </div>
+          {mudancas.length > 0 && (
+            <details style={{ marginTop: 14 }} open={mudancas.some((m) => m.desde > hoje())}>
+              <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: AZUL_MARINHO }}>Mudanças de valor ({mudancas.length})</summary>
+              <div style={{ display: "grid", gap: 4, marginTop: 8 }}>
+                {mudancas.map((m) => (
+                  <div key={`${m.campo}${m.desde}`} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 12.5, color: "#4a5a70" }}>
+                    <strong>{m.desde > hoje() ? "A partir de" : "Desde"} {dataBr(m.desde)}</strong>
+                    <span>{ROTULO_CUSTO[m.campo] || m.campo}: {valorDoCusto(m.campo, m.antes)} → {valorDoCusto(m.campo, m.valor)}</span>
+                    <button style={{ ...btnLeve, padding: "2px 8px", fontSize: 12 }} disabled={salvando} onClick={() => desfazer(m)}>Desfazer</button>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
         </>
       )}
     </Caixa>

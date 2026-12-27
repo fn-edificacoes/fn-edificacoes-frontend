@@ -528,7 +528,7 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
   const salarioAtual = (folhaDoMes.folha?.salariosPersonalizados || []).find((s) => String(s.usuarioId) === String(u.id));
   const [salario, setSalario] = useState(salarioAtual?.valor != null ? Number(salarioAtual.valor) : null);
   useEffect(() => {
-    if (salarioAtual?.valor != null) setSalario(String(salarioAtual.valor).replace(".", ","));
+    if (salarioAtual?.valor != null) setSalario(Number(salarioAtual.valor));
   }, [salarioAtual?.valor]);
 
   const rodar = async (chave, fn) => {
@@ -536,7 +536,9 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
     try { await fn(); } catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
     setSalvando("");
   };
-  const trocarArea = (role) => rodar("papel", () => atualizarUsuario(u.id, { role }));
+  /* Um toque no cartão errado mudava o acesso (e o pagamento) da pessoa na hora. */
+  const [novaArea, setNovaArea] = useState(null);
+  const trocarArea = () => rodar("papel", async () => { await atualizarUsuario(u.id, { role: novaArea }); setNovaArea(null); });
   const alternarAtivo = () => rodar("ativo", () => atualizarUsuario(u.id, { ativo: u.ativo === false }));
   const trocarSenha = () => {
     if (novaSenha.length < 8) { notify("A senha precisa ter pelo menos 8 caracteres"); return; }
@@ -575,9 +577,18 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
           {TODAS_AREAS.map((a) => (
             <CartaoArea key={a.role} area={a} ativo={u.role === a.role} desabilitado={ehVoce || !!salvando}
-              onClick={() => u.role !== a.role && trocarArea(a.role)} />
+              onClick={() => setNovaArea(u.role !== a.role ? a.role : null)} />
           ))}
         </div>
+        {novaArea && (
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", background: "#FFF4E0", borderRadius: 8, padding: "10px 12px", marginTop: 10, fontSize: 13 }}>
+            <span style={{ flex: 1, minWidth: 220 }}>
+              Mudar de <strong>{areaDoPapel(u.role).rotulo}</strong> para <strong>{areaDoPapel(novaArea).rotulo}</strong>? O acesso muda na hora. As vistorias já feitas continuam sendo pagas pela função de antes.
+            </span>
+            <button className="btn-solid" style={{ width: "auto" }} onClick={trocarArea} disabled={!!salvando}>{salvando === "papel" ? "Mudando…" : "Sim, mudar"}</button>
+            <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: "#fff", width: "auto" }} onClick={() => setNovaArea(null)}>Cancelar</button>
+          </div>
+        )}
         <p style={{ fontSize: 12, color: "#65758b", margin: "8px 0 0" }}>
           {ehVoce ? "Você não pode mudar a própria área." : areaDoPapel(u.role).resumo}
         </p>
@@ -632,6 +643,7 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
               ? "Vazio = o salário padrão do Atendimento (Configurações Fiscais)."
               : "Informe o valor mensal para esta pessoa entrar na folha."}
           {naFolha?.salario && <> Neste mês: <strong>{brl(naFolha.salario.valor)}</strong>.</>}
+          {" "}O que mudar aqui vale deste mês em diante; para outra data, use Folha de pagamento › Salários fixos.
         </p>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div style={{ width: 180 }}>
