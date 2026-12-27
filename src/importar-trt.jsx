@@ -555,6 +555,7 @@ export default function ImportarTrts({ token, apiFetch, notify, empreendimentosR
   const importados = resultados.filter((r) => r.situacao === "importado");
   const comErro = resultados.filter((r) => r.situacao === "erro");
   const naoEntraram = resultados.filter((r) => ["decidir", "fora", "ja-importado"].includes(r.situacao));
+  const semCopias = importados.filter((r) => r.semCopias).map((r) => ({ ...r, mensagem: r.semCopias }));
 
   return (
     <>
@@ -611,14 +612,24 @@ export default function ImportarTrts({ token, apiFetch, notify, empreendimentosR
               <p style={texto}>
                 {plural(importados.reduce((s, r) => s + (r.criados || 0), 0), "cadastro criado", "cadastros criados")}. As reformas estão em <strong>Documentação</strong>,
                 as vistorias em <strong>ARTs de vistoria</strong>, e cada cliente em <strong>Perfil do cliente</strong>.
+                Na ART coletiva, cada cliente recebe no portal a própria cópia, com os dados dos outros em asteriscos.
               </p>
             )}
             {/* As duas telas abrem só com o que pede trabalho. Sem este aviso, quem acabou de importar
                 vai até lá, não vê nada novo e acha que não entrou. */}
             {importados.some((r) => r.criados > 0) && (
               <p style={texto}>
-                Os antigos começam escondidos. Para ver: em Documentação, marque “Mostrar também os da base antiga”; em ARTs de vistoria, desmarque “Só com gente sem ART”.
+                Os antigos começam escondidos. Para ver: em Documentação, marque “Mostrar também os da base antiga”; em ARTs de vistoria, desmarque “Só com pendência”.
               </p>
+            )}
+            {semCopias.length > 0 && (
+              <div style={{ background: "#FFF4E0", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#8a5300", marginBottom: 6 }}>
+                  {plural(semCopias.length, "ART coletiva foi guardada, mas os clientes não vão recebê-la", "ARTs coletivas foram guardadas, mas os clientes não vão recebê-las")}
+                </div>
+                <ListaDeFalhas itens={semCopias} />
+                <div style={{ fontSize: 12.5, color: "#8a5300", marginTop: 6 }}>Em ARTs de vistoria, troque o arquivo pelo PDF baixado do site do conselho.</div>
+              </div>
             )}
             {comErro.length > 0 && (
               <div style={{ background: "#FDECEC", borderRadius: 10, padding: 12, marginBottom: 12 }}>

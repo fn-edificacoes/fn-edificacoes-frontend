@@ -955,6 +955,7 @@ servidor (ver "Importar base: PDFs de TRT" no CLAUDE.md do backend).
   servidor responde "importado" sem gravar outra vez. É isso que faz o "Tentar de novo" funcionar.
 - Elementos que surgem ao responder uma pergunta empurram os botões e o clique seguinte cai em outra resposta:
   por isso o cartão "TRTs que não entram" fica sempre na tela, mesmo zerado.
+- Coletiva que entrou mas não pôde ser separada volta com `semCopias`: a tela avisa que os clientes não vão recebê-la.
 - A base antiga (`ehHistorico`) não conta no sino da Documentação e, na aba Documentação, fica atrás de uma caixa de seleção.
 
 ## Documentação para a construtora
@@ -966,7 +967,13 @@ PDF e envia à construtora dias antes da vistoria (ver o CLAUDE.md do backend). 
   aviso de atualizar a cada 6 meses. `AvisoDocumentosTecnico` mostra a faixa no topo quando falta ou venceu.
 - **ART de vistoria**: o formulário de emissão aceita o PDF; na linha da ART, "Anexar PDF" / "Ver ART"
   (`AnexoArtVistoria`). Várias individuais de uma vez: cada PDF se anexa na linha.
-- **Portal do cliente**: `MinhasArts`, logo abaixo de Meus contratos — só aparece com PDF anexado.
+- **Cópia de cada cliente na coletiva** (dez/2026): quem separa os dados é o servidor. A tela só mostra a situação que vem em
+  `art.arquivo`: `AvisoEntregaArt` (ninguém recebe, ou quem não está no PDF) e `BaixarCopiaDaArt` (a seta ao lado do nome).
+  `artNaoChegaATodos` conta como pendência na lista: por isso a caixa se chama "Só com pendência". "Ver ART" é o documento
+  inteiro, com os dados de todos.
+- **Portal do cliente**: `MinhasArts`, logo abaixo de Meus contratos — só aparece com PDF que a pessoa possa receber.
+- Texto do aceite e da política (`PaginaPrivacidade`): a versão (`VERSAO_POLITICA_PRIVACIDADE`, `VERSAO_ANEXO_ART_MULTIPLA`)
+  é a mesma do backend. Mudou um, muda o outro.
 - **Gerência › Construtoras e documentos**: vistorias com o que falta e a situação do envio (prévia do PDF,
   "Enviar agora"/"Reenviar"), e-mails e antecedência de cada construtora, e documentos de cada técnico.
 

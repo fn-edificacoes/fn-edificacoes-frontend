@@ -933,9 +933,10 @@ const novoCadastroCliente = () => ({
 });
 
 /* A versão precisa ser a mesma do backend: é ela que diz a que texto a pessoa disse sim. */
-const VERSAO_POLITICA_PRIVACIDADE = "2026-11";
-/* Anexo da ART/TRT múltipla (nov/2026), com aceite próprio no cadastro — igual no backend. */
-const VERSAO_ANEXO_ART_MULTIPLA = "2026-11";
+const VERSAO_POLITICA_PRIVACIDADE = "2026-12";
+/* Anexo da ART/TRT múltipla (nov/2026), com aceite próprio no cadastro — igual no backend. Na "2026-12" cada
+   cliente passou a receber só a própria cópia; quem aceitou a "2026-11" não é perguntado de novo. */
+const VERSAO_ANEXO_ART_MULTIPLA = "2026-12";
 
 async function redimensionar(dataUrl, max = 1024) {
   /* Foto que já está no Drive chega como URL, não como base64 (ver laudo-fotos.js no
@@ -20942,8 +20943,8 @@ function AbaCliente({ notify, onLogin }) {
             style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }} />
           <span>
             Li e concordo com o <a href="?pagina=privacidade#anexo-art-multipla" target="_blank" rel="noopener noreferrer" style={{ color: AZUL_MEDIO }}>anexo da ART/TRT múltipla</a>:
-            se a minha vistoria entrar numa ART/TRT coletiva, meu nome, CPF e unidade aparecem no mesmo documento das
-            outras pessoas incluídas nele, e cada uma recebe esse documento. A FN não responde pelo uso que elas façam desses dados.
+            se a minha vistoria entrar numa ART/TRT coletiva, meu nome, CPF e unidade ficam no mesmo documento dos outros clientes
+            incluídos nele, que vai inteiro para a construtora. Cada cliente recebe só a própria cópia, com os dados dos outros cobertos.
           </span>
         </label>
 
@@ -21545,8 +21546,9 @@ function PaginaPrivacidade() {
               faz o orçamento chegar até você.
             </p>
             <p style={texto}>
-              Na vistoria com ART/TRT múltipla, seus dados aparecem no mesmo documento das demais
-              pessoas incluídas nele — veja o anexo abaixo.
+              Na vistoria com ART/TRT múltipla, seus dados ficam no mesmo documento dos de outros clientes, e o
+              documento inteiro vai para a construtora. Os outros clientes recebem da FN uma cópia sem os seus dados — veja
+              o anexo abaixo.
             </p>
           </div>
 
@@ -21565,17 +21567,18 @@ function PaginaPrivacidade() {
               ART/TRT múltipla:
             </p>
             <ul style={{ ...texto, paddingLeft: 20 }}>
-              <li>o seu nome, CPF e a identificação do seu imóvel (empreendimento, bloco e unidade) constem
-                no mesmo documento que os das demais pessoas incluídas nele;</li>
-              <li>cada pessoa da mesma ART/TRT receba o documento inteiro — no portal do cliente e na
-                documentação enviada à construtora antes da vistoria;</li>
-              <li>a FN compartilhe nesse documento somente os dados que o registro exige, e nenhum outro.</li>
+              <li>o seu nome, CPF, a identificação do seu imóvel (empreendimento, bloco e unidade) e os demais dados
+                que o registro exige, como telefone, e-mail e contrato, constem no mesmo documento que os das
+                outras pessoas incluídas nele;</li>
+              <li>o documento inteiro fique no conselho profissional, onde é registrado, e vá para a construtora, na
+                documentação que ela recebe antes da vistoria;</li>
+              <li>cada pessoa da mesma ART/TRT receba, no portal do cliente, a própria cópia: os dados dela aparecem, e
+                os das outras são trocados por asteriscos. Assim, os outros clientes não recebem os seus dados pela FN.</li>
             </ul>
             <p style={texto}>
-              Os dados de terceiros que você vier a ver nesse documento servem só para comprovar a
-              responsabilidade técnica da vistoria. Você se compromete a não usá-los para outra finalidade, e
-              a FN não responde pelo uso que as demais pessoas incluídas na mesma ART/TRT façam dos dados
-              que constam nela.
+              A autenticidade da ART/TRT pode ser conferida no site do conselho, pelo QR code impresso nela. Essa consulta
+              é do conselho, e não da FN. Se por ela você vier a ver dados de outras pessoas, eles servem só para comprovar
+              a responsabilidade técnica da vistoria, e você se compromete a não usá-los para outra finalidade.
             </p>
             <p style={texto}>
               Se preferir não ter seus dados num documento compartilhado, avise a FN antes da vistoria: a ART

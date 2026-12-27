@@ -16,7 +16,7 @@ import {
   Repeat, Paperclip, RotateCcw, Edit3, Power,
 } from "lucide-react";
 import { CATEGORIAS, CATEGORIAS_DESPESA, FORMAS_PAGAMENTO } from "./financeiro-regras.js";
-import { AnexoArtVistoria, lerArquivoComoDataUrl } from "./documentacao-construtora.jsx";
+import { AnexoArtVistoria, AvisoEntregaArt, BaixarCopiaDaArt, artNaoChegaATodos, lerArquivoComoDataUrl, mensagemDoAnexo } from "./documentacao-construtora.jsx";
 import CampoDinheiro from "./campo-dinheiro.jsx";
 import { acaoDesfazer } from "./lixeira.jsx";
 
@@ -156,12 +156,14 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
       /* Está numa ART, mas a vistoria é depois do vencimento dela: para o dia da vistoria, é como não ter. */
       const depoisDoVencimento = comArt.filter((p) => p.data >= aPartirDe && p.data > p.art.validaAte);
       const vigentes = g.arts.filter((a) => a.tipo !== "individual" && a.validaAte >= hoje() && a.pessoas.length < a.capacidade);
-      return { ...g, nome, semArt, comArt, feitasSemArt, depoisDoVencimento, vigentes };
+      /* Está anexada, mas alguém não recebe a cópia dela no portal. */
+      const semChegar = g.arts.filter(artNaoChegaATodos);
+      return { ...g, nome, semArt, comArt, feitasSemArt, depoisDoVencimento, vigentes, semChegar };
     }).sort((a, b) => b.feitasSemArt - a.feitasSemArt || b.semArt.length - a.semArt.length || a.nome.localeCompare(b.nome, "pt-BR"));
   }, [clientes, arts, artDoCliente, aPartirDe]);
 
   const termo = busca.trim().toLowerCase();
-  const visiveis = grupos.filter((g) => (!soPendentes || g.semArt.length > 0 || g.depoisDoVencimento.length > 0) && (!termo || g.nome.toLowerCase().includes(termo)));
+  const visiveis = grupos.filter((g) => (!soPendentes || g.semArt.length > 0 || g.depoisDoVencimento.length > 0 || g.semChegar.length > 0) && (!termo || g.nome.toLowerCase().includes(termo)));
 
   const mesAtual = hoje().slice(0, 7);
   const artsDoMes = arts.filter((a) => a.emitidaEm.slice(0, 7) === mesAtual);
@@ -216,13 +218,13 @@ export function AbaArtsVistoria({ token, apiFetch, notify, perfil, clientes = []
             <input style={inp} type="date" value={inicioDigitado} title="Vale para toda a equipe" onChange={(e) => mudarInicio(e.target.value)} />
           </div>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "#4a5a70", paddingBottom: 8 }}>
-            <input type="checkbox" checked={soPendentes} onChange={(e) => setSoPendentes(e.target.checked)} /> Só com gente sem ART
+            <input type="checkbox" checked={soPendentes} onChange={(e) => setSoPendentes(e.target.checked)} /> Só com pendência
           </label>
         </div>
       </Caixa>
 
       {visiveis.length === 0 && (
-        <Aviso tom="ok">{carregando ? "Carregando…" : soPendentes ? "Ninguém sem ART neste recorte. ✓" : "Nenhum empreendimento encontrado."}</Aviso>
+        <Aviso tom="ok">{carregando ? "Carregando…" : soPendentes ? "Nenhuma pendência de ART neste recorte. ✓" : "Nenhum empreendimento encontrado."}</Aviso>
       )}
       {visiveis.map((g) => (
         <GrupoEmpreendimento key={g.chave} g={g} config={config} perfil={perfil} token={token} apiFetch={apiFetch} notify={notify}
@@ -237,8 +239,8 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
   const [marcados, setMarcados] = useState({});
   const [emitindo, setEmitindo] = useState(null); // null | "coletiva" | "individual"
   const [form, setForm] = useState({ numero: "", emitidaEm: hoje(), observacoes: "" });
-  /* PDF da ART já na emissão: é ele que aparece no portal de cada pessoa da ART e vai junto
-     para a construtora. Várias individuais de uma vez: cada uma tem o seu PDF, anexado na linha. */
+  /* PDF da ART já na emissão: dele sai a cópia de cada pessoa no portal, e ele vai inteiro para a
+     construtora. Várias individuais de uma vez: cada uma tem o seu PDF, anexado na linha. */
   const [arquivoArt, setArquivoArt] = useState(null);
   const [enviando, setEnviando] = useState(false);
   const selecionados = g.semArt.filter((p) => marcados[p.c.id]);
@@ -279,7 +281,8 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
       const criadas = individual ? r.arts : [r.art];
       if (dataUrlArt && criadas.length === 1) {
         try {
-          await apiFetch(`/api/arts-vistoria/${criadas[0].id}/arquivo`, { method: "PUT", token, body: { arquivo: dataUrlArt } });
+          const { arquivo } = await apiFetch(`/api/arts-vistoria/${criadas[0].id}/arquivo`, { method: "PUT", token, body: { arquivo: dataUrlArt } });
+          if (artNaoChegaATodos({ arquivo })) notify(mensagemDoAnexo(arquivo));
           await recarregar();
         } catch (e) { notify(`ART emitida, mas o PDF não subiu (${e.message}). Anexe pelo botão "Anexar PDF" na linha da ART.`); }
       }
@@ -329,6 +332,7 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
         {g.semArt.length > 0 && <Pilula cor={AMBAR} fundo="#FFF4E0">{g.semArt.length} sem ART</Pilula>}
         {g.feitasSemArt > 0 && <Pilula cor={VERMELHO} fundo="#FDECEC">{g.feitasSemArt} vistoriada(s) sem ART</Pilula>}
         {g.depoisDoVencimento.length > 0 && <Pilula cor={VERMELHO} fundo="#FDECEC">{g.depoisDoVencimento.length} com ART vencida no dia</Pilula>}
+        {g.semChegar.length > 0 && <Pilula cor={VERMELHO} fundo="#FDECEC">ART sem chegar a todos os clientes</Pilula>}
         <Pilula cor="#4a5a70" fundo={CINZA_CLARO}>{g.arts.length} ART(s) · {brl(g.arts.reduce((s, a) => s + a.valor, 0))}</Pilula>
       </div>
 
@@ -346,7 +350,7 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
                 <thead><tr>{["ART nº", "Emissão", "Válida até", "Ocupação / pessoa", "Situação", "Custo", ""].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
                 <tbody>
                   {g.arts.map((a) => (
-                    <LinhaArt key={a.id} art={a} perfil={perfil} clientePorId={clientePorId} tirar={tirar} excluir={excluirArt}
+                    <LinhaArt key={a.id} art={a} perfil={perfil} clientePorId={clientePorId} tirar={tirar} excluir={excluirArt} token={token} notify={notify}
                       anexo={<AnexoArtVistoria art={a} token={token} apiFetch={apiFetch} notify={notify} aoMudar={recarregar} />}
                       salvar={async (dados) => {
                         try { const r = await apiFetch(`/api/arts-vistoria/${a.id}`, { method: "PATCH", token, body: dados }); trocarArt(r.art); notify("ART atualizada ✓"); return true; }
@@ -436,7 +440,8 @@ function GrupoEmpreendimento({ g, config, perfil, token, apiFetch, notify, clien
                       <input type="file" accept="application/pdf,image/jpeg,image/png" style={{ fontSize: 12.5 }}
                         onChange={(e) => setArquivoArt(e.target.files?.[0] || null)} />
                       <span style={{ fontSize: 12, color: "#65758b" }}>
-                        Aparece no portal de {individual ? "quem é desta ART" : "cada pessoa desta ART"} e vai junto na documentação enviada à construtora.
+                        {individual ? "Aparece no portal de quem é desta ART e vai junto na documentação enviada à construtora."
+                          : "Cada pessoa recebe no portal a própria cópia, com os dados das outras em asteriscos. A construtora recebe o documento inteiro. Use o PDF baixado do site do conselho, não foto."}
                       </span>
                     </div>
                   ) : (
@@ -473,7 +478,7 @@ function somarDias(iso, dias) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function LinhaArt({ art, perfil, clientePorId, tirar, excluir, salvar, anexo = null }) {
+function LinhaArt({ art, perfil, clientePorId, tirar, excluir, salvar, token, notify, anexo = null }) {
   const [vendo, setVendo] = useState(false);
   const [editando, setEditando] = useState(false);
   const [form, setForm] = useState({ numero: art.numero, emitidaEm: art.emitidaEm });
@@ -481,6 +486,8 @@ function LinhaArt({ art, perfil, clientePorId, tirar, excluir, salvar, anexo = n
   /* Individual: uma pessoa só, então o nome vai direto na linha em vez da lista de ocupação. */
   const individual = art.tipo === "individual";
   const pessoaIndividual = individual ? clientePorId[art.pessoas[0]?.clienteId] : null;
+  const nomeDe = (clienteId) => clientePorId[clienteId]?.nome || "(cadastro excluído)";
+  const semCopia = art.arquivo?.semCopia || [];
   return (
     <>
       <tr>
@@ -519,16 +526,26 @@ function LinhaArt({ art, perfil, clientePorId, tirar, excluir, salvar, anexo = n
           )}
         </td>
       </tr>
+      {artNaoChegaATodos(art) && <tr><td colSpan={7} style={{ ...td, paddingTop: 0 }}><AvisoEntregaArt art={art} nomeDe={nomeDe} /></td></tr>}
       {vendo && (
         <tr>
           <td colSpan={7} style={{ ...td, background: "#FAFBFD" }}>
             {art.pessoas.length === 0 ? <span style={{ color: "#8593a8" }}>Ninguém nesta ART.</span> : (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {art.arquivo?.copiaPorPessoa && (
+                  <div style={{ width: "100%", fontSize: 12, color: "#65758b" }}>
+                    Cada pessoa recebe a própria cópia no portal. A seta ao lado do nome baixa essa cópia, para conferir ou mandar pelo WhatsApp.
+                    O "Ver ART" abre o documento inteiro, com os dados de todos: não mande esse a um cliente.
+                  </div>
+                )}
                 {art.pessoas.map((p) => {
                   const c = clientePorId[p.clienteId];
+                  const fora = semCopia.includes(p.clienteId);
                   return (
-                    <span key={p.clienteId} style={{ display: "inline-flex", alignItems: "center", gap: 5, border: `1px solid ${CINZA_BORDA}`, borderRadius: 20, padding: "3px 6px 3px 10px", fontSize: 12.5, background: "#fff" }}>
+                    <span key={p.clienteId} style={{ display: "inline-flex", alignItems: "center", gap: 5, border: `1px solid ${fora ? "#F1D29A" : CINZA_BORDA}`, borderRadius: 20, padding: "3px 6px 3px 10px", fontSize: 12.5, background: fora ? "#FFF8EC" : "#fff" }}>
                       {c ? `${c.nome}${c.blocoTorre ? ` · ${c.blocoTorre}` : ""}` : "(cadastro excluído)"}
+                      {fora && <strong style={{ color: AMBAR, fontSize: 11.5 }}>sem cópia</strong>}
+                      {art.arquivo?.copiaPorPessoa && !fora && <BaixarCopiaDaArt art={art} clienteId={p.clienteId} nome={nomeDe(p.clienteId)} token={token} notify={notify} />}
                       <button title="Tirar desta ART" onClick={() => tirar(art, p.clienteId)} style={{ border: "none", background: "transparent", cursor: "pointer", padding: 2, display: "grid" }}><X size={12} color="#8593a8" /></button>
                     </span>
                   );

@@ -7,7 +7,9 @@
 
    - O técnico anexa carteira e acervo UMA vez, em "Meus documentos"; o sistema pede para
      atualizar a cada 6 meses e usa sempre a versão mais recente.
-   - O Atendimento anexa o PDF da ART na própria ART de vistoria (AnexoArtVistoria).
+   - O Atendimento anexa o PDF da ART na própria ART de vistoria (AnexoArtVistoria). Na coletiva, cada
+     cliente recebe sozinho a própria cópia, com os dados dos outros em asteriscos; a construtora recebe
+     o documento inteiro. Quem separa é o servidor, e ele diz aqui quando não consegue (AvisoEntregaArt).
    - A Gerência cadastra o e-mail de cada construtora e quantos dias antes ela exige
      (AbaConstrutoras), e acompanha o que já foi, o que falta e o que vai sair.
    - O servidor junta tudo num PDF só e envia sozinho (src/documentacao-construtora.js no
@@ -16,7 +18,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { API_URL } from "./api-url.js";
 import {
   FileText, Upload, Eye, Send, RefreshCcw, Building2, Mail, AlertTriangle, CheckCircle, Clock, Trash2, Save, Plus, X,
-  Users, ChevronDown, ChevronRight, Loader2, BadgeCheck, Paperclip,
+  Users, ChevronDown, ChevronRight, Loader2, BadgeCheck, Paperclip, Download,
 } from "lucide-react";
 
 const AZUL_MEDIO = "#2C75B5";
@@ -62,29 +64,42 @@ function Aviso({ tom = "atencao", children, style }) {
   return <div style={{ background: cores[0], color: cores[1], borderRadius: 8, padding: "9px 12px", fontSize: 12.5, lineHeight: 1.5, ...style }}>{children}</div>;
 }
 
-/* PDF e foto vêm em binário, com o mesmo token do apiFetch. A aba abre ANTES do download:
-   aberta depois de um await, o navegador trata como pop-up e bloqueia. */
+/* PDF e foto vêm em binário, com o mesmo token do apiFetch. */
+async function buscarArquivo(token, caminho) {
+  let resp;
+  try {
+    resp = await fetch(`${API_URL}${caminho}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout?.(90000) });
+  } catch {
+    throw new Error("Não foi possível falar com o sistema agora. Tente de novo em instantes.");
+  }
+  if (!resp.ok) {
+    let dados = null;
+    try { dados = await resp.json(); } catch { /* corpo não-JSON */ }
+    throw new Error(dados?.erro || `Erro ${resp.status}`);
+  }
+  const url = URL.createObjectURL(await resp.blob());
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
+  return url;
+}
+/* A aba abre ANTES do download: aberta depois de um await, o navegador trata como pop-up e bloqueia. */
 async function abrirArquivo(token, caminho) {
   const janela = window.open("", "_blank");
   try {
-    let resp;
-    try {
-      resp = await fetch(`${API_URL}${caminho}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout?.(90000) });
-    } catch {
-      throw new Error("Não foi possível falar com o sistema agora. Tente de novo em instantes.");
-    }
-    if (!resp.ok) {
-      let dados = null;
-      try { dados = await resp.json(); } catch { /* corpo não-JSON */ }
-      throw new Error(dados?.erro || `Erro ${resp.status}`);
-    }
-    const url = URL.createObjectURL(await resp.blob());
+    const url = await buscarArquivo(token, caminho);
     if (janela) janela.location.href = url; else window.location.href = url;
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
   } catch (e) {
     janela?.close();
     throw e;
   }
+}
+/* Com nome de arquivo: é para mandar a alguém, e "3f2a-91c.pdf" não diz de quem é. */
+async function baixarArquivo(token, caminho, nome) {
+  const a = document.createElement("a");
+  a.href = await buscarArquivo(token, caminho);
+  a.download = nome.replace(/[\\/:*?"<>|]/g, "-");
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 /* Lê o arquivo escolhido como data URL, conferindo tipo e tamanho antes de subir 10 MB à toa. */
@@ -106,8 +121,9 @@ export const lerArquivoComoDataUrl = lerArquivo;
 /* ============================================================
    PORTAL DO CLIENTE › Minha ART
    ============================================================
-   Cada pessoa vê a ART em que está: a coletiva do empreendimento ou a individual dela. Some
-   enquanto não houver ART com PDF anexado — "sem arquivo" não ajuda o cliente em nada. */
+   Cada pessoa vê a ART em que está: a individual dela ou, na coletiva do empreendimento, a própria
+   cópia, com os dados das outras pessoas em asteriscos. Some enquanto não houver PDF que ela possa
+   receber — "sem arquivo" não ajuda o cliente em nada. */
 export function MinhasArts({ token, apiFetch, notify }) {
   const [arts, setArts] = useState([]);
   useEffect(() => {
@@ -122,6 +138,7 @@ export function MinhasArts({ token, apiFetch, notify }) {
       </div>
       <p style={{ fontSize: 12.5, color: "#65758b", margin: "0 0 10px" }}>
         A ART (Anotação de Responsabilidade Técnica) da sua vistoria. Fica sempre disponível aqui para você baixar.
+        {arts.some((a) => a.tipo !== "individual") && " Na coletiva, esta é a sua cópia: os seus dados aparecem, e os das outras pessoas ficam cobertos por asteriscos (***)."}
       </p>
       <div style={{ display: "grid", gap: 8 }}>
         {arts.map((a) => (
@@ -175,17 +192,14 @@ export function AvisoAnexoArtMultipla({ token, apiFetch, notify }) {
       </div>
       <p style={{ fontSize: 13.5, color: "#5c4a2a", margin: "0 0 10px", lineHeight: 1.55 }}>
         Para baratear a vistoria, a FN pode registrar a ART/TRT de várias pessoas do mesmo empreendimento num documento só
-        (ART/TRT múltipla). Nesse caso, seu nome, CPF e unidade aparecem no mesmo documento das outras pessoas incluídas nele,
-        e cada uma recebe esse documento. Leia o{" "}
+        (ART/TRT múltipla). O documento inteiro, com o seu nome, CPF e unidade, vai para a construtora. Os outros clientes recebem
+        uma cópia com os seus dados cobertos por asteriscos. Leia o{" "}
         <a href="?pagina=privacidade#anexo-art-multipla" target="_blank" rel="noopener noreferrer" style={{ color: AZUL_MEDIO }}>anexo completo</a>.
       </p>
       <label style={{ display: "flex", gap: 9, alignItems: "flex-start", fontSize: 13, color: "#4a5a70", cursor: "pointer", marginBottom: 10 }}>
         <input type="checkbox" checked={marcado} onChange={(e) => { setMarcado(e.target.checked); setErroAceite(""); }}
           style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }} />
-        <span>
-          Li e concordo com o anexo da ART/TRT múltipla. A FN não responde pelo uso que as outras pessoas da mesma ART/TRT façam
-          dos dados que constam nela.
-        </span>
+        <span>Li e concordo com o anexo da ART/TRT múltipla.</span>
       </label>
       <button type="button" style={btn} disabled={enviando} onClick={concordar}>
         {enviando ? <Loader2 size={14} className="spin" /> : <CheckCircle size={14} />} Concordo
@@ -381,6 +395,53 @@ export function AvisoDocumentosTecnico({ token, apiFetch, aoAbrir }) {
 /* ============================================================
    ANEXO DA ART DE VISTORIA (dentro da linha da ART, ao lado do número)
    ============================================================ */
+/* O que dizer depois de anexar: como a ART chega aos clientes, ou por que não chega. */
+export function mensagemDoAnexo(arquivo) {
+  if (arquivo?.bloqueio) return `Arquivo anexado, mas os clientes não vão recebê-lo. ${arquivo.bloqueio}`;
+  if (arquivo?.semCopia?.length) return `PDF da ART anexado ✓ — mas ${arquivo.semCopia.length} pessoa(s) desta ART não foram encontradas nele. Veja o aviso na linha da ART.`;
+  if (arquivo?.copiaPorPessoa) return "PDF da ART anexado ✓ — cada cliente recebe a própria cópia, e a construtora o documento inteiro";
+  return "PDF da ART anexado ✓ — vai junto para a construtora";
+}
+export const artNaoChegaATodos = (art) => !!(art.arquivo?.bloqueio || art.arquivo?.semCopia?.length);
+
+/* Sem isto a equipe só saberia pelo cliente que reclamasse. */
+export function AvisoEntregaArt({ art, nomeDe }) {
+  const { bloqueio, semCopia = [] } = art.arquivo || {};
+  if (bloqueio) {
+    return (
+      <Aviso tom="erro">
+        <strong>Os clientes desta ART não estão recebendo o documento.</strong> {bloqueio} Sem separar os dados de cada pessoa, o
+        sistema não envia. Anexe em "trocar" o PDF baixado do site do conselho, sem escanear nem fotografar.
+      </Aviso>
+    );
+  }
+  if (!semCopia.length) return null;
+  return (
+    <Aviso>
+      <strong>Sem a cópia da ART: {semCopia.map(nomeDe).join(", ")}.</strong> Não encontrei {semCopia.length > 1 ? "essas pessoas" : "essa pessoa"} no
+      PDF anexado. Quem entrou depois precisa do PDF atualizado do conselho (anexe em "trocar"). Se o nome já está no PDF, confira
+      no cadastro o CPF e a unidade.
+    </Aviso>
+  );
+}
+
+/* A cópia que um cliente recebe, para a equipe conferir ou mandar pelo WhatsApp. */
+export function BaixarCopiaDaArt({ art, clienteId, nome, token, notify }) {
+  const [baixando, setBaixando] = useState(false);
+  const baixar = async () => {
+    setBaixando(true);
+    try { await baixarArquivo(token, `/api/arts-vistoria/${art.id}/arquivo?cliente=${encodeURIComponent(clienteId)}`, `ART ${art.numero || ""} - ${nome}.pdf`); }
+    catch (e) { notify(e.message); }
+    setBaixando(false);
+  };
+  return (
+    <button type="button" title={`Baixar a cópia que ${nome} recebe`} aria-label={`Baixar a cópia de ${nome}`} disabled={baixando} onClick={baixar}
+      style={{ border: "none", background: "transparent", cursor: "pointer", padding: 2, display: "grid" }}>
+      {baixando ? <Loader2 size={13} color={AZUL_MEDIO} className="spin" /> : <Download size={13} color={AZUL_MEDIO} />}
+    </button>
+  );
+}
+
 export function AnexoArtVistoria({ art, token, apiFetch, notify, aoMudar }) {
   const [enviando, setEnviando] = useState(false);
   const inputId = `art-arquivo-${art.id}`;
@@ -389,8 +450,8 @@ export function AnexoArtVistoria({ art, token, apiFetch, notify, aoMudar }) {
     setEnviando(true);
     try {
       const dataUrl = await lerArquivo(arquivo);
-      await apiFetch(`/api/arts-vistoria/${art.id}/arquivo`, { method: "PUT", token, body: { arquivo: dataUrl } });
-      notify("PDF da ART anexado ✓ — vai junto para a construtora");
+      const r = await apiFetch(`/api/arts-vistoria/${art.id}/arquivo`, { method: "PUT", token, body: { arquivo: dataUrl } });
+      notify(mensagemDoAnexo(r.arquivo));
       aoMudar?.();
     } catch (e) { notify(`Não foi possível anexar: ${e.message}`); }
     setEnviando(false);
