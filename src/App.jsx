@@ -1805,7 +1805,7 @@ function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendente
     /* Todo cadastro novo (com ou sem data) e o aprovado antigo sem técnico estão na Fila de
        espera, que é onde se agenda (ver naFilaDeEspera). A revistoria tem aviso próprio, logo abaixo:
        contada aqui também, um pedido só acendia dois avisos. */
-    const aguardando = clientes.filter((c) => c.status === "Em análise" && !ehServicoDocumentacao(c) && !ehRevistoria(c));
+    const aguardando = clientes.filter((c) => c.status === "Em análise" && naFilaDeEspera(c) && !ehRevistoria(c));
     if (aguardando.length) {
       itens.push({
         id: "aprovacao", urgente: true,
@@ -1815,7 +1815,7 @@ function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendente
     }
     /* Revistoria pesa diferente de cadastro novo: é cliente já atendido que voltou porque
        algo do laudo não foi resolvido. Sem aviso próprio, some no meio da fila. */
-    const revistorias = clientes.filter((c) => c.status === "Em análise" && ehRevistoria(c));
+    const revistorias = clientes.filter((c) => c.status === "Em análise" && naFilaDeEspera(c) && ehRevistoria(c));
     if (revistorias.length) {
       itens.push({
         id: "revistorias", urgente: true,
@@ -1823,7 +1823,7 @@ function calcularNotificacoes({ perfil, clientes = [], docs = [], laudosPendente
         onde: { aba: "qualidade", sub: "fila" },
       });
     }
-    const aprovados = clientes.filter((c) => c.status === "Agendamento aprovado");
+    const aprovados = clientes.filter((c) => c.status === "Agendamento aprovado" && naFilaDeEspera(c));
     if (aprovados.length) {
       itens.push({
         id: "sem-tecnico",
@@ -6265,7 +6265,7 @@ function CardIndicadoresQualidade({ clientes = [], docs = [], avaliacoes = [], f
         <div>
           <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 8 }}>Avaliações dos clientes</div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO }}>{media.toFixed(1)}</div>
+            <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO }}>{fmtNota(media)}</div>
             <div>
               <Estrelas valor={Math.round(media)} tamanho={16} />
               <div style={{ fontSize: 12, color: "#65758b" }}>{totalAvaliacoes} avaliação(ões)</div>
@@ -7280,7 +7280,7 @@ function AbaQualidadeFeedback({ avaliacoes, carregando, clientes = [], clientesC
           <>
             <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 18, flexWrap: "wrap" }}>
               <div style={{ textAlign: "center" }}>
-                <div style={{ fontSize: 34, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{media.toFixed(1)}</div>
+                <div style={{ fontSize: 34, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{fmtNota(media)}</div>
                 <Estrelas valor={Math.round(media)} />
                 <div style={{ fontSize: 12, color: "#65758b", marginTop: 4 }}>{total} avaliação(ões)</div>
               </div>
@@ -7422,8 +7422,10 @@ function vistoriaNoMesmoHorario(clientes = [], { clienteId, vistoriadorId, data,
    existe um status "Recusado" à parte. Quem cancela é a Gerência: do Atendimento, a recusa vira pedido de
    cancelamento, como na vistoria agendada. */
 const STATUS_FILA_ESPERA = ["Em análise", "Agendamento aprovado"];
+/* Quem já tem laudo não espera agendamento, mesmo que o cadastro (dos antigos) tenha parado em "Em análise". É a
+   conta de quem espera em todas as telas: a fila, o menu, o Calendário e os Indicadores. */
 function naFilaDeEspera(c) {
-  return STATUS_FILA_ESPERA.includes(c.status) && !ehServicoDocumentacao(c);
+  return STATUS_FILA_ESPERA.includes(c.status) && !ehServicoDocumentacao(c) && !clienteJaTemLaudo(c);
 }
 /* Revistoria pedida pelo cliente e ainda não aceita pelo Atendimento. Pedido da Gerência
    (27/11/2026): a revistoria nasce com o técnico da vistoria original já preenchido e com o
@@ -8599,9 +8601,10 @@ function AbaQualidadeVistoria({ clientes = [], docs = [], carregando, updCliente
     return `${a.dataDesejada} ${a.horarioDesejado || ""}`.localeCompare(`${b.dataDesejada} ${b.horarioDesejado || ""}`);
   };
 
-  const pendentes = clientes.filter((c) => c.status === "Agendamento aprovado" && combina(c)).sort(porDataMaisProxima);
+  /* Quem já tem laudo é vistoria realizada, mesmo que o cadastro (dos antigos) tenha parado na fila (ver naFilaDeEspera). */
+  const pendentes = clientes.filter((c) => c.status === "Agendamento aprovado" && !temDoc(c) && combina(c)).sort(porDataMaisProxima);
   const agendadas = clientes.filter((c) => emAgenda(c) && !temDoc(c) && combina(c)).sort(porDataMaisProxima);
-  const realizadas = clientes.filter((c) => emAgenda(c) && temDoc(c) && combina(c)).sort(porDataMaisProxima);
+  const realizadas = clientes.filter((c) => (emAgenda(c) || STATUS_FILA_ESPERA.includes(c.status)) && temDoc(c) && combina(c)).sort(porDataMaisProxima);
 
   const [trocandoId, setTrocandoId] = useState(null);
   const setCampo = (id, campo, valor) => setForm((f) => ({ ...f, [id]: { ...f[id], [campo]: valor } }));
@@ -10534,6 +10537,7 @@ const fmtDataHora = (v) => {
   const d = new Date(v);
   return isNaN(d) ? "—" : d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 };
+const fmtNota = (n) => Number(n).toFixed(1).replace(".", ",");
 const fmtPct = (v, base) => (base > 0 ? `${((Number(v) || 0) / base * 100).toFixed(1).replace(".", ",")}%` : "—");
 const SERVICO_VISTORIA = "Vistoria de entrega de chaves";
 /* Vistoria e revistoria contam junto em tudo que mede trabalho de campo: as duas mandam um
@@ -10852,9 +10856,10 @@ function CardIndicadoresGerais({ clientes = [], docs = [] }) {
      três cartões da aba Documentação mostravam o movimento da vistoria com rótulo de ART.
      O trabalho da Documentação é outro — receber o pedido e anexar os dois arquivos —, e é
      isso que estes números passam a dizer. */
-  const clientesArt = clientes.filter((c) => ehServicoDocumentacao(c) && c.status !== "Cancelado");
-  const artElaborando = clientesArt.filter((c) => c.status !== STATUS_DOC_CONCLUIDA).length;
-  const artProntas = clientesArt.filter((c) => c.status === STATUS_DOC_CONCLUIDA).length;
+  /* A mesma conta do resto do sistema. A base antiga é serviço de antes dele: vai dita à parte, senão este
+     bloco mostrava mais ARTs prontas do que "Documentação pronta". */
+  const { [STATUS_DOC_PROCESSANDO]: artElaborando, [STATUS_DOC_CONCLUIDA]: artProntas } = pedidosDeArtPorSituacao(clientes);
+  const artAntigas = clientes.filter((c) => ehServicoDocumentacao(c) && ehHistorico(c) && c.status !== "Cancelado").length;
 
   return (
     <Card icon={LayoutGrid} titulo="Indicadores gerais">
@@ -10875,10 +10880,11 @@ function CardIndicadoresGerais({ clientes = [], docs = [] }) {
           {/* Três lado a lado só onde cabem: no celular a página ficava mais larga que a tela, e a janela
               aberta por cima dela saía cortada. */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10 }}>
-            <KpiCard label="Pedidos" valor={clientesArt.length} cor="#2C75B5" Icon={FileText} />
+            <KpiCard label="Pedidos" valor={artElaborando + artProntas} cor="#2C75B5" Icon={FileText} />
             <KpiCard label="Elaborando" valor={artElaborando} cor="#B26A00" Icon={FileText} />
             <KpiCard label="Prontas" valor={artProntas} cor="#2E7D32" Icon={ClipboardCheck} />
           </div>
+          {artAntigas > 0 && <div style={{ fontSize: 12, color: "#8593a8", marginTop: 8 }}>Fora destes números: {artAntigas} da base antiga.</div>}
         </div>
       </div>
     </Card>
@@ -11939,7 +11945,7 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
 
       {avaliados.length > 0 && (
         <div style={{ background: "#FFFBF0", border: "1px solid #f0dfae", borderRadius: 10, padding: "11px 14px", marginBottom: 14, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 20, color: "#B26A00" }}>{media.toFixed(1)}</strong>
+          <strong style={{ fontSize: 20, color: "#B26A00" }}>{fmtNota(media)}</strong>
           <EstrelasNota nota={Math.round(media)} />
           <span style={{ fontSize: 12.5, color: "#65758b" }}>
             média de {avaliados.length} avaliação(ões) {ehGerencia ? "da equipe" : "dos seus clientes"}
@@ -13580,7 +13586,7 @@ function AbaGerenciaPainelEstrategico({
               <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", marginBottom: 12 }}>
                 {!dentroDosIndicadores && (
                   <div style={{ textAlign: "center" }}>
-                    <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{notaMedia.toFixed(1).replace(".", ",")}</div>
+                    <div style={{ fontSize: 30, fontWeight: 800, color: AZUL_MARINHO, lineHeight: 1 }}>{fmtNota(notaMedia)}</div>
                     <Estrelas valor={Math.round(notaMedia)} tamanho={16} />
                   </div>
                 )}
@@ -13662,7 +13668,7 @@ function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEm
         <KpiCard label="Vistorias em andamento agora" valor={emVistoriaAgora} Icon={Camera} />
         <KpiCard label="Cancelamentos para decidir" valor={cancelamentosPendentes} Icon={AlertTriangle}
           cor={cancelamentosPendentes > 0 ? "#B26A00" : AZUL_MARINHO} />
-        <KpiCard label="Avaliação média dos clientes" valor={mediaAvaliacoes != null ? mediaAvaliacoes.toFixed(1).replace(".", ",") : "—"} Icon={Star}
+        <KpiCard label="Avaliação média dos clientes" valor={mediaAvaliacoes != null ? fmtNota(mediaAvaliacoes) : "—"} Icon={Star}
           percentual={avaliacoes.length ? `${avaliacoes.length} avaliação(ões)` : null} />
       </div>
 
@@ -18709,7 +18715,7 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
     [paraGrafico, origem, periodo],
   );
   const vistoriasAntes = anterior ? paraGrafico.filter((v) => naOrigem(v.antiga) && dentroDoPeriodo(v.dia, anterior)).length : null;
-  const naFila = useMemo(() => ativos.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && etapaVistoriaCliente(c, docs) === "Solicitação de vistoria"), [ativos, docs]);
+  const naFila = useMemo(() => ativos.filter(naFilaDeEspera), [ativos]);
   const filaDoPeriodo = origem === "historico" ? 0 : naFila.filter((c) => dentroDoPeriodo(dataDeReferencia(c, docs), periodo)).length;
   const chegadasNaFila = useMemo(() => naFila.map((c) => diaLocalDe(c.criadoEm)), [naFila]);
   /* Cancelamento se mede sobre o que foi pedido, e "ativos" já vem sem os cancelados. A base antiga

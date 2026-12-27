@@ -297,7 +297,8 @@ o cliente lia status errado. **Todo cadastro novo de vistoria (com ou sem data) 
 Fila de espera** (`AbaQualidadeFila`, a primeira sub-aba e a que abre), junto com o "Agendamento
 aprovado" antigo sem técnico (`naFilaDeEspera`). Antes, quem vinha com data ia para a sub-aba Análise e
 quem vinha sem ficava na fila com o "Aprovar e agendar" travado — a única saída era "Aprovar sem definir
-o técnico", e o cliente passava a ler "Agendado" sem dia nem técnico.
+o técnico", e o cliente passava a ler "Agendado" sem dia nem técnico. **Quem já tem laudo não está na fila**, mesmo com o
+cadastro (dos antigos) parado em "Em análise": menu, sino, fila, Calendário e Indicadores contam todos por `naFilaDeEspera`.
 
 - **Cartão** (`CardFilaEspera`): técnico, data e horário no próprio cartão (data e horário já vêm com o
   que o cliente pediu) e **Agendar**, que grava os três + "Vistoria agendada" de uma vez
@@ -567,6 +568,7 @@ que já apareceu (`dentroDosIndicadores`). O Painel estratégico continua no men
   inclui a fila, e por isso é maior.
 - Os gráficos se filtram entre si, e cada um ignora o próprio filtro (senão não há com o que comparar).
 - Data a mais de `MESES_DATA_DISTANTE` meses conta no total e não entra no gráfico do tempo.
+- ART de reforma se conta por `pedidosDeArtPorSituacao` em toda tela; a base antiga aparece à parte ("Fora destes números").
 - A espera até a vistoria ignora a base antiga: o "criado em" dela é o dia da importação.
 - "Pedidos cancelados" conta pelo dia do **pedido** (quem cancela antes de agendar não tem dia de vistoria), e
   "Vistorias por dia de trabalho" só os dias até hoje.
