@@ -15,7 +15,7 @@ import {
   FileCheck, Users, Plus, X, Check, RefreshCcw, Search, Trash2, ChevronDown, ChevronRight, Save, Wallet, Settings,
   Repeat, Paperclip, RotateCcw, Edit3, Power,
 } from "lucide-react";
-import { CATEGORIAS, CATEGORIAS_DESPESA, FORMAS_PAGAMENTO } from "./financeiro-regras.js";
+import { CATEGORIAS, FORMAS_PAGAMENTO, subcategoriasParaLancar } from "./financeiro-regras.js";
 import { AnexoArtVistoria, AvisoEntregaArt, BaixarCopiaDaArt, artNaoChegaATodos, lerArquivoComoDataUrl, mensagemDoAnexo } from "./documentacao-construtora.jsx";
 import CampoDinheiro from "./campo-dinheiro.jsx";
 import { acaoDesfazer } from "./lixeira.jsx";
@@ -581,9 +581,11 @@ const ROTULO_PAPEL = {
 };
 const mesBr = (mes) => { const [a, m] = String(mes || "").split("-"); return m ? `${m}/${a}` : "—"; };
 
-/* O formulário de um pagamento — do dia, do mês ou do mês inteiro de todo mundo. */
+/* O formulário de um pagamento — do dia, do mês ou do mês inteiro de todo mundo. O pagamento sempre entra nas
+   despesas. Havia uma caixa "Lançar como despesa", para o que já tinha sido digitado em Despesas; hoje não se
+   digita folha lá, e a escolha só servia para contar duas vezes ou nenhuma (dez/2026). */
 function FormPagamento({ titulo, dataPadrao, enviando, onConfirmar, onCancelar, rotuloBotao }) {
-  const [f, setF] = useState({ dataPagamento: dataPadrao || hoje(), formaPagamento: "Pix", observacoes: "", lancarDespesa: true });
+  const [f, setF] = useState({ dataPagamento: dataPadrao || hoje(), formaPagamento: "Pix", observacoes: "" });
   return (
     <div style={{ display: "grid", gap: 8 }}>
       {titulo && <div style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MARINHO }}>{titulo}</div>}
@@ -597,13 +599,9 @@ function FormPagamento({ titulo, dataPadrao, enviando, onConfirmar, onCancelar, 
         <div style={{ display: "grid", gap: 4, flex: 1, minWidth: 160 }}><label style={lab}>Observação</label>
           <input style={inp} value={f.observacoes} onChange={(e) => setF({ ...f, observacoes: e.target.value })} /></div>
       </div>
-      <label style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12.5, color: "#4a5a70" }}>
-        <input type="checkbox" checked={f.lancarDespesa} onChange={(e) => setF({ ...f, lancarDespesa: e.target.checked })} style={{ marginTop: 2 }} />
-        <span>
-          <strong>Lançar como despesa no Financeiro</strong> (é onde se anexa o comprovante).
-          {" "}Desmarque se este pagamento <strong>já foi lançado à mão em Despesas</strong> — senão ele conta duas vezes.
-        </span>
-      </label>
+      <div style={{ fontSize: 12.5, color: "#4a5a70" }}>
+        Entra sozinho nas despesas, como despesa fixa. <strong>Não lance de novo em Despesas.</strong>
+      </div>
       <div style={{ display: "flex", gap: 8 }}>
         <button style={btn} disabled={enviando || !f.dataPagamento} onClick={() => onConfirmar(f)}><Check size={14} /> {rotuloBotao}</button>
         <button style={btnLeve} onClick={onCancelar}>Cancelar</button>
@@ -624,11 +622,17 @@ export function AbaFolhaPagamento({ token, apiFetch, notify, fin, usuarios = [] 
   const [enviando, setEnviando] = useState(false);
   const [diaFechamento, setDiaFechamento] = useState(hoje());
 
+  /* Trocando de mês depressa, a resposta de um mês chegava depois da do seguinte, e a tela dizia "setembro" com
+     os números de outubro. Só vale a resposta do último pedido. */
+  const pedido = useRef(0);
   const carregar = async () => {
+    const este = ++pedido.current;
     setCarregando(true);
-    try { setDados(await apiFetch(`/api/folha?competencia=${mes}`, { token })); }
-    catch (e) { notify(`Não foi possível carregar a folha: ${e.message}`); }
-    setCarregando(false);
+    try {
+      const r = await apiFetch(`/api/folha?competencia=${mes}`, { token });
+      if (este === pedido.current) setDados(r);
+    } catch (e) { if (este === pedido.current) notify(`Não foi possível carregar a folha: ${e.message}`); }
+    if (este === pedido.current) setCarregando(false);
   };
   useEffect(() => { carregar(); }, [mes]);
   /* O dia do fechamento acompanha o mês aberto: hoje, se for deste mês; senão o último dia. */
@@ -672,8 +676,8 @@ export function AbaFolhaPagamento({ token, apiFetch, notify, fin, usuarios = [] 
       }
     }
     setEnviando(false); setPagando(null);
-    notify(`${ok} pagamento(s) registrado(s) em ${mesBr(mes)} ✓${form.lancarDespesa ? " — anexe os comprovantes quando tiver" : ""}`);
-    await Promise.all([carregar(), form.lancarDespesa ? fin?.carregar?.() : null]);
+    notify(`${ok} pagamento(s) registrado(s) em ${mesBr(mes)} ✓ — anexe os comprovantes quando tiver`);
+    await Promise.all([carregar(), fin?.carregar?.()]);
   };
   const desfazer = async (pagamento) => {
     if (!window.confirm(`Desfazer o pagamento de ${brl(pagamento.valor)} de ${dataBr(pagamento.pagoEm)}? O que ele pagou volta para "a pagar"${pagamento.despesaId ? ", e a despesa vai para a Lixeira, com o comprovante, se houver" : ""}.`)) return;
@@ -1144,7 +1148,7 @@ function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
 function FormFixa({ inicial, enviando, onSalvar, onCancelar }) {
   const [f, setF] = useState(() => ({ ...FIXA_VAZIA, ...inicial, valor: valorNoCampo(inicial.valor), inicio: inicial.inicio || hoje().slice(0, 7) }));
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
-  const subcategorias = CATEGORIAS_DESPESA[f.categoria] || [];
+  const subcategorias = subcategoriasParaLancar(f.categoria, inicial.subcategoria);
   return (
     <div style={{ border: `1px dashed ${AZUL_MEDIO}`, background: "#F6F9FD", borderRadius: 10, padding: 12, marginBottom: 14, display: "grid", gap: 10 }}>
       <div style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MARINHO }}>{inicial.id ? `Editar ${inicial.nome}` : "Nova despesa fixa"}</div>
@@ -1184,7 +1188,49 @@ function FormFixa({ inicial, enviando, onSalvar, onCancelar }) {
   );
 }
 
-export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
+/* A folha do mês dentro de Despesas fixas: vistoriador pelas vistorias, atendimento pelo salário, mais os extras.
+   Só mostra; quem calcula é o servidor (GET /api/folha), e pagar continua na tela da Folha. */
+function FolhaNasFixas({ folha, erro, mes, aoAbrirFolha }) {
+  const pessoas = folha?.pessoas || [];
+  const composicao = (p) => [
+    p.vistorias ? `${p.vistorias.qtd} vistoria${p.vistorias.qtd === 1 ? "" : "s"}` : "",
+    p.salario ? `salário ${brl(p.salario.valor)}` : "",
+    p.extras.length ? `extras ${brl(p.extras.reduce((s, e) => s + e.valor, 0))}` : "",
+  ].filter(Boolean).join(" · ");
+  return (
+    <Caixa icon={Wallet} titulo={`Folha de pagamento — ${mesBr(mes)}`}
+      acoes={<button style={btnLeve} onClick={aoAbrirFolha}>Abrir a Folha</button>}>
+      <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 12px" }}>
+        Entra <strong>sozinha</strong> como despesa fixa, pelo mês do trabalho: as vistorias de cada vistoriador, o salário do Atendimento e os
+        extras. <strong>Não precisa lançar em Despesas.</strong>
+      </p>
+      {erro ? <Aviso tom="atencao">Não foi possível carregar a folha: {erro}</Aviso>
+        : !folha ? <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>Carregando…</p>
+        : pessoas.length === 0 ? <Aviso tom="ok">Nada na folha de {mesBr(mes)}.</Aviso> : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 520 }}>
+              <thead><tr>{["Pessoa", "Total", "Pago", "A pagar"].map((h, i) => <th key={h} style={{ ...th, textAlign: i ? "right" : "left" }}>{h}</th>)}</tr></thead>
+              <tbody>
+                {pessoas.map((p) => (
+                  <tr key={p.usuarioId}>
+                    <td style={td}>
+                      <div style={{ fontWeight: 700, color: AZUL_MARINHO }}>{p.nome}</div>
+                      <div style={{ fontSize: 11.5, color: "#8593a8" }}>{[ROTULO_PAPEL[p.papel] || p.papel, composicao(p)].filter(Boolean).join(" · ")}</div>
+                    </td>
+                    <td style={tdN}><strong>{brl(p.devido)}</strong></td>
+                    <td style={{ ...tdN, color: VERDE }}>{brl(p.pago)}</td>
+                    <td style={{ ...tdN, color: p.aPagar ? AMBAR : "#8593a8" }}>{brl(p.aPagar)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+    </Caixa>
+  );
+}
+
+export function AbaDespesasFixas({ token, apiFetch, notify, fin, aoAbrirFolha }) {
   const [mes, setMes] = useState(() => hoje().slice(0, 7));
   const [dados, setDados] = useState({ fixas: [], cadastro: [], atrasadas: [] });
   const [carregando, setCarregando] = useState(false);
@@ -1193,12 +1239,25 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   const pagarAoAbrir = useRef(null); // a atrasada de outro mês cujo formulário abre quando o mês dela carregar
   const [editando, setEditando] = useState(null); // cadastro em edição (sem id = nova)
   const [enviando, setEnviando] = useState(false);
+  const [folha, setFolha] = useState({ dados: null, erro: null });
 
+  /* Só vale a resposta do último mês pedido (ver AbaFolhaPagamento). A folha vem à parte: se ela falhar, as
+     outras despesas fixas continuam na tela, e o quadro dela diz que falhou. */
+  const pedido = useRef(0);
   const carregar = async () => {
+    const este = ++pedido.current;
+    const valeAinda = () => este === pedido.current;
     setCarregando(true);
-    try { setDados(await apiFetch(`/api/financeiro/fixas?competencia=${mes}`, { token })); setCarregado(true); }
-    catch (e) { notify(`Não foi possível carregar as despesas fixas: ${e.message}`); }
-    setCarregando(false);
+    setFolha((x) => (x.dados?.competencia === mes ? x : { dados: null, erro: null }));
+    await Promise.all([
+      apiFetch(`/api/financeiro/fixas?competencia=${mes}`, { token })
+        .then((r) => { if (valeAinda()) { setDados(r); setCarregado(true); } })
+        .catch((e) => { if (valeAinda()) notify(`Não foi possível carregar as despesas fixas: ${e.message}`); }),
+      apiFetch(`/api/folha?competencia=${mes}`, { token })
+        .then((r) => { if (valeAinda()) setFolha({ dados: r, erro: null }); })
+        .catch((e) => { if (valeAinda()) setFolha({ dados: null, erro: e.message }); }),
+    ]);
+    if (valeAinda()) setCarregando(false);
   };
   useEffect(() => {
     const abrir = pagarAoAbrir.current;
@@ -1277,6 +1336,8 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   const vencidas = fixas.filter((f) => f.situacao === "vencida");
   /* As do mês aberto já estão na tabela, com o selo "vencida". */
   const deOutrosMeses = (dados.atrasadas || []).filter((a) => a.competencia !== mes);
+  const somaFolha = (k) => (folha.dados?.pessoas || []).reduce((s, p) => s + p[k], 0);
+  const folhaPaga = somaFolha("pago"), folhaAberta = somaFolha("aPagar");
   const semComprovante = fin?.carregado ? pagas.filter((f) => anexosDe(f.pagamento.despesaId).length === 0).length : 0;
   const modelosLivres = MODELOS_FIXA.filter((m) => !cadastro.some((c) => c.nome.toLowerCase() === m.nome.toLowerCase()));
 
@@ -1285,7 +1346,7 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
       <Caixa icon={Repeat} titulo={`Despesas fixas — ${mesBr(mes)}`}
         acoes={<button style={btnLeve} onClick={carregar}><RefreshCcw size={14} className={carregando ? "spin" : ""} /> Atualizar</button>}>
         <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 12px" }}>
-          O que a FN paga todo mês — crédito de telefone, marketing, DAS… <strong>Pagar</strong> lança a despesa no Financeiro (entra nos
+          O que a FN paga todo mês — a folha de pagamento, que entra sozinha (quadro abaixo), e crédito de telefone, marketing, DAS… <strong>Pagar</strong> lança a despesa no Financeiro (entra nos
           relatórios e no ZIP do contador) e o <strong>comprovante</strong> fica anexado nela, na hora ou depois, na mesma linha.
         </p>
         {deOutrosMeses.length > 0 && (
@@ -1307,15 +1368,15 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
         <div style={{ display: "grid", gap: 4, marginBottom: 14, width: "fit-content" }}><label style={lab}>Mês do vencimento</label>
           <input style={inp} type="month" value={mes} onChange={(e) => setMes(e.target.value || hoje().slice(0, 7))} /></div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginBottom: 14 }}>
-          <Kpi rotulo="Pago" valor={brl(totalPago)} cor={VERDE} apoio={`${pagas.length} de ${fixas.length}`} />
-          <Kpi rotulo="A pagar" valor={brl(totalAberto)} cor={abertas.length ? AMBAR : VERDE}
-            apoio={variaveisAbertas ? `+ ${variaveisAbertas} com valor que varia` : `${abertas.length} em aberto`} />
+          <Kpi rotulo="Pago" valor={brl(totalPago + folhaPaga)} cor={VERDE} apoio={folha.erro ? "sem a folha, que não carregou" : folhaPaga ? `${brl(folhaPaga)} da folha` : `${pagas.length} de ${fixas.length} contas`} />
+          <Kpi rotulo="A pagar" valor={brl(totalAberto + folhaAberta)} cor={abertas.length || folhaAberta ? AMBAR : VERDE}
+            apoio={[folha.erro ? "sem a folha" : folhaAberta ? `${brl(folhaAberta)} da folha` : "", variaveisAbertas ? `+ ${variaveisAbertas} com valor que varia` : `${abertas.length} ${abertas.length === 1 ? "conta" : "contas"} em aberto`].filter(Boolean).join(" · ")} />
           <Kpi rotulo="Vencidas" valor={vencidas.length} cor={vencidas.length ? VERMELHO : VERDE} apoio={vencidas.length ? brl(vencidas.reduce((s, f) => s + (f.valor || 0), 0)) : "nenhuma"} />
           <Kpi rotulo="Sem comprovante" valor={semComprovante} cor={semComprovante ? VERMELHO : VERDE} apoio="pagas sem arquivo" />
         </div>
 
         {carregado && cadastro.length === 0 && (
-          <Aviso tom="atencao">Nenhuma despesa fixa cadastrada ainda. Comece por um modelo em "Cadastro", logo abaixo — telefone, marketing, DAS…</Aviso>
+          <Aviso tom="atencao">Além da folha, nenhuma despesa fixa cadastrada ainda. Comece por um modelo em "Cadastro", logo abaixo — telefone, marketing, DAS…</Aviso>
         )}
         {carregado && cadastro.length > 0 && fixas.length === 0 && <Aviso tom="ok">Nenhuma despesa fixa vence em {mesBr(mes)}.</Aviso>}
         {fixas.length > 0 && (
@@ -1377,6 +1438,8 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
           </div>
         )}
       </Caixa>
+
+      <FolhaNasFixas folha={folha.dados} erro={folha.erro} mes={mes} aoAbrirFolha={aoAbrirFolha} />
 
       <Caixa icon={Settings} titulo="Cadastro das despesas fixas"
         acoes={!editando && <button style={btn} onClick={() => { setEditando({ ...FIXA_VAZIA, inicio: mes }); setPagando(null); }}><Plus size={14} /> Nova despesa fixa</button>}>

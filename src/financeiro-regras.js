@@ -53,6 +53,14 @@ const SUB_SISTEMAS = ["Sistema", "Softwares", "Assinaturas", "Domínio", "Hosped
 const SUB_FOLHA = ["Vistoriador", "Salário e extras", "Pró-labore", "Encargos da folha (INSS/FGTS)"];
 export const ehFolhaDePagamento = (d) => d?.origem === "folha" || d?.origem === "tecnico"
   || (d?.categoria === "Profissionais e Prestadores" && SUB_FOLHA.includes(d?.subcategoria));
+/* O pagamento que a Folha lançou sozinha. Na aba Despesas ele não entra na lista: lá fica só o que é
+   avulso, e a folha aparece em Despesas fixas, calculada pelas vistorias e pelos salários (dez/2026). */
+export const lancadaPelaFolha = (d) => d?.origem === "folha" || d?.origem === "tecnico";
+/* O que dá para escolher ao lançar à mão. Vistoriador, salário e extras vêm só da Folha (o servidor também
+   recusa); a despesa antiga que já está assim continua mostrando a subcategoria dela. */
+const SUB_SO_DA_FOLHA = ["Vistoriador", "Salário e extras"];
+export const subcategoriasParaLancar = (categoria, atual = "") => (CATEGORIAS_DESPESA[categoria] || [])
+  .filter((s) => s === atual || categoria !== "Profissionais e Prestadores" || !SUB_SO_DA_FOLHA.includes(s));
 export function grupoDoRelatorio(d) {
   const cat = d?.categoria, sub = d?.subcategoria;
   if (ehFolhaDePagamento(d)) return "Folha de pagamento";

@@ -498,8 +498,8 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   de alguém, inclui ou tira da folha fixa. Nada disso aparece para o atendente ou o técnico.
   **Fechamento do dia**: o vistoriador recebe no fim de cada dia — escolhe o dia, paga, anexa o
   comprovante na mesma linha. "Marcar o mês todo como pago" (mês já pago fora do sistema) registra
-  um pagamento por dia para cada vistoriador. `FormPagamento` tem "Lançar como despesa" — desmarcar
-  quando o pagamento já foi lançado à mão em Despesas. Em `SalariosFixos`
+  um pagamento por dia para cada vistoriador. O pagamento sempre vira despesa: a caixa "Lançar como
+  despesa" saiu em dez/2026, porque só servia para contar duas vezes ou nenhuma. Em `SalariosFixos`
   a mudança de valor vale a partir do mês escolhido; os anteriores ficam como estavam.
 - `AbaDespesasFixas` (Financeiro › Despesas fixas, só Gerência): o que se paga todo mês — telefone, marketing, DAS…
   Por mês do vencimento: paga / a pagar / vencida, "Pagar" com valor, data, forma e o comprovante (`CampoComprovante`,
@@ -507,6 +507,11 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   O pagamento é despesa comum (`fixaId` na lista de Despesas mostra "Despesa fixa · mês"). O quadro vermelho no topo
   lista as atrasadas de **outros** meses; "Abrir MM/AAAA" muda o mês e já abre o pagamento. De mês que passou, a data
   nasce vazia, com "No vencimento" e "Hoje": sugerir uma delas punha a despesa no mês errado.
+- **A folha é despesa fixa automática** (pedido da Gerência, 27/12/2026: "as despesas será só algo extra, a folha já entra").
+  `FolhaNasFixas`, em Despesas fixas, mostra cada pessoa pelo `GET /api/folha`, e "Pago"/"A pagar" somam com ela. A aba
+  Despesas lista só as avulsas (`Fin.lancadaPelaFolha` fica de fora) e diz onde a folha está. `subcategoriasParaLancar` tira
+  Vistoriador e Salário e extras do que se lança à mão. Relatórios, Indicadores e a planilha do contador não mudaram:
+  a folha já entrava neles uma vez só.
 - Não existe mais custo fixo por empreendimento: a coluna saiu de Preços por empreendimento e a
   Rede Nacional mostra o valor do técnico pela regra do dia (`valor_tecnico_regra`).
 - `CardValoresCustos` (Configurações Fiscais): valores do técnico, da ART e o salário fixo do Atendimento. Cada mudança
