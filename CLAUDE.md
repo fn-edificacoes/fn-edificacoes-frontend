@@ -547,6 +547,8 @@ Gerência e Atendimento. Um cadastro tem **uma** cobrança aberta por vez: gerar
   tem como apontar a câmera para a própria tela) e, na volta do banco, a tela confere sozinha (`?conferir=1`).
 - Link: a volta do Mercado Pago cai em `?cobranca=<id>` (`PaginaRetornoCobranca`, rota pública).
 - Quem dá baixa é sempre o servidor. A tela só lê.
+- `BotaoComprovante`: baixa o PDF do servidor (`/api/comprovantes-mp/<número do pagamento>`). Está na lista de pagamentos
+  do cliente (o da FN, com a tarifa, e o do cliente), na janela do Pix já pago, nos conferidos da Conciliação e no portal.
 
 **Contas de recebimento e comprovante do Pix** (`src/recebimentos.js` no backend). A FN também recebe
 numa conta secundária sem integração; a conferência dela é o comprovante do Pix. Todo dinheiro de

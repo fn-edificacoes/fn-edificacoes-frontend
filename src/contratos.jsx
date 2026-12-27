@@ -161,7 +161,7 @@ function BotaoWhatsappContrato({ contratoId, telefone, mensagem, apiFetch, token
 
 /* ---------------- arquivos protegidos pelo login ---------------- */
 /* O apiFetch lê JSON; PDF vem em binário, com o mesmo token. */
-async function buscarBinario({ apiUrl, token, caminho, method = "GET", body }) {
+export async function buscarBinario({ apiUrl, token, caminho, method = "GET", body }) {
   let resp;
   try {
     resp = await fetch(`${apiUrl}${caminho}`, {
@@ -192,7 +192,7 @@ async function abrirPdf(obterBlob) {
     throw e;
   }
 }
-async function salvarArquivo(obterBlob, nome) {
+export async function salvarArquivo(obterBlob, nome) {
   const url = URL.createObjectURL(await obterBlob());
   const a = document.createElement("a");
   a.href = url; a.download = nome; a.rel = "noopener";

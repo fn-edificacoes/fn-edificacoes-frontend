@@ -20,7 +20,7 @@ import { BotaoWhatsappLaudo, AbaEnvioLaudo } from "./laudo-whatsapp.jsx";
 import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos, useCustosOperacionais, useFolhaEmAberto } from "./controle-financeiro.jsx";
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
-import { useCobrancaMp, BlocoCobrancaMp, PagamentosDoCliente } from "./cobranca-mp.jsx";
+import { useCobrancaMp, BlocoCobrancaMp, BotaoComprovante, PagamentosDoCliente } from "./cobranca-mp.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
 import IndicadorVistorias from "./indicador-vistorias.jsx";
@@ -6459,6 +6459,11 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
   const devolver = cancelado ? saldo.recebido : saldo.aMais;
   const ehDevolucao = (x) => x.tipo === "devolver" || x.antes?.valor < 0;
   const veioDoMp = linhas.some((p) => p.valor > 0 && ["link", "conciliacao"].includes(p.origem));
+  /* Comprovante em PDF do que entrou pelo Mercado Pago: o da FN tem a tarifa, o do cliente não. Quem não vê a
+     tarifa (Documentação) tem um só. */
+  const comprovantes = ["gerencia", "atendimento"].includes(pagamentosEstado.perfil)
+    ? [["Comprovante da FN", false, "Com a tarifa e o que caiu na conta, para a prestação de contas"], ["Comprovante do cliente", true, "Sem a tarifa, para mandar ao cliente"]]
+    : pagamentosEstado.perfil === "documentacao" ? [["Comprovante", true]] : [];
 
   const gravar = async () => {
     const { tipo, dados, antes } = form;
@@ -6522,6 +6527,10 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
               ].filter(Boolean).join(" · ")}
               {!p.pagoEm && <span style={{ color: "#B26A00", fontWeight: 700 }}>{p.forma ? " · " : ""}sem data{podeAgir ? " — corrija para informar o dia" : ""}</span>}
             </span>
+            {!devolucao && p.mpPaymentId && comprovantes.map(([rotulo, doCliente, dica]) => (
+              <BotaoComprovante key={rotulo} apiUrl={API_URL} token={pagamentosEstado.token} notify={notify} rotulo={rotulo} dica={dica} doCliente={doCliente}
+                numero={p.mpPaymentId} nome={cliente.nome} pagoEm={p.pagoEm} valor={p.valor} />
+            ))}
             {podeAgir && (
               <span style={{ display: "inline-flex", gap: 6 }}>
                 {aMao && (
@@ -6840,7 +6849,7 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
   const [filtro, setFiltro] = useState("lancar"); // lancar | aberto | quitadas | todas | antecipar | antiga | amais | cancelados
   /* Pix e links (Mercado Pago) já gerados. Recarrega junto com a lista de clientes (a cada 20s
      no AppInterno), que é quando um pagamento confirmado pelo webhook aparece como "Pago". */
-  const mp = useCobrancaMp({ apiFetch, token, notify, ativo: podeAgir, gatilho: clientes,
+  const mp = useCobrancaMp({ apiFetch, apiUrl: API_URL, token, notify, ativo: podeAgir, gatilho: clientes,
     aoMudarCliente: (id, dados) => pagamentosEstado.aoMudar(id, dados) });
   const [busca, setBusca] = useState("");
   const agora = new Date();
@@ -10069,7 +10078,7 @@ function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, noti
   /* Pix e link do Mercado Pago, como no Setor de cobrança. O perfil Documentação lança o pagamento, mas não
      gera cobrança (é a regra do servidor). */
   const cobra = ["gerencia", "atendimento"].includes(perfil);
-  const mp = useCobrancaMp({ apiFetch, token, notify, ativo: cobra, gatilho: clientes,
+  const mp = useCobrancaMp({ apiFetch, apiUrl: API_URL, token, notify, ativo: cobra, gatilho: clientes,
     aoMudarCliente: (id, dados) => pagamentosEstado.aoMudar(id, dados) });
 
   /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
@@ -18295,7 +18304,7 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
               <details>
                 <summary style={{ cursor: "pointer", fontSize: 13, color: AZUL_MARINHO }}>Ver os {conferidos.length} pagamentos</summary>
                 <div style={{ marginTop: 8 }}>
-                  {tabela(["Data", "Valor", "Tarifa", "Líquido", "Forma", "Cadastro"], conferidos.map((p) => (
+                  {tabela(["Data", "Valor", "Tarifa", "Líquido", "Forma", "Cadastro", ""], conferidos.map((p) => (
                     <tr key={p.id}>
                       <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)}</td>
                       <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtReal(p.valor)}</td>
@@ -18303,6 +18312,9 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
                       <td style={{ ...td, whiteSpace: "nowrap", color: "#1B7F4B" }}>{fmtReal(p.liquido)}</td>
                       <td style={td}>{formaDoMercadoPago(p)}</td>
                       <td style={td}>{p.situacao === "marketplace" ? <span style={{ color: "#65758b" }}>Pedido do marketplace{p.pedidoPago ? "" : " (sem baixa no pedido)"}</span> : cadastro(p)}</td>
+                      <td style={td}>
+                        {p.situacao === "conferido" && <BotaoComprovante apiUrl={API_URL} token={token} notify={notify} numero={p.id} nome={p.clienteNome} pagoEm={p.aprovadoEm} valor={p.valor} />}
+                      </td>
                     </tr>
                   )))}
                 </div>
@@ -23584,7 +23596,7 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
 
         {cobrancas.length > 0 && (
           <Card icon={DollarSign} titulo="Pagamentos">
-            <PagamentosDoCliente cobrancas={cobrancas} recarregar={carregarCobrancas} notify={notify} />
+            <PagamentosDoCliente cobrancas={cobrancas} recarregar={carregarCobrancas} notify={notify} apiUrl={API_URL} token={session.token} nome={cliente?.nome} />
           </Card>
         )}
 

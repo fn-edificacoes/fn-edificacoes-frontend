@@ -10,8 +10,9 @@
    Quem diz que foi pago é sempre o servidor, pelo aviso do Mercado Pago. Aqui ninguém dá baixa: a tela só
    pergunta de novo enquanto alguém está olhando para ela. */
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, DollarSign, Link2, Loader2, QrCode, X } from "lucide-react";
+import { Check, Copy, DollarSign, Download, Link2, Loader2, QrCode, X } from "lucide-react";
 import { numeroWhatsapp, primeiroNome } from "./laudo-whatsapp.jsx";
+import { buscarBinario, salvarArquivo } from "./contratos.jsx";
 import { reais } from "./dinheiro.js";
 
 const AZUL_MEDIO = "#2C75B5";
@@ -59,11 +60,33 @@ async function copiarTexto(texto, notify, oQue) {
   catch { notify("Não foi possível copiar — selecione o texto e copie à mão."); return false; }
 }
 
+/* O comprovante em PDF do que entrou pelo Mercado Pago (src/comprovante-mp.js no backend), achado pelo número do
+   pagamento. Para a equipe são dois: o da FN, com a tarifa e o que caiu na conta, e o que vai para o cliente. Baixa
+   em vez de abrir: é um arquivo para guardar ou mandar, e só assim ele sai com o nome do cliente e a data. */
+export const buscarComprovante = ({ apiUrl, token, numero, doCliente }) =>
+  buscarBinario({ apiUrl, token, caminho: `/api/comprovantes-mp/${numero}${doCliente ? "?para=cliente" : ""}` });
+export const nomeDoComprovante = ({ nome, pagoEm, valor, doCliente }) =>
+  `Comprovante${doCliente ? "" : " da FN"} - ${String(nome || "cliente").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim()} - ${pagoEm ? dia(pagoEm).replace(/\//g, "-") : "sem data"} - ${reais(valor)}.pdf`;
+export function BotaoComprovante({ apiUrl, token, notify, numero, nome, pagoEm, valor, doCliente = false, rotulo = "Comprovante", dica, className = "btn-mini", style }) {
+  const [baixando, setBaixando] = useState(false);
+  const baixar = async () => {
+    setBaixando(true);
+    try { await salvarArquivo(() => buscarComprovante({ apiUrl, token, numero, doCliente }), nomeDoComprovante({ nome, pagoEm, valor, doCliente })); }
+    catch (e) { notify(e.message); }
+    finally { setBaixando(false); }
+  };
+  return (
+    <button className={className} title={dica} style={{ ...linha, ...leve, ...style }} onClick={baixar} disabled={baixando}>
+      {baixando ? <Loader2 size={12} className="spin" /> : <Download size={12} />} {rotulo}
+    </button>
+  );
+}
+
 /* ================= Equipe ================= */
 
 /* As cobranças de todos os cadastros e o que se faz com elas. A janela do QR Code mora aqui, e não na linha
    do cliente: quando o Pix cai a linha muda de lista, e a janela sumiria antes de alguém ler "Pago". */
-export function useCobrancaMp({ apiFetch, token, notify, ativo, gatilho, aoMudarCliente }) {
+export function useCobrancaMp({ apiFetch, apiUrl, token, notify, ativo, gatilho, aoMudarCliente }) {
   const [cobrancas, setCobrancas] = useState([]);
   const [aberta, setAberta] = useState(null); // { cobranca, cliente, restante }
 
@@ -105,7 +128,7 @@ export function useCobrancaMp({ apiFetch, token, notify, ativo, gatilho, aoMudar
   };
 
   const janela = aberta && (
-    <JanelaPix key={aberta.cobranca.id} {...aberta} ver={ver} aoMudar={atualizar} notify={notify} onFechar={() => setAberta(null)} />
+    <JanelaPix key={aberta.cobranca.id} {...aberta} ver={ver} aoMudar={atualizar} comprovante={{ apiUrl, token }} notify={notify} onFechar={() => setAberta(null)} />
   );
   return { porCliente, gerar, cancelar, notify, janela, mostrar: (cobranca, cliente, restante) => setAberta({ cobranca, cliente, restante }) };
 }
@@ -171,7 +194,7 @@ const fundo = { position: "fixed", inset: 0, background: "rgba(18,51,91,.45)", d
 
 /* O QR Code, o código e a situação, atualizada sozinha enquanto a janela está aberta: dá para mostrar a tela
    ao cliente no balcão e ver o "Pago" aparecer. */
-function JanelaPix({ cobranca, cliente, restante, ver, aoMudar, notify, onFechar }) {
+function JanelaPix({ cobranca, cliente, restante, ver, aoMudar, comprovante, notify, onFechar }) {
   const [b, setB] = useState(cobranca);
   const [falha, setFalha] = useState("");
   const situacao = useRef(cobranca.status);
@@ -218,6 +241,10 @@ function JanelaPix({ cobranca, cliente, restante, ver, aoMudar, notify, onFechar
             <div style={{ fontSize: 13 }}>{reais(b.valorPago ?? b.valor)}{b.pagoEm ? ` em ${dia(b.pagoEm)}, às ${hora(b.pagoEm)}` : ""}. O cadastro já foi atualizado.</div>
           </div>
         )}
+        {paga && b.mpPaymentId && (
+          <BotaoComprovante {...comprovante} notify={notify} numero={b.mpPaymentId} nome={cliente.nome} pagoEm={b.pagoEm} valor={b.valorPago ?? b.valor}
+            doCliente rotulo="Baixar o comprovante para o cliente" className="btn-solid" style={{ justifyContent: "center" }} />
+        )}
         {semValor && (
           <p style={{ background: "#FFF4E0", color: AMBAR, borderRadius: 10, padding: 12, margin: 0, fontSize: 13 }}>
             {b.vencida ? `Este Pix venceu em ${dia(b.expiraEm)}.` : "Este Pix não vale mais."} Feche e gere outro.
@@ -261,7 +288,7 @@ function JanelaPix({ cobranca, cliente, restante, ver, aoMudar, notify, onFechar
 /* recarregar(true) pede ao servidor que confira no Mercado Pago. O cliente copia o código, paga no
    aplicativo do banco e volta: é na volta que a tela pergunta, sem ele precisar atualizar a página. */
 const VEZES_QUE_PERGUNTA = 40; // de 20 em 20 s, uns 13 minutos; voltar à página recomeça
-export function PagamentosDoCliente({ cobrancas, recarregar, notify }) {
+export function PagamentosDoCliente({ cobrancas, recarregar, notify, apiUrl, token, nome }) {
   const esperando = cobrancas.some((b) => b.tipo === "pix" && b.status === "aberta" && !b.vencida);
   const vezes = useRef(0);
   useEffect(() => {
@@ -283,8 +310,13 @@ export function PagamentosDoCliente({ cobrancas, recarregar, notify }) {
               <div style={{ fontSize: 12.5, color: "#65758b" }}>{b.descricao}</div>
             </div>
             {b.status === "paga" ? (
-              <span style={{ background: "#E6F4EC", color: VERDE, borderRadius: 20, padding: "4px 12px", fontSize: 12.5, fontWeight: 700 }}>
-                ✓ Pago{b.pagoEm ? ` em ${dia(b.pagoEm)}` : ""}{b.valorEstornado > 0 ? ` · ${reais(b.valorEstornado)} devolvidos` : ""}
+              <span style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ background: "#E6F4EC", color: VERDE, borderRadius: 20, padding: "4px 12px", fontSize: 12.5, fontWeight: 700 }}>
+                  ✓ Pago{b.pagoEm ? ` em ${dia(b.pagoEm)}` : ""}{b.valorEstornado > 0 ? ` · ${reais(b.valorEstornado)} devolvidos` : ""}
+                </span>
+                {b.mpPaymentId && (
+                  <BotaoComprovante apiUrl={apiUrl} token={token} notify={notify} numero={b.mpPaymentId} nome={nome} pagoEm={b.pagoEm} valor={b.valorPago ?? b.valor} doCliente rotulo="Baixar comprovante" />
+                )}
               </span>
             ) : b.tipo === "pix" ? (
               b.vencida
