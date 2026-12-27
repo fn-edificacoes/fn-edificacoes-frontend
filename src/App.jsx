@@ -20,6 +20,7 @@ import { BotaoWhatsappLaudo, AbaEnvioLaudo } from "./laudo-whatsapp.jsx";
 import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos, useCustosOperacionais, useFolhaEmAberto } from "./controle-financeiro.jsx";
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
+import { useCobrancaMp, BlocoCobrancaMp, PagamentosDoCliente } from "./cobranca-mp.jsx";
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
 import IndicadorVistorias from "./indicador-vistorias.jsx";
@@ -933,7 +934,7 @@ const novoCadastroCliente = () => ({
 });
 
 /* A versão precisa ser a mesma do backend: é ela que diz a que texto a pessoa disse sim. */
-const VERSAO_POLITICA_PRIVACIDADE = "2026-12";
+const VERSAO_POLITICA_PRIVACIDADE = "2026-12.2";
 /* Anexo da ART/TRT múltipla (nov/2026), com aceite próprio no cadastro — igual no backend. Na "2026-12" cada
    cliente passou a receber só a própria cópia; quem aceitou a "2026-11" não é perguntado de novo. */
 const VERSAO_ANEXO_ART_MULTIPLA = "2026-12";
@@ -4909,7 +4910,7 @@ function AppInterno({ session, onLogout }) {
         )}
 
         {abaTop === "documentacao" && (
-          <AbaDocumentacao docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={docsCarregando} notify={notify} clientes={clientesAtivos} updCliente={updCliente} excluirCliente={delCliente} perfil={perfil}
+          <AbaDocumentacao token={token} docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={docsCarregando} notify={notify} clientes={clientesAtivos} updCliente={updCliente} excluirCliente={delCliente} perfil={perfil}
             documentosArt={documentosArt} enviarDocumentoArt={enviarDocumentoArt} excluirDocumentoArt={excluirDocumentoArt} precos={precos}
             clientesProntos={clientesJaCarregados.current} documentosArtProntos={documentosArtProntos} converterParaVistoria={converterParaVistoria} />
         )}
@@ -6505,7 +6506,7 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
     <div style={{ display: "grid", gap: 8 }}>
       {linhas.map((p) => {
         const devolucao = p.valor < 0;
-        const link = p.cobrancaId ? cobrancas.find((b) => b.id === p.cobrancaId) : null;
+        const cobranca = p.cobrancaId ? cobrancas.find((b) => b.id === p.cobrancaId) : null;
         const aMao = ["manual", "antigo", "devolucao"].includes(p.origem);
         const podeDesfazer = aMao || (p.origem === "conciliacao" && pagamentosEstado.perfil === "gerencia");
         if (form?.tipo === p.id) return <div key={p.id}>{formulario("Valor (R$)", devolucao ? "Data da devolução" : "Data do pagamento", "Salvar correção")}</div>;
@@ -6515,9 +6516,9 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
             <span style={{ flex: 1, minWidth: 180, color: "#4a5a70" }}>
               {[
                 p.pagoEm ? `em ${fmtData(diaLocalDe(p.pagoEm))}` : null,
-                p.origem === "link" && link?.formaPagamento ? FORMA_PAGAMENTO_MP[link.formaPagamento] || p.forma : p.forma,
+                p.origem === "link" && cobranca?.formaPagamento ? FORMA_PAGAMENTO_MP[cobranca.formaPagamento] || p.forma : p.forma,
                 p.conta && p.forma !== "Mercado Pago" ? rec.nomeDaConta(p.conta) : null,
-                ORIGEM_PAGAMENTO[p.origem],
+                p.origem === "link" && cobranca?.tipo === "pix" ? "pago pelo QR Code" : ORIGEM_PAGAMENTO[p.origem],
               ].filter(Boolean).join(" · ")}
               {!p.pagoEm && <span style={{ color: "#B26A00", fontWeight: 700 }}>{p.forma ? " · " : ""}sem data{podeAgir ? " — corrija para informar o dia" : ""}</span>}
             </span>
@@ -6599,7 +6600,7 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
 
 /* "compacto": sem o cabeçalho do cliente, para morar dentro de um card que já o mostra (o da
    Documentação ART/TRT). */
-function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, podeAgir, onSalvar, cobrancas = [], gerarLink, cancelarLink, compacto = false }) {
+function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, podeAgir, onSalvar, cobrancas = [], mp = null, compacto = false }) {
   const { notify } = onSalvar;
   const [perguntar, pergunta] = usePergunta();
   const lancado = cliente.valorCobrado != null;
@@ -6624,7 +6625,7 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
   const [pagamento, setPagamento] = useState("Pendente");
   const [dados, setDados] = useState(PAGAMENTO_NOVO);
   const [salvando, setSalvando] = useState(false);
-  /* O pagamento pelo link muda o cadastro por fora: o que estava sendo preenchido aqui perde o sentido. */
+  /* O pagamento pelo Mercado Pago muda o cadastro por fora: o que estava sendo preenchido aqui perde o sentido. */
   useEffect(() => { setPagamento("Pendente"); setDados(PAGAMENTO_NOVO()); }, [nadaEntrou]);
 
   /* O contrato é escrito noutra tela, e nada dizia que os dois valores não batiam. */
@@ -6671,7 +6672,7 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
   /* Data com ano fora de 2020–2100 é digitação pela metade (já apareceu 0001-01-01): mostrar
      "01/01/0001" parecia defeito do sistema. A mesma regra do servidor (dataDesejadaValida). */
   const dataValida = !cliente.dataDesejada || dataDesejadaValida(cliente.dataDesejada);
-  const linkAberto = cobrancas.find((b) => b.status === "aberta") || null;
+  const cobrancaAberta = cobrancas.find((b) => b.status === "aberta") || null;
 
   return (
     <div style={compacto ? { display: "grid", gap: 10 } : { border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: 12, display: "grid", gap: 10 }}>
@@ -6755,8 +6756,8 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
       )}
       {!nadaEntrou && <BlocoComprovanteRecebimento cliente={cliente} podeAgir={podeAgir} notify={notify} perguntar={perguntar} />}
 
-      {podeAgir && gerarLink && lancado && !cancelado && saldo.falta > 0 && (
-        <BlocoLinkPagamento cliente={cliente} saldo={saldo} cobranca={linkAberto} gerarLink={gerarLink} cancelarLink={cancelarLink} notify={notify} perguntar={perguntar} />
+      {podeAgir && mp && lancado && !cancelado && saldo.falta > 0 && (
+        <BlocoCobrancaMp cliente={cliente} saldo={saldo} cobranca={cobrancaAberta} mp={mp} perguntar={perguntar} />
       )}
 
       {cliente.cobrancaEm && (
@@ -6831,95 +6832,16 @@ function BlocoComprovanteRecebimento({ cliente, podeAgir, notify, perguntar }) {
   );
 }
 
-/* Link de pagamento (Pix ou cartão, pelo Mercado Pago) do que ainda falta. Quando o cliente paga, o
-   aviso do Mercado Pago registra o pagamento com a data e o valor dele — ninguém precisa voltar aqui
-   para dar baixa. O que já entrou pelo link aparece na lista de pagamentos, e não mais num selo daqui:
-   o selo continuava verde depois de alguém voltar o cadastro para "Pendente". */
+/* Como o Mercado Pago chama cada forma, na língua de quem lê. A cobrança em si (Pix e link) mora em
+   cobranca-mp.jsx; o que já entrou por ela aparece na lista de pagamentos. */
 const FORMA_PAGAMENTO_MP = { bank_transfer: "Pix", account_money: "saldo Mercado Pago", credit_card: "cartão de crédito", debit_card: "cartão de débito", ticket: "boleto" };
-function BlocoLinkPagamento({ cliente, saldo, cobranca, gerarLink, cancelarLink, notify, perguntar }) {
-  const [gerando, setGerando] = useState(false);
-  const gerar = async () => { setGerando(true); await gerarLink(cliente.id); setGerando(false); };
-  const telefone = String(cliente.telefone || "").replace(/\D/g, "");
-  const foneWhats = telefone.length >= 12 ? telefone : telefone.length >= 10 ? `55${telefone}` : "";
-  const primeiroNome = String(cliente.nome || "").trim().split(/\s+/)[0] || "";
-  const mensagem = cobranca ? `Olá${primeiroNome ? `, ${primeiroNome}` : ""}! Aqui é da FN Edificações. Segue o link para pagamento ${saldo.recebido > 0 ? "do restante " : ""}da ${String(cobranca.descricao || "vistoria").split(" — ")[0].toLowerCase()} (${fmtReal(cobranca.valor)}), por Pix ou cartão:\n${cobranca.link}\n\nAssim que o pagamento cair, ele aparece como pago no seu portal. Obrigado!` : "";
-  const copiar = async () => {
-    try { await navigator.clipboard.writeText(cobranca.link); notify("Link copiado ✓"); }
-    catch { notify("Não foi possível copiar — selecione o link e copie à mão."); }
-  };
-  const cancelar = async () => {
-    if (!(await perguntar({ titulo: "Cancelar este link?", mensagem: `${cliente.nome} não consegue mais pagar por ele. Você pode gerar outro quando quiser.`, confirmar: "Cancelar o link", cor: "#C62828" }))) return;
-    setGerando(true);
-    await cancelarLink(cobranca.id);
-    setGerando(false);
-  };
-  return (
-    <div style={{ background: "#F6F9FD", border: `1px dashed ${AZUL_MEDIO}`, borderRadius: 8, padding: "10px 12px", display: "grid", gap: 8 }}>
-      {!cobranca ? (
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, color: "#4a5a70", flex: 1, minWidth: 200 }}>
-            Mande um link de pagamento de <strong>{fmtReal(saldo.falta)}</strong> (Pix ou cartão). Quando o cliente pagar, o serviço fica <strong>Pago</strong> sozinho, com a data certa.
-          </span>
-          <button className="btn-solid" onClick={gerar} disabled={gerando}>
-            {gerando ? <Loader2 size={14} className="spin" /> : <DollarSign size={14} />} Gerar link de pagamento
-          </button>
-        </div>
-      ) : (
-        <>
-          <div style={{ fontSize: 12.5, color: AZUL_MARINHO }}>
-            <strong>Link de pagamento — {fmtReal(cobranca.valor)}</strong> · aguardando o cliente pagar
-          </div>
-          <input readOnly value={cobranca.link} onFocus={(e) => e.target.select()} style={{ ...inp, fontSize: 12, width: "100%" }} />
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="btn-mini" onClick={copiar}><Copy size={12} /> Copiar link</button>
-            {foneWhats && (
-              <a className="btn-mini" style={{ textDecoration: "none", background: "#1B7F4B" }} target="_blank" rel="noreferrer"
-                href={`https://wa.me/${foneWhats}?text=${encodeURIComponent(mensagem)}`}>Enviar no WhatsApp</a>
-            )}
-            <a className="btn-mini" style={{ textDecoration: "none", background: "#fff", color: AZUL_MEDIO, border: `1px solid ${AZUL_MEDIO}` }}
-              target="_blank" rel="noreferrer" href={cobranca.link}>Abrir</a>
-            {cancelarLink && (
-              <button className="btn-mini" style={{ background: "#fff", color: "#C62828", border: "1px solid #f3b9b9" }} onClick={cancelar} disabled={gerando}>
-                {gerando ? <Loader2 size={12} className="spin" /> : <X size={12} />} Cancelar link
-              </button>
-            )}
-          </div>
-          <div style={{ fontSize: 11.5, color: "#8593a8" }}>O link também aparece no portal do cliente, no botão "Pagar agora".</div>
-        </>
-      )}
-    </div>
-  );
-}
 
 function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = [], carregando, updCliente, usuarios = [], precos = [], notify, podeAgir = false, token }) {
   const [filtro, setFiltro] = useState("lancar"); // lancar | aberto | quitadas | todas | antecipar | antiga | amais | cancelados
-  /* Links de pagamento (Mercado Pago) já gerados. Recarrega junto com a lista de clientes (a cada 20s
+  /* Pix e links (Mercado Pago) já gerados. Recarrega junto com a lista de clientes (a cada 20s
      no AppInterno), que é quando um pagamento confirmado pelo webhook aparece como "Pago". */
-  const [cobrancas, setCobrancas] = useState([]);
-  const carregarCobrancas = async () => {
-    if (!podeAgir || !token) return;
-    try { const r = await apiFetch("/api/cobrancas", { token }); setCobrancas(r.cobrancas || []); } catch { /* sem link não é erro */ }
-  };
-  useEffect(() => { carregarCobrancas(); }, [clientes]);
-  const cobrancasPorCliente = useMemo(() => {
-    const mapa = {};
-    cobrancas.forEach((b) => { (mapa[b.clienteId] = mapa[b.clienteId] || []).push(b); });
-    return mapa;
-  }, [cobrancas]);
-  const gerarLink = async (clienteId) => {
-    try {
-      const r = await apiFetch("/api/cobrancas", { method: "POST", token, body: { clienteId } });
-      setCobrancas((atual) => [r.cobranca, ...atual.filter((b) => b.id !== r.cobranca.id)]);
-      return r.cobranca;
-    } catch (e) { notify(`Não foi possível gerar o link: ${e.message}`); return null; }
-  };
-  const cancelarLink = async (id) => {
-    try {
-      await apiFetch(`/api/cobrancas/${id}/cancelar`, { method: "POST", token });
-      setCobrancas((atual) => atual.map((b) => (b.id === id ? { ...b, status: "cancelada" } : b)));
-      notify("Link cancelado ✓");
-    } catch (e) { notify(`Não foi possível cancelar o link: ${e.message}`); }
-  };
+  const mp = useCobrancaMp({ apiFetch, token, notify, ativo: podeAgir, gatilho: clientes,
+    aoMudarCliente: (id, dados) => pagamentosEstado.aoMudar(id, dados) });
   const [busca, setBusca] = useState("");
   const agora = new Date();
 
@@ -7074,11 +6996,12 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
           {visiveis.map((c) => (
             <LinhaCobranca key={c.id} cliente={c} sugerido={sugestaoDe(c).valor} origemSugestao={sugestaoDe(c).origem}
               tecnico={nomeTecnico(c.vistoriadorId)} podeAgir={podeAgir}
-              onSalvar={{ salvar, notify }} cobrancas={cobrancasPorCliente[c.id] || SEM_COBRANCAS} gerarLink={gerarLink} cancelarLink={cancelarLink} />
+              onSalvar={{ salvar, notify }} cobrancas={mp.porCliente[c.id] || SEM_COBRANCAS} mp={mp} />
           ))}
         </div>
         {rodape}
       </Card>
+      {mp.janela}
     </div>
   );
 }
@@ -9976,7 +9899,7 @@ function DadosParaDocumentacao({ cliente, notify }) {
 /* sugestao: o valor da documentação que o Financeiro já conta enquanto ninguém lança
    (sugestaoDeCobranca — tabela do empreendimento, pelo nome normalizado). onSalvarCobranca:
    { salvar(id, patch), notify }, o mesmo contrato da LinhaCobranca do Setor de cobrança. */
-function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
+function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, mp = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
   const [enviandoTipo, setEnviandoTipo] = useState(null);
   const [convertendo, setConvertendo] = useState(false);
   const converter = async () => {
@@ -10101,7 +10024,8 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
           era o "-R$ 4.071" da linha "(sem empreendimento)" em Receitas (out/2026). */}
       <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${CINZA_BORDA}` }}>
         <LinhaCobranca compacto cliente={cliente} sugerido={sugestao.valor} origemSugestao={sugestao.origem}
-          podeAgir={!!onSalvarCobranca} onSalvar={onSalvarCobranca || { salvar: async () => {}, notify }} />
+          podeAgir={!!onSalvarCobranca} onSalvar={onSalvarCobranca || { salvar: async () => {}, notify }}
+          cobrancas={mp?.porCliente[cliente.id] || SEM_COBRANCAS} mp={mp} />
       </div>
 
       {!completo && (
@@ -10131,7 +10055,7 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
   );
 }
 
-function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
+function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
 
   /* Cobrança da ART/TRT pela mesma regra da vistoria: sugestão da ficha (tabela de documentação
      do empreendimento), e o lançamento grava valor, situação, data e forma no cadastro — é dali
@@ -10142,6 +10066,11 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
     if (ok) notify("Pagamento lançado ✓ — já entrou no Financeiro");
     return ok;
   };
+  /* Pix e link do Mercado Pago, como no Setor de cobrança. O perfil Documentação lança o pagamento, mas não
+     gera cobrança (é a regra do servidor). */
+  const cobra = ["gerencia", "atendimento"].includes(perfil);
+  const mp = useCobrancaMp({ apiFetch, token, notify, ativo: cobra, gatilho: clientes,
+    aoMudarCliente: (id, dados) => pagamentosEstado.aoMudar(id, dados) });
 
   /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
      Agendamento, porque não têm vistoria). É aqui que a equipe anexa os dois documentos. Deste
@@ -10243,7 +10172,7 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
                 <CardDocumentosArt key={p.cliente.id} cliente={p.cliente} pedido={p} documentos={p.documentos}
                   sugestao={sugestaoDeCobranca(p.cliente, docDoCliente(p.cliente, docs), precoPorChave)}
                   enviarDocumento={enviarDocumentoArt} excluirDocumento={excluirDocumentoArt}
-                  onSalvarCobranca={updCliente ? { salvar: salvarCobranca, notify } : null}
+                  onSalvarCobranca={updCliente ? { salvar: salvarCobranca, notify } : null} mp={cobra ? mp : null}
                   atualizarEmpreendimento={(id, empreendimento) => updCliente(id, { empreendimento })}
                   empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}
                   notify={notify}
@@ -10261,6 +10190,7 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
           este mesmo componente sem esse filtro. */}
       <TabelaRegistrosVistoriaDoc docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={carregando}
         notify={notify} clientes={clientes} somenteDocumentacao precos={precos} />
+      {mp.janela}
     </div>
   );
 }
@@ -21552,6 +21482,11 @@ function PaginaPrivacidade() {
               faz o orçamento chegar até você.
             </p>
             <p style={texto}>
+              Se você paga por Pix ou pelo link que a FN envia, quem processa o pagamento é o Mercado Pago. Vão para ele
+              o valor, a descrição do serviço e do imóvel e o seu e-mail; no Pix, também o seu nome e CPF, para o pagamento
+              chegar identificado. O cartão você digita na página do Mercado Pago: o número dele não passa pela FN.
+            </p>
+            <p style={texto}>
               Na vistoria com ART/TRT múltipla, seus dados ficam no mesmo documento dos de outros clientes, e o
               documento inteiro vai para a construtora. Os outros clientes recebem da FN uma cópia sem os seus dados — veja
               o anexo abaixo.
@@ -23275,13 +23210,13 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
      pagamento chega com ?pedido=<id> na URL — o pagamento aprovado costuma levar alguns
      segundos até o webhook do Mercado Pago confirmar aqui, então essa lista é recarregada
      algumas vezes sozinha logo depois de um retorno de pagamento. */
-  /* Links de pagamento que a equipe gerou para os serviços deste cliente (Setor de cobrança). */
+  /* Pix e links de pagamento que a equipe gerou para os serviços deste cliente (Setor de cobrança). */
   const [cobrancas, setCobrancas] = useState([]);
-  useEffect(() => {
-    apiFetch("/api/cobrancas/minhas", { token: session.token })
-      .then((r) => setCobrancas(r.cobrancas || []))
-      .catch(() => { /* sem cobrança não é erro para o cliente */ });
-  }, []);
+  const carregarCobrancas = async (conferir = false) => {
+    try { setCobrancas((await apiFetch(`/api/cobrancas/minhas${conferir ? "?conferir=1" : ""}`, { token: session.token })).cobrancas || []); }
+    catch { /* sem cobrança não é erro para o cliente */ }
+  };
+  useEffect(() => { carregarCobrancas(); }, []);
 
   const [pedidos, setPedidos] = useState([]);
   const [pedidosCarregando, setPedidosCarregando] = useState(true);
@@ -23649,26 +23584,7 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
 
         {cobrancas.length > 0 && (
           <Card icon={DollarSign} titulo="Pagamentos">
-            <div style={{ display: "grid", gap: 10 }}>
-              {cobrancas.map((b) => (
-                <div key={b.id} style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                  <div style={{ flex: 1, minWidth: 180 }}>
-                    <div style={{ fontWeight: 700, fontSize: 14 }}>{fmtReal(b.valor)}</div>
-                    <div style={{ fontSize: 12.5, color: "#65758b" }}>{b.descricao}</div>
-                  </div>
-                  {b.status === "paga" ? (
-                    <span style={{ background: "#E6F4EC", color: "#1B7F4B", borderRadius: 20, padding: "4px 12px", fontSize: 12.5, fontWeight: 700 }}>
-                      ✓ Pago{b.pagoEm ? ` em ${fmtData(diaLocalDe(b.pagoEm))}` : ""}{b.valorEstornado > 0 ? ` · ${fmtReal(b.valorEstornado)} devolvidos` : ""}
-                    </span>
-                  ) : (
-                    <a className="btn-solid" href={b.link} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
-                      <DollarSign size={15} /> Pagar agora (Pix ou cartão)
-                    </a>
-                  )}
-                </div>
-              ))}
-            </div>
-            <p style={{ fontSize: 12, color: "#8593a8", margin: "10px 0 0" }}>O pagamento é feito no ambiente seguro do Mercado Pago, em nome da FN Edificações.</p>
+            <PagamentosDoCliente cobrancas={cobrancas} recarregar={carregarCobrancas} notify={notify} />
           </Card>
         )}
 

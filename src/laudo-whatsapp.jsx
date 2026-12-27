@@ -23,7 +23,7 @@ export function numeroWhatsapp(telefone) {
   return "";
 }
 
-function primeiroNome(nome) {
+export function primeiroNome(nome) {
   const p = String(nome || "").trim().split(/\s+/)[0] || "";
   return p ? p.charAt(0).toUpperCase() + p.slice(1).toLowerCase() : "";
 }

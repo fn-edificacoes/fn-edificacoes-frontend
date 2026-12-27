@@ -113,6 +113,7 @@ src/fn-home-financeiro.jsx  FN Home: vendas, comissão da FN, repasses, mais ven
 src/clube-fn.jsx            FN Clube: ramos, vitrine com desconto, Casa Pronta e o aviso da Gerência
 src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me) e a aba "Envio de laudo" do Atendimento
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
+src/cobranca-mp.jsx         cobrança pelo Mercado Pago: Pix (QR Code, copia e cola) e link, na equipe e no portal
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/indicador-documentacao.jsx Documentação › TRTs de reforma: o que falta fazer, entregas por mês, tempo e a receber
 src/indicador-vistorias.jsx Gerência › Indicadores: vistorias por mês/semana/dia, por vistoriador e por empreendimento
@@ -533,10 +534,19 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
 - Despesa com `origem` foi lançada pelo sistema (técnico, ART, tarifa do Mercado Pago): o valor
   não se edita (`ModalDespesa` trava o campo; o servidor recusa).
 
-**Link de pagamento (Setor de cobrança):** `BlocoLinkPagamento`, dentro de `LinhaCobranca`, gera
-o link do Mercado Pago (`POST /api/cobrancas`, sempre no valor que falta), oferece copiar/WhatsApp e cancela
-(`POST /api/cobrancas/:id/cancelar`). O cliente paga pelo card "Pagamentos" do `PainelCliente`; a volta do Mercado Pago cai em `?cobranca=<id>`
-(`PaginaRetornoCobranca`, rota pública). Quem dá baixa é o webhook no backend — a tela só lê.
+**Cobrança pelo Mercado Pago: Pix e link** (`src/cobranca-mp.jsx`, dez/2026). `useCobrancaMp` é chamado uma vez por tela
+(Setor de cobrança e Documentação › TRTs de reforma) e desce por `mp` até o `BlocoCobrancaMp`, dentro de `LinhaCobranca`:
+"Gerar Pix" ou "Gerar link" (`POST /api/cobrancas` com `tipo`, sempre no valor que falta), WhatsApp e cancelar. Só
+Gerência e Atendimento. Um cadastro tem **uma** cobrança aberta por vez: gerar uma tira a outra do ar.
+
+- `JanelaPix` (QR Code, código, dois botões de WhatsApp) mora no hook, e não na linha: quando o Pix cai a linha muda de
+  lista, e a janela sumiria antes de alguém ler "Pago". Aberta, pergunta ao servidor a cada 12 s
+  (`GET /api/cobrancas/:id/detalhe`); já pago, a resposta traz o cadastro como ficou e a lista troca junto.
+- WhatsApp em duas mensagens de propósito: no celular se copia a mensagem inteira, então o código vai sozinho.
+- Portal: `PagamentosDoCliente`, no card "Pagamentos". O botão de copiar vem antes do QR Code (quem está no celular não
+  tem como apontar a câmera para a própria tela) e, na volta do banco, a tela confere sozinha (`?conferir=1`).
+- Link: a volta do Mercado Pago cai em `?cobranca=<id>` (`PaginaRetornoCobranca`, rota pública).
+- Quem dá baixa é sempre o servidor. A tela só lê.
 
 **Contas de recebimento e comprovante do Pix** (`src/recebimentos.js` no backend). A FN também recebe
 numa conta secundária sem integração; a conferência dela é o comprovante do Pix. Todo dinheiro de
