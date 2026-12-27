@@ -1338,7 +1338,12 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin, aoAbrirFolha })
   const deOutrosMeses = (dados.atrasadas || []).filter((a) => a.competencia !== mes);
   const somaFolha = (k) => (folha.dados?.pessoas || []).reduce((s, p) => s + p[k], 0);
   const folhaPaga = somaFolha("pago"), folhaAberta = somaFolha("aPagar");
-  const semComprovante = fin?.carregado ? pagas.filter((f) => anexosDe(f.pagamento.despesaId).length === 0).length : 0;
+  /* A folha conta junto, com a mesma regra da tela dela (pagamento sem despesa não tem onde anexar): sem isso o
+     quadro dizia 0 com pagamentos da folha sem comprovante. */
+  const semArquivo = (pg) => pg.despesaId && anexosDe(pg.despesaId).length === 0;
+  const fixasSemComprovante = fin?.carregado ? pagas.filter((f) => semArquivo(f.pagamento)).length : 0;
+  const folhaSemComprovante = fin?.carregado ? (folha.dados?.pessoas || []).flatMap((p) => p.pagamentos || []).filter(semArquivo).length : 0;
+  const semComprovante = fixasSemComprovante + folhaSemComprovante;
   const modelosLivres = MODELOS_FIXA.filter((m) => !cadastro.some((c) => c.nome.toLowerCase() === m.nome.toLowerCase()));
 
   return (
@@ -1372,7 +1377,8 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin, aoAbrirFolha })
           <Kpi rotulo="A pagar" valor={brl(totalAberto + folhaAberta)} cor={abertas.length || folhaAberta ? AMBAR : VERDE}
             apoio={[folha.erro ? "sem a folha" : folhaAberta ? `${brl(folhaAberta)} da folha` : "", variaveisAbertas ? `+ ${variaveisAbertas} com valor que varia` : `${abertas.length} ${abertas.length === 1 ? "conta" : "contas"} em aberto`].filter(Boolean).join(" · ")} />
           <Kpi rotulo="Vencidas" valor={vencidas.length} cor={vencidas.length ? VERMELHO : VERDE} apoio={vencidas.length ? brl(vencidas.reduce((s, f) => s + (f.valor || 0), 0)) : "nenhuma"} />
-          <Kpi rotulo="Sem comprovante" valor={semComprovante} cor={semComprovante ? VERMELHO : VERDE} apoio="pagas sem arquivo" />
+          <Kpi rotulo="Sem comprovante" valor={semComprovante} cor={semComprovante ? VERMELHO : VERDE}
+            apoio={folhaSemComprovante ? `${folhaSemComprovante} da folha — anexe em "Abrir a Folha"` : "pagas sem arquivo"} />
         </div>
 
         {carregado && cadastro.length === 0 && (
