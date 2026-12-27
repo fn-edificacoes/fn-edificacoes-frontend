@@ -431,10 +431,22 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   lançados à mão) — também é a pasta do ZIP do contador. O que a Folha ainda mostra **a pagar** no período soma
   às despesas (`useFolhaEmAberto`, um `GET /api/folha` por mês, só até o mês corrente); o pago já é despesa e
   não entra de novo. A exportação para a contabilidade continua só com despesa paga.
+- **O custo do técnico conta no mês da vistoria** (`despesasNoResultado` no App.jsx, `Fin.dataNoResultado`): em Indicadores
+  financeiros e Relatórios, o pagamento da Folha (vistoria, salário e extras) pesa no mês do trabalho (`despesa.folha.competencia`),
+  não no dia em que o dinheiro saiu. Antes, agosto pago em setembro dava margem de 100% em agosto e custo sem receita em
+  setembro. Com a base "recebido" os dois lados são caixa e vale o dia do pagamento. Nota, comprovante, lista e ZIP do contador
+  continuam pela data da despesa, e a tela explica a diferença. Pagamento digitado à mão em Despesas fica na data digitada.
+- **Rentabilidade** (`calcularRentabilidade`): o técnico entra vistoria a vistoria. Do pagamento da Folha, a parte das vistorias não
+  entra de novo e o resto (salário, extras) é custo da empresa, no rodapé (`Fin.partesDaFolha`). Vistoriador pago à mão, com
+  as vistorias marcadas na Folha como já pagas, também vai para o rodapé.
+- **Taxa da ART em Receitas** (`CardReceitaEstimada`): a de cada documentação é a despesa do cadastro, e não o valor de hoje ×
+  quantidade. Documentação pronta sem a despesa entra sem custo, e a tela diz quantas são.
 - **Situação Tributária mês a mês** (`PainelSituacaoTributaria`): faturamento por mês desde a data de abertura do
   CNPJ (o que veio antes fica numa linha à parte, fora do MEI), acumulado contra o limite repartido pelos meses
   de atividade, e a preparação para ME: receita e folha paga dos últimos 12 meses (ou desde a abertura), média
   × 12 contra o teto da ME e Fator R. Referências em `LIMITE_ME_PADRAO` e `FATOR_R_REFERENCIA` — só mostradas.
+  A tabela vai até o último mês do ano com valor (serviço pago que ainda vai acontecer conta no mês do serviço): parando no
+  mês atual, o acumulado não chegava ao total do ano. Ano anterior ao CNPJ não tem limite nem tabela, só o aviso.
 
 **Controle financeiro** (`src/controle-financeiro.jsx`, arquivo próprio como a Rede Nacional):
 - `AbaArtsVistoria` (módulo `arts`, Gerência, Documentação e Atendimento): ART múltipla de vistoria por

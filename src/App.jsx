@@ -14568,11 +14568,13 @@ function normalizarChaveEmpreendimento(s) {
 }
 
 /* Custos desta tela vêm do servidor (useCustosOperacionais → src/custos.js no backend), os
-   mesmos que viram despesa: técnico pela regra 100/80 (revistoria 80, Gerência não recebe),
-   ART da documentação por serviço concluído e ART múltipla de vistoria por ART emitida. Antes o
+   mesmos que viram despesa: técnico pela regra 100/80 (revistoria 80, Gerência não recebe) e ART
+   múltipla de vistoria por ART emitida. A taxa da ART da documentação vem de "despesas", cadastro
+   a cadastro: multiplicar o valor de hoje pela quantidade dava outro custo que não o lançado, em
+   ART antiga, em TRT importado com o valor do próprio documento e em pedido sem taxa. Antes o
    técnico saía de um "custo por empreendimento" e a ART de um número fixo aqui no front — e o
    lucro desta tela não batia com o resultado do Financeiro. */
-function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], periodo = PERIODO_TUDO, custos = null }) {
+function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], periodo = PERIODO_TUDO, custos = null, despesas = null }) {
   const [busca, setBusca] = useState("");
   const [ordem, setOrdem] = useState({ chave: "total", dir: "desc" });
   const [metricaGrafico, setMetricaGrafico] = useState("total");
@@ -14606,9 +14608,13 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
      nasce quando o técnico finaliza, e é também quando ele passa a ter o que receber —, e
      documentação pronta. O laudo de um cadastro continua se achando por cliente_id
      (docDoCliente), nunca por CPF: casando por CPF, quem comprou duas unidades contava duas vezes. */
-  const artValor = Number(custos?.config?.artValor ?? 68.17);
   const custoTecnicoPorCliente = {};
   (custos?.vistorias || []).forEach((v) => { if (v.clienteId) custoTecnicoPorCliente[v.clienteId] = v; });
+  const taxaDaArtPorCliente = {};
+  (despesas || []).forEach((d) => {
+    if (!d.clienteId || !(d.origem === "art_documentacao" || (d.categoria === "Tributos e Taxas" && d.subcategoria === "ART"))) return;
+    taxaDaArtPorCliente[d.clienteId] = (taxaDaArtPorCliente[d.clienteId] || 0) + Fin.valorEmpresarial(d);
+  });
 
   const SERVICOS = [
     { chave: "vistoria", rotulo: "Vistoria de entrega de chaves", campoPreco: "precoVistoria" },
@@ -14629,7 +14635,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     }
     return cruzamento[k];
   };
-  let vistoriasSemCustoDefinido = 0;
+  let vistoriasSemCustoDefinido = 0, documentacoesSemTaxa = 0;
   const registrar = (c, servico, f) => {
     const l = linhaDe(c.empreendimento?.trim() || "(sem empreendimento)", servico);
     l.qtd += 1;
@@ -14643,8 +14649,14 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
        "receita − recebido" não fecharia com "a receber". */
     if (ehHistorico(c)) l.antigaSemPagamento += Math.max(0, arred(f.valor - f.recebido));
     /* A ART da documentação custa quando é emitida (documentação pronta); paga antes disso,
-       a receita já entra e o custo vem depois. */
-    if (servico === "documentacao") { if (f.realizado) l.custo += artValor; return; }
+       a receita já entra e o custo vem depois. Pronta e sem taxa em Despesas entra sem custo, e a
+       tela diz quantas são. Na base antiga a taxa não foi anotada, e não há o que cobrar de ninguém. */
+    if (servico === "documentacao") {
+      const taxa = taxaDaArtPorCliente[c.id];
+      if (taxa != null) l.custo += taxa;
+      else if (f.realizado && !ehHistorico(c)) documentacoesSemTaxa += 1;
+      return;
+    }
     /* Vistoria: o custo é o que o técnico recebe por ela (regra 100/80). Feita pela Gerência
        não custa nada — o que caberia ao técnico fica em casa e aparece como lucro extra. */
     const t = custoTecnicoPorCliente[c.id];
@@ -14787,11 +14799,11 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
         na hora, sem esperar o laudo. É a mesma regra dos Indicadores e do Financeiro.
         Custos: técnico pela regra do dia ({fmtReal(custos?.config?.tecnicoPrimeiraDoDia ?? 100)} a 1ª vistoria,
         {" "}{fmtReal(custos?.config?.tecnicoDemaisDoDia ?? 80)} as seguintes, {fmtReal(custos?.config?.tecnicoRevistoria ?? 80)} a revistoria),
-        {" "}{fmtReal(artValor)} por ART da documentação e {fmtReal(artValor)} por ART múltipla de vistoria emitida no
+        {" "}a taxa da ART de cada documentação, pelo valor que está em Despesas, e a de cada ART múltipla de vistoria emitida no
         período (uma por grupo de até {custos?.config?.artCapacidade ?? 50} pessoas) — a coluna "Lucro" já desconta tudo isso.
         Vistoria feita pela própria Gerência não entra como custo: não há pagamento a fazer, e o valor que
         caberia ao técnico aparece como <strong>lucro extra</strong>.
-        {custos && !custos.carregado && <em> Carregando os custos…</em>}
+        {custos && (!custos.carregado || !despesas) && <em> Carregando os custos…</em>}
         Os valores vêm do <strong>Setor de cobrança</strong> (Agendamento → Cobrança) e, na ART/TRT, do card
         da Documentação, onde se lança o que foi cobrado e como ficou o pagamento; o ponto verde marca as
         linhas que já têm valor lançado. O que ainda não foi lançado entra pelo valor do registro da vistoria
@@ -14802,6 +14814,11 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
       {semData > 0 && (
         <p style={{ fontSize: 12.5, color: "#B26A00", margin: "0 0 14px" }}>
           {semData} cadastro(s) sem data de referência ficam fora deste recorte — visíveis só em "Todo o período".
+        </p>
+      )}
+      {despesas && documentacoesSemTaxa > 0 && (
+        <p style={{ fontSize: 12.5, color: "#B26A00", margin: "0 0 14px" }}>
+          {documentacoesSemTaxa} documentação(ões) pronta(s) sem a taxa da ART em Despesas: entram aqui sem custo.
         </p>
       )}
 
@@ -15007,7 +15024,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
   );
 }
 
-function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salvarPreco, empreendimentosRef = [], adicionarEmpreendimento, removerEmpreendimento, notify, usuarios = [], token }) {
+function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salvarPreco, empreendimentosRef = [], adicionarEmpreendimento, removerEmpreendimento, notify, usuarios = [], token, fin = null }) {
   const custos = useCustosOperacionais({ token, apiFetch });
   /* Mesmo recorte de período do resto da Gerência (ver FiltroPeriodo, na aba Indicadores): sem
      ele a receita, o custo e os pagamentos somavam a base inteira desde o primeiro cadastro, e
@@ -15035,7 +15052,8 @@ function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salva
         <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anos} />
       </Card>
 
-      <CardReceitaEstimada precos={precos} clientes={clientes} docs={docs} usuarios={usuarios} periodo={periodo} custos={custos} />
+      <CardReceitaEstimada precos={precos} clientes={clientes} docs={docs} usuarios={usuarios} periodo={periodo} custos={custos}
+        despesas={fin?.carregado ? fin.despesas : null} />
 
       <CardPrecoEmpreendimento precos={precos} carregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef} clientes={clientes}
         adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} />
@@ -15363,11 +15381,18 @@ function receitaDoPeriodo({ clientes = [], docs = [], precos = [], receitas = []
 
 /* Período padrão das telas do Financeiro: o mês corrente, que é como a FN fecha as contas. */
 const periodoMesAtual = () => ({ granularidade: "mes", ano: new Date().getFullYear(), indice: new Date().getMonth() });
-function anosDasDespesas(despesas = [], receitas = []) {
+/* Com os cadastros, entram também os anos dos serviços e dos pagamentos: nos Indicadores e nos
+   Relatórios, um ano que só tinha vistoria ficava fora do filtro, e ninguém conseguia abri-lo. */
+function anosDasDespesas(despesas = [], receitas = [], clientes = [], docs = []) {
   const s = new Set([new Date().getFullYear()]);
-  [...despesas, ...receitas].forEach((d) => { const p = partesDaData(d.data); if (p) s.add(p.ano); });
+  const somar = (iso) => { const p = partesDaData(iso); if (p) s.add(p.ano); };
+  [...despesas, ...receitas].forEach((d) => somar(d.data));
+  clientes.forEach((c) => { if (c.status !== "Cancelado") { somar(dataDeReferencia(c, docs)); somar(diaLocalDe(c.pagoEm)); } });
   return [...s].sort((a, b) => b - a);
 }
+/* As despesas que pesam no resultado de um período. Uma função só para Indicadores e Relatórios:
+   o total dos dois não pode sair de contas diferentes. Ver Fin.dataNoResultado. */
+const despesasNoResultado = (despesas, periodo, base) => despesas.filter((d) => Fin.contaNosIndicadores(d) && dentroDoPeriodo(Fin.dataNoResultado(d, base), periodo));
 /* "01/09/2026 a 30/09/2026" — o cabeçalho do relatório. */
 function intervaloDoPeriodo(periodo) {
   if (!periodo || periodo.granularidade === "tudo") return "Todo o período";
@@ -16225,8 +16250,12 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
    src/custos.js). O pagamento do vistoriador pela Folha é um lançamento por pessoa e mês, sem
    empreendimento — somado como despesa ele caía em "não vinculado" e os empreendimentos
    apareciam com custo zero e margem de 100%. Agora o custo vai com a vistoria, para o
-   empreendimento e o serviço dela, e a despesa da folha do vistoriador não entra de novo. */
-function calcularRentabilidade({ receita, despesasEmp, clientesPorId, custoTecnicoPorCliente = {} }) {
+   empreendimento e o serviço dela, e a parte das vistorias no pagamento da Folha não entra de novo.
+   Salário e extras do mesmo pagamento são custo da empresa: quem recebia os dois juntos tinha a
+   despesa inteira somada ao serviço Vistoria, com as vistorias já contadas uma a uma.
+   mesesPagosPorFora: meses ("AAAA-MM") com vistoria marcada na Folha como já paga, sem despesa. O
+   pagamento dela foi digitado à mão em Despesas, e somar os dois também contaria duas vezes. */
+function calcularRentabilidade({ receita, despesasEmp, clientesPorId, custoTecnicoPorCliente = {}, mesesPagosPorFora = new Set() }) {
   const servicoDaDespesa = (d) => {
     const c = d.clienteId ? clientesPorId[d.clienteId] : null;
     if (c) return c.servico || "Outro";
@@ -16254,12 +16283,21 @@ function calcularRentabilidade({ receita, despesasEmp, clientesPorId, custoTecni
     l.receita += receita.valorAvulsa(x); l.qtd += 1;
     if (x.empreendimento) linha(porEmp, normalizarChaveEmpreendimento(x.empreendimento), x.empreendimento.trim()).receita += receita.valorAvulsa(x);
   });
-  let naoVinculado = 0;
-  /* Pagamento de vistoriador (Folha): já está acima, vistoria a vistoria. */
-  const ehPagamentoDeVistoriador = (d) => (d.origem === "folha" || d.origem === "tecnico") && d.subcategoria === "Vistoriador";
+  let naoVinculado = 0, vistoriadorAMao = 0;
+  /* Digitado à mão, no mês da vistoria ou no seguinte. Ligado a um cadastro que não tem custo de
+     técnico, é o único registro desse custo, e fica. */
+  const pagaVistoriaJaContada = (d) => {
+    if (d.origem || d.categoria !== "Profissionais e Prestadores" || d.subcategoria !== "Vistoriador") return false;
+    if (d.clienteId) return Number(custoTecnicoPorCliente[d.clienteId]) > 0;
+    const mes = String(d.data || "").slice(0, 7);
+    return !!mes && (mesesPagosPorFora.has(mes) || mesesPagosPorFora.has(Fin.somarMeses(mes, -1)));
+  };
   despesasEmp.forEach((d) => {
-    if (ehPagamentoDeVistoriador(d)) return;
     const v = Fin.valorEmpresarial(d);
+    /* Pagamento da Folha: as vistorias já estão acima, uma a uma. */
+    const daFolha = Fin.partesDaFolha(d);
+    if (daFolha) { naoVinculado += daFolha.resto; return; }
+    if (pagaVistoriaJaContada(d)) { vistoriadorAMao += v; return; }
     const s = servicoDaDespesa(d);
     if (s) linha(porServico, s, s).custo += v; else naoVinculado += v;
     const emp = empreendimentoDaDespesa(d);
@@ -16271,7 +16309,7 @@ function calcularRentabilidade({ receita, despesasEmp, clientesPorId, custoTecni
   /* Por atendimento: só quem tem despesa ligada — é onde a conta "receita − custo" diz algo. */
   const custoPorCliente = {};
   despesasEmp.forEach((d) => {
-    if (d.clienteId && !ehPagamentoDeVistoriador(d)) custoPorCliente[d.clienteId] = (custoPorCliente[d.clienteId] || 0) + Fin.valorEmpresarial(d);
+    if (d.clienteId && !Fin.partesDaFolha(d) && !pagaVistoriaJaContada(d)) custoPorCliente[d.clienteId] = (custoPorCliente[d.clienteId] || 0) + Fin.valorEmpresarial(d);
   });
   receita.atendimentos.forEach((c) => {
     const t = ehTrabalhoDeVistoria(c) ? Number(custoTecnicoPorCliente[c.id]) || 0 : 0;
@@ -16283,7 +16321,7 @@ function calcularRentabilidade({ receita, despesasEmp, clientesPorId, custoTecni
     return { id, nome: c ? rotuloAtendimento(c) : "(cadastro excluído)", servico: c?.servico || "", ...Fin.resultado(rec, custo) };
   }).sort((a, b) => (b.margem ?? -999) - (a.margem ?? -999));
 
-  return { porServico: fechar(porServico), porEmpreendimento: fechar(porEmp), porAtendimento, naoVinculado };
+  return { porServico: fechar(porServico), porEmpreendimento: fechar(porEmp), porAtendimento, naoVinculado, vistoriadorAMao };
 }
 
 /* "quantidade": "vistorias" mostra quantas vistorias (e ART/TRT) formam a receita da linha e o
@@ -16363,12 +16401,12 @@ function TabelaRentabilidade({ linhas, rotulo, rodape, quantidade = null }) {
    No ano da abertura, o faturamento começa na data de abertura — o limite proporcional já
    conta só os meses de atividade, e somar o que veio antes compararia um ano inteiro de
    receita com um limite de poucos meses (a FN abriu o CNPJ em setembro, com a operação
-   rodando desde julho). */
+   rodando desde julho). Ano inteiro antes da abertura não tem faturamento de MEI nenhum. */
 function situacaoMeiDoAno({ config = {}, receitas = [], clientes, docs, precos, ano }) {
   const abertura = /^\d{4}-\d{2}-\d{2}$/.test(String(config.dataAbertura || "")) ? config.dataAbertura : "";
   const desde = abertura && Number(abertura.slice(0, 4)) === Number(ano) ? abertura : "";
   const base = config.baseFaturamento || "cobrado";
-  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas, periodo: { granularidade: "ano", ano, indice: 0 }, base, aPartirDe: desde });
+  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas, periodo: { granularidade: "ano", ano, indice: 0 }, base, aPartirDe: abertura });
   const limite = Fin.limiteEfetivo(config, ano);
   return {
     receita, limite, desde, abertura, base, regime: config.regime || "MEI",
@@ -16390,9 +16428,9 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
   const doCnpj = useMemo(
     () => receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo: PERIODO_TUDO, base, aPartirDe: abertura }).porMes,
     [clientes, docs, precos, fin.receitas, base, abertura]);
-  const antesDaAbertura = useMemo(() => (desde
+  const antesDaAbertura = useMemo(() => (abertura && Number(ano) <= Number(abertura.slice(0, 4))
     ? receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo: { granularidade: "ano", ano, indice: 0 }, base }).total - receita.total
-    : 0), [clientes, docs, precos, fin.receitas, base, desde, ano, receita.total]);
+    : 0), [clientes, docs, precos, fin.receitas, base, abertura, ano, receita.total]);
   /* Folha paga por mês, pela data do pagamento — é a base do Fator R ("montante pago"). Entra
      o que o relatório chama de Folha de pagamento: vistoriador, salário, extras, pró-labore e
      encargos. Da abertura em diante, como a receita. */
@@ -16405,23 +16443,31 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
 
   const mesAtual = Fin.hojeIso().slice(0, 7);
   const primeiroMes = desde ? desde.slice(0, 7) : `${ano}-01`;
-  const ultimoMes = `${ano}-12` < mesAtual ? `${ano}-12` : mesAtual;
+  /* O faturamento do ano já conta o serviço pago que ainda vai acontecer, no mês do serviço. A
+     tabela parava no mês atual, e o acumulado dela não chegava ao total do cartão de cima. Agora
+     vai até o último mês do ano com valor. A janela de 12 meses (Rumo à ME) para no mês atual. */
+  const mesDeHoje = `${ano}-12` < mesAtual ? `${ano}-12` : mesAtual;
+  const ultimoMes = Object.keys(doCnpj).reduce((fim, m) => (m.startsWith(`${ano}-`) && m > fim && doCnpj[m] ? m : fim), mesDeHoje);
   const mesesDeAtividade = 12 - (Number(primeiroMes.slice(5)) - 1);
+  const antesDoCnpj = !!abertura && Number(ano) < Number(abertura.slice(0, 4));
+  /* Ano em que o CNPJ não existia não tem limite nem percentual para acompanhar. */
+  const comLimite = ehMei && !antesDoCnpj;
   const linhas = [];
   let acumulado = 0;
-  for (let mes = primeiroMes, i = 1; mes <= ultimoMes; mes = Fin.somarMeses(mes, 1), i++) {
+  for (let mes = primeiroMes, i = 1; !antesDoCnpj && mes <= ultimoMes; mes = Fin.somarMeses(mes, 1), i++) {
     const faturamento = doCnpj[mes] || 0;
     acumulado += faturamento;
     /* O limite do ano repartido pelos meses de atividade: com limite proporcional, R$ 6.750 por mês. */
     linhas.push({ mes, faturamento, acumulado, limiteAteMes: (limite * i) / mesesDeAtividade, folha: folhaPorMes[mes] || 0 });
   }
 
-  /* Rumo à ME: os 12 meses que terminam no último mês da tabela, sem nada de antes da abertura.
+  /* Rumo à ME: os 12 meses que terminam no mês atual (ou em dezembro, em ano que já acabou), sem
+     nada de antes da abertura.
      Com menos de 12 meses de CNPJ, o Simples projeta a média mensal para 12 — por isso a média ×
      12 aparece ao lado do teto da ME. */
   const janela = [];
   for (let i = 11; i >= 0; i--) {
-    const mes = Fin.somarMeses(ultimoMes, -i);
+    const mes = Fin.somarMeses(mesDeHoje, -i);
     if (!abertura || mes >= abertura.slice(0, 7)) janela.push(mes);
   }
   const receita12 = janela.reduce((t, m) => t + (doCnpj[m] || 0), 0);
@@ -16438,9 +16484,9 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
         <CartaoIndicador titulo="Regime atual" valor={regime} />
         <CartaoIndicador titulo={`Faturamento em ${ano}`} valor={Fin.brl(receita.total)}
-          apoio={`${base === "recebido" ? "o que já foi recebido" : "serviços realizados (faturado)"}${desde ? ` desde a abertura (${Fin.dataBr(desde)})` : ""}`} />
-        {ehMei && <CartaoIndicador titulo="Limite anual configurado" valor={Fin.brl(limite)} apoio={config.limiteProporcional ? "proporcional ao 1º ano" : null} />}
-        {ehMei && <CartaoIndicador titulo="Percentual utilizado" valor={Fin.pct(s.pct)} cor={s.faixa.cor} />}
+          apoio={`${base === "recebido" ? "o que já foi recebido" : "serviços realizados (faturado)"}${desde ? ` desde a abertura (${Fin.dataBr(desde)})` : antesDoCnpj ? ` — o CNPJ só abriu em ${Fin.dataBr(abertura)}` : ""}`} />
+        {comLimite && <CartaoIndicador titulo="Limite anual configurado" valor={Fin.brl(limite)} apoio={config.limiteProporcional && desde ? "proporcional ao 1º ano" : null} />}
+        {comLimite && <CartaoIndicador titulo="Percentual utilizado" valor={Fin.pct(s.pct)} cor={s.faixa.cor} />}
       </div>
       {!abertura && (
         <div style={{ marginBottom: 12 }}>
@@ -16458,7 +16504,7 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
           </AvisoFin>
         </div>
       )}
-      {ehMei ? (
+      {comLimite ? (
         <>
           <div style={{ height: 16, borderRadius: 9, background: CINZA_CLARO, overflow: "hidden", position: "relative" }}
             role="progressbar" aria-valuenow={Math.round(s.pct)} aria-valuemin={0} aria-valuemax={100} aria-label="Percentual do limite do MEI utilizado">
@@ -16498,14 +16544,20 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
             </p>
           </div>
         </>
-      ) : (
+      ) : !ehMei && (
         <p style={{ fontSize: 13, color: "#4a5a70", margin: 0 }}>
           Com o regime {regime}, o acompanhamento de limite do MEI fica desligado. O mês a mês e a receita e a folha dos últimos 12 meses continuam abaixo.
         </p>
       )}
 
       <div style={{ fontSize: 13.5, fontWeight: 700, color: AZUL_MARINHO, margin: "18px 0 8px" }}>Mês a mês{desde ? ` desde a abertura (${Fin.dataBr(desde)})` : ""}</div>
-      {linhas.length === 0 ? <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>Nenhum mês de {ano} para mostrar ainda.</p> : (
+      {linhas.length === 0 ? (
+        <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>
+          {antesDoCnpj
+            ? <>Em {ano} o CNPJ ainda não existia (abriu em {Fin.dataBr(abertura)}). O que a operação faturou nesse ano, <strong>{Fin.brl(antesDaAbertura)}</strong>, fica fora do MEI.</>
+            : <>Nenhum mês de {ano} para mostrar ainda.</>}
+        </p>
+      ) : (
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: ehMei ? 560 : 420 }}>
             <thead><tr>
@@ -16525,7 +16577,8 @@ function PainelSituacaoTributaria({ fin, clientes, docs, precos, ano = new Date(
                 return (
                   <tr key={l.mes}>
                     <td style={{ ...td, textAlign: "left", fontWeight: 600, color: AZUL_MARINHO }}>
-                      {nomeMes(l.mes)}{l.mes === mesAtual && <span style={{ fontSize: 11, color: "#8593a8", fontWeight: 500 }}> (em andamento)</span>}
+                      {nomeMes(l.mes)}
+                      {l.mes >= mesAtual && <span style={{ fontSize: 11, color: "#8593a8", fontWeight: 500 }}> {l.mes === mesAtual ? "(em andamento)" : "(já pago, serviço marcado)"}</span>}
                     </td>
                     <td style={td}>{Fin.brl(l.faturamento)}</td>
                     <td style={{ ...td, fontWeight: 700, color: passou ? "#C62828" : AZUL_MARINHO }}>{Fin.brl(l.acumulado)}</td>
@@ -16576,13 +16629,20 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
   }, [custos.vistorias]);
   const [periodo, setPeriodo] = useState(periodoMesAtual);
   const clientesPorId = useMemo(() => indexarClientes(clientes), [clientes]);
-  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base: fin.config?.baseFaturamento || "cobrado" });
+  const anos = useMemo(() => anosDasDespesas(fin.despesas, fin.receitas, clientes, docs), [fin.despesas, fin.receitas, clientes, docs]);
+  const mesesPagosPorFora = useMemo(() => new Set((custos.vistorias || []).filter((v) => v.pago && !v.despesaId).map((v) => String(v.dia).slice(0, 7))), [custos.vistorias]);
+  const base = fin.config?.baseFaturamento || "cobrado";
+  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base });
   /* Os dois olhares lado a lado: o que foi feito (faturado) e o que entrou (caixa). É a
      diferença entre os dois que a Gerência precisa enxergar para cobrar. */
   const competencia = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base: "cobrado" });
   const caixa = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base: "recebido" });
+  /* O dinheiro conta no mês em que pesa no resultado: o pagamento da Folha vai para o mês do
+     trabalho, junto da receita que ele ajudou a fazer. Nota e comprovante continuam pela data da
+     despesa, como em Notas e Comprovantes. */
+  const empresariais = despesasNoResultado(fin.despesas, periodo, base);
   const doPeriodo = fin.despesas.filter((d) => dentroDoPeriodo(d.data, periodo));
-  const empresariais = doPeriodo.filter(Fin.contaNosIndicadores);
+  const comDocumento = doPeriodo.filter(Fin.contaNosIndicadores);
   /* A folha ainda a pagar no período entra nas despesas, como no relatório mensal — o total
      daqui e o de lá não podem sair de contas diferentes. */
   const folha = useFolhaEmAberto({ token, apiFetch, meses: mesesDoPeriodo(periodo, anosDasDespesas(fin.despesas, fin.receitas)), ativo: fin.ehGerencia !== false });
@@ -16592,18 +16652,21 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
      já chega sozinho, sem ninguém digitar. */
   const automaticas = Fin.somaEmpresarial(empresariais.filter((d) => d.origem));
   const saude = Fin.saudeDocumental(doPeriodo);
-  const completas = empresariais.filter((d) => Fin.statusDocumental(d).ok).length;
-  const semComprovante = empresariais.filter((d) => !(d.anexos?.length)).length;
-  const pctDe = (n) => (empresariais.length ? (n / empresariais.length) * 100 : null);
+  const completas = comDocumento.filter((d) => Fin.statusDocumental(d).ok).length;
+  const semComprovante = comDocumento.filter((d) => !(d.anexos?.length)).length;
+  const pctDe = (n) => (comDocumento.length ? (n / comDocumento.length) * 100 : null);
 
   /* Custo por vistoria: o que está ligado a vistoria/revistoria, dividido pelas vistorias do
      período. Ao lado, o custo total da empresa dividido pelo mesmo número — as duas leituras
-     respondem perguntas diferentes (quanto custa ir a campo × quanto custa a operação). */
-  const ligadasAVistoria = empresariais.filter((d) => {
+     respondem perguntas diferentes (quanto custa ir a campo × quanto custa a operação).
+     Do pagamento da Folha, só a parte das vistorias: o salário pago junto não é custo de campo. */
+  const custoVistorias = empresariais.reduce((s, d) => {
+    const daFolha = Fin.partesDaFolha(d);
+    if (daFolha) return s + daFolha.vistorias;
     const c = d.clienteId ? clientesPorId[d.clienteId] : null;
-    return c ? ehTrabalhoDeVistoria(c) : d.vinculoTipo === "Vistoria" || d.vinculoTipo === "Revistoria";
-  });
-  const custoVistorias = Fin.somaEmpresarial(ligadasAVistoria) + folha.vistorias;
+    const deVistoria = c ? ehTrabalhoDeVistoria(c) : d.vinculoTipo === "Vistoria" || d.vinculoTipo === "Revistoria";
+    return deVistoria ? s + Fin.valorEmpresarial(d) : s;
+  }, folha.vistorias);
   const mediaKm = Fin.custoMedioPorKm(empresariais.filter(Fin.ehDeslocamento));
   const custoDesl = empresariais.filter((d) => d.categoria === "Deslocamento")
     .reduce((s, d) => s + (Fin.ehDeslocamento(d) ? Fin.calculoDeslocamento(d, mediaKm).custoTotal : Fin.valorEmpresarial(d)), 0);
@@ -16615,20 +16678,28 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
   const maiorCat = porCategoria[0]?.valor || 1;
   /* Viagem registrada só pela quilometragem tem valor zero — não é "despesa grande". */
   const maiores = empresariais.filter((d) => Fin.valorEmpresarial(d) > 0).sort((a, b) => Fin.valorEmpresarial(b) - Fin.valorEmpresarial(a)).slice(0, 10);
-  const rent = calcularRentabilidade({ receita, despesasEmp: empresariais, clientesPorId, custoTecnicoPorCliente });
+  const rent = calcularRentabilidade({ receita, despesasEmp: empresariais, clientesPorId, custoTecnicoPorCliente, mesesPagosPorFora });
+  /* Salário e extras ainda a pagar estão no total de despesas: sem eles aqui, a tabela mais o
+     rodapé não fechariam com o total. */
+  const foraDosServicos = rent.naoVinculado + folha.salarios + folha.extras;
+  const rodapeServicos = [
+    foraDosServicos > 0 ? `${Fin.brl(foraDosServicos)} em despesas não estão ligadas a serviço nenhum (custo geral da empresa, como salário) e ficam fora desta tabela.` : "",
+    rent.vistoriadorAMao > 0 ? `${Fin.brl(rent.vistoriadorAMao)} de pagamento de vistoriador digitado à mão também ficam fora: o custo do técnico já está em cada vistoria.` : "",
+  ].filter(Boolean).join(" ") || null;
   const CORES_CAT = ["#2C75B5", "#12335B", "#0F7259", "#B85E10", "#6E36BE", "#C01F52"];
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Indicadores financeiros</h2>
       <Card icon={CalendarDays} titulo="Período">
-        <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anosDasDespesas(fin.despesas, fin.receitas)} />
+        <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anos} />
         <p style={{ fontSize: 12, color: "#65758b", margin: "10px 0 0" }}>
           Faturado: serviços <strong>realizados ou já pagos</strong> no período (vistoria feita, documentação pronta, ou pagamento confirmado pelo Atendimento), pela data do serviço.
           Recebido: o que <strong>entrou</strong> no período, pela data do pagamento — é o número que bate com o extrato.
-          A receita do resultado usa {fin.config?.baseFaturamento === "recebido" ? "o recebido" : "o faturado"} (Configurações Fiscais){receita.deAvulsas ? ", mais as outras receitas lançadas" : ""}.
+          A receita do resultado usa {base === "recebido" ? "o recebido" : "o faturado"} (Configurações Fiscais){receita.deAvulsas ? ", mais as outras receitas lançadas" : ""}.
           Despesas: só a parte empresarial — pessoais e rejeitadas ficam fora —, mais a folha de pagamento que ainda está a pagar no período
           {folha.carregado ? (folha.erro ? " (não carregou agora: o total tem só a folha já paga)" : folha.total > 0 ? ` (${Fin.brl(folha.total)})` : " (nada em aberto)") : " (calculando…)"}.
+          {base !== "recebido" && <> A folha já paga conta no <strong>mês do trabalho</strong>, mesmo quando o dinheiro saiu no mês seguinte; na aba Despesas ela aparece no dia do pagamento.</>}
         </p>
       </Card>
       <AlertasFinanceiro despesas={doPeriodo} ehGerencia={fin.ehGerencia} />
@@ -16709,7 +16780,7 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
                     <span style={{ color: AZUL_MARINHO, fontWeight: 600 }}>{d.descricao || d.subcategoria}</span>
                     <strong style={{ whiteSpace: "nowrap" }}>{Fin.brl(Fin.valorEmpresarial(d))}</strong>
                   </div>
-                  <div style={{ fontSize: 11.5, color: "#65758b" }}>{Fin.dataBr(d.data)} · {d.categoria}{d.fornecedor ? ` · ${d.fornecedor}` : ""}</div>
+                  <div style={{ fontSize: 11.5, color: "#65758b" }}>{d.folha ? "pago em " : ""}{Fin.dataBr(d.data)} · {d.categoria}{d.fornecedor ? ` · ${d.fornecedor}` : ""}</div>
                 </li>
               ))}
             </ol>
@@ -16719,7 +16790,7 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
 
       <Card icon={TrendingUp} titulo="Rentabilidade por serviço">
         <TabelaRentabilidade linhas={rent.porServico} rotulo="Serviço" quantidade="qtd"
-          rodape={rent.naoVinculado ? `${Fin.brl(rent.naoVinculado)} em despesas não estão ligadas a serviço nenhum (custo geral da empresa) e ficam fora desta tabela.` : null} />
+          rodape={rodapeServicos} />
       </Card>
 
       <Card icon={Building2} titulo="Comparação entre empreendimentos">
@@ -16784,25 +16855,29 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
   const [incluirPessoais, setIncluirPessoais] = useState(false);
   const [zipando, setZipando] = useState(null); // { feito, total }
   const clientesPorId = useMemo(() => indexarClientes(clientes), [clientes]);
-  const anos = anosDasDespesas(fin.despesas, fin.receitas);
+  const anos = useMemo(() => anosDasDespesas(fin.despesas, fin.receitas, clientes, docs), [fin.despesas, fin.receitas, clientes, docs]);
+  const base = fin.config?.baseFaturamento || "cobrado";
   /* Folha de pagamento nas despesas: o que já foi pago é despesa (lançada pela Folha) e já está
      na lista; o que a Folha ainda mostra a pagar no período entra por cima. Deixar de fora faria
      o resultado do mês melhorar sozinho sempre que o pagamento atrasasse — a mesma razão de a
      despesa "Aguardando conferência" contar. */
-  const folha = useFolhaEmAberto({ token, apiFetch, meses: mesesDoPeriodo(periodo, anos), ativo: fin.ehGerencia !== false });
-  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base: fin.config?.baseFaturamento || "cobrado" });
+  const folha = useFolhaEmAberto({ token, apiFetch, meses: mesesDoPeriodo(periodo, anosDasDespesas(fin.despesas, fin.receitas)), ativo: fin.ehGerencia !== false });
+  const receita = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base });
+  /* O resultado conta a folha no mês do trabalho (ver despesasNoResultado). A lista do contador é
+     outra coisa: vai pela data de cada despesa, que é a do comprovante. */
+  const noResultado = despesasNoResultado(fin.despesas, periodo, base);
   const doPeriodo = fin.despesas.filter((d) => dentroDoPeriodo(d.data, periodo) && d.statusAprovacao !== "Rejeitada");
   const empresariais = doPeriodo.filter(Fin.contaNosIndicadores);
-  const r = Fin.resultado(receita.total, Fin.somaEmpresarial(empresariais) + folha.total);
+  const r = Fin.resultado(receita.total, Fin.somaEmpresarial(noResultado) + folha.total);
   const porGrupo = Fin.GRUPOS_RELATORIO.map((g) => {
-    const pago = Fin.somaEmpresarial(empresariais.filter((d) => Fin.grupoDoRelatorio(d) === g));
+    const pago = Fin.somaEmpresarial(noResultado.filter((d) => Fin.grupoDoRelatorio(d) === g));
     const aPagar = g === "Folha de pagamento" ? folha.total : 0;
     return { grupo: g, valor: pago + aPagar, aPagar };
   });
   const valorDoGrupo = (g) => Fin.brl(g.valor) + (g.aPagar > 0 ? ` (${Fin.brl(g.aPagar)} a pagar)` : "");
   const notaFolha = folha.erro
     ? `Não foi possível carregar a folha a pagar (${folha.erro}) — o total de despesas tem só a folha já paga.`
-    : `Folha de pagamento: o que já foi pago (despesas da Folha e vistoriador, salário, pró-labore e encargos lançados à mão)${folha.total > 0 ? ` mais ${Fin.brl(folha.total)} que a Folha ainda mostra a pagar no período` : ""}.`;
+    : `Folha de pagamento: o que já foi pago (despesas da Folha e vistoriador, salário, pró-labore e encargos lançados à mão)${folha.total > 0 ? ` mais ${Fin.brl(folha.total)} que a Folha ainda mostra a pagar no período` : ""}.${base !== "recebido" ? " O pagamento da Folha conta no mês do trabalho, mesmo quando saiu depois." : ""}`;
   /* Folha em aberto em mês que já acabou costuma ser mês pago fora do sistema, ainda não
      registrado na Folha — o relatório avisa em vez de deixar parecer dívida. */
   const mesesFechadosEmAberto = folha.porMes.filter((x) => x.competencia < Fin.hojeIso().slice(0, 7));
@@ -16822,16 +16897,17 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
     </table>
     <h2>Despesas</h2>
     <table>${porGrupo.map((g) => `<tr><td>${esc(g.grupo)}</td><td class="n">${esc(valorDoGrupo(g))}</td></tr>`).join("")}</table>
-    <p class="rodape">Despesas pela parte empresarial (sem as de uso pessoal e as rejeitadas). ${esc(notaFolha)} Receita pela data do serviço${fin.config?.baseFaturamento === "recebido" ? ", só o que foi recebido" : ""}.</p>`);
+    <p class="rodape">Despesas pela parte empresarial (sem as de uso pessoal e as rejeitadas). ${esc(notaFolha)} ${base === "recebido" ? "Receita pela data do pagamento: só o que entrou no período" : "Receita pela data do serviço"}.</p>`);
 
   const imprimirContador = () => imprimirDocumento("Despesas para a contabilidade", `
     <h1>Despesas — FN Edificações</h1><div>Período: ${esc(intervalo)}${fin.config?.cnpj ? ` · CNPJ ${esc(Fin.formatarCpfCnpj(fin.config.cnpj))}` : ""}</div>
-    <table style="margin-top:14px"><thead><tr>${["Data", "Descrição", "Fornecedor", "CPF/CNPJ", "Categoria", "Valor", "Pagamento", "NF", "CNPJ FN", "Cliente", "Empreendimento", "Serviço", "Obs."].map((t) => `<th>${t}</th>`).join("")}</tr></thead>
+    <table style="margin-top:14px"><thead><tr>${["Data", "Descrição", "Fornecedor", "CPF/CNPJ", "Categoria", "Valor", "Valor empresarial", "Finalidade", "Pagamento", "NF", "CNPJ FN", "Cliente", "Empreendimento", "Serviço", "Obs."].map((t) => `<th>${t}</th>`).join("")}</tr></thead>
     <tbody>${paraContador.map((d) => `<tr><td>${Fin.dataBr(d.data)}</td><td>${esc(d.descricao)}</td><td>${esc(d.fornecedor)}</td><td>${esc(Fin.formatarCpfCnpj(d.fornecedorDocumento))}</td>
-      <td>${esc(d.categoria)}${d.subcategoria ? ` / ${esc(d.subcategoria)}` : ""}</td><td class="n">${Fin.brl(d.valor)}${d.finalidade === "parcial" ? ` (${d.percentualEmpresarial ?? 50}% emp.)` : ""}</td>
+      <td>${esc(d.categoria)}${d.subcategoria ? ` / ${esc(d.subcategoria)}` : ""}</td><td class="n">${Fin.brl(d.valor)}</td><td class="n">${Fin.brl(Fin.valorEmpresarial(d))}</td><td>${esc(Fin.rotuloFinalidade(d))}</td>
       <td>${esc(d.formaPagamento)}</td><td>${esc(d.numeroNf)}</td><td>${d.nfCnpjFn === true ? "Sim" : d.nfCnpjFn === false ? "Não" : ""}</td>
       <td>${esc(d.clienteNome)}</td><td>${esc(d.empreendimento)}</td><td>${esc([d.vinculoTipo, d.servicoRelacionado].filter(Boolean).join(" — "))}</td><td>${esc(d.observacoes)}</td></tr>`).join("")}
-    <tr><th colspan="5">Total</th><th class="n">${Fin.brl(paraContador.reduce((s, d) => s + (Number(d.valor) || 0), 0))}</th><th colspan="7"></th></tr></tbody></table>`);
+    <tr><th colspan="6">Total da empresa</th><th class="n">${Fin.brl(Fin.somaEmpresarial(paraContador))}</th><th colspan="8"></th></tr></tbody></table>
+    <p class="rodape">O total soma só a parte da empresa: despesa de uso misto entra pelo percentual, e a de uso pessoal não entra.</p>`);
 
   /* Um comprovante por vez: são poucas dezenas por mês, e em paralelo o Drive devolve erro de
      cota. Se um falhar, o ZIP sai com os outros e a tela diz quantos ficaram de fora. */
@@ -16858,7 +16934,7 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
     <div style={{ display: "grid", gap: 16 }}>
       <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Relatórios</h2>
       <Card icon={CalendarDays} titulo="Período">
-        <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anosDasDespesas(fin.despesas, fin.receitas)} />
+        <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anos} />
       </Card>
 
       <Card icon={FileBarChart} titulo="Relatório mensal">
@@ -16883,8 +16959,10 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
 
       <Card icon={FileSpreadsheet} titulo="Exportar para Contabilidade">
         <p style={{ fontSize: 13, color: "#4a5a70", margin: "0 0 10px" }}>
-          {paraContador.length} despesa(s) no período, sem as rejeitadas. Colunas: data, descrição, fornecedor, CPF/CNPJ,
-          categoria, valor, forma de pagamento, número da NF, CNPJ da FN na nota, cliente, empreendimento, serviço e observação.
+          {paraContador.length} despesa(s) no período, sem as rejeitadas{paraContador.length > 0 && <>: <strong>{Fin.brl(Fin.somaEmpresarial(paraContador))}</strong> da empresa</>}.
+          Colunas: data, descrição, fornecedor, CPF/CNPJ, categoria, valor, valor empresarial, finalidade, forma de pagamento, número da NF,
+          CNPJ da FN na nota, cliente, empreendimento, serviço e observação.
+          {base !== "recebido" && " Aqui cada despesa sai na data dela, a do comprovante; por isso o total pode ser diferente do relatório mensal, que conta a folha no mês do trabalho."}
         </p>
         <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 12 }}>
           <input type="checkbox" checked={incluirPessoais} onChange={(e) => setIncluirPessoais(e.target.checked)} />
@@ -19348,7 +19426,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
     return (
       <div style={{ display: "grid", gap: 16 }}>
         <AbaGerenciaFinanceiro docs={docs} clientes={clientes} precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef}
-          adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} usuarios={usuarios} token={token} />
+          adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} usuarios={usuarios} token={token} fin={fin} />
         {fin && <CardOutrasReceitas fin={fin} notify={notify} />}
       </div>
     );

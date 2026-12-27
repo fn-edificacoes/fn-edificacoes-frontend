@@ -82,6 +82,28 @@ export function valorEmpresarial(d) {
 }
 export const somaEmpresarial = (lista) => lista.reduce((s, d) => s + valorEmpresarial(d), 0);
 
+/* ---------- Em que mês a despesa pesa no resultado ----------
+   O vistoriador trabalha num mês e às vezes só recebe no seguinte. Contar o pagamento no dia em
+   que o dinheiro saiu deixava a receita de agosto em agosto e o custo dela em setembro: agosto
+   parecia ter margem de 100%, e setembro, custo sem receita. O pagamento da Folha (vistoria,
+   salário e extras) conta no mês do trabalho, o mesmo em que a Folha o mostra em aberto antes de
+   pagar. As outras despesas continuam na data delas.
+   Só vale quando a receita também é a do serviço. Com a base "recebido" os dois lados são caixa, e
+   a despesa fica no dia em que o dinheiro saiu. */
+export const dataNoResultado = (d, base = "cobrado") => (base !== "recebido" && d?.folha?.competencia ? `${d.folha.competencia}-01` : d?.data);
+
+/* Um pagamento da Folha pode juntar vistorias, salário e extras numa despesa só. Devolve quanto é
+   de vistoria e quanto é o resto, ou null para despesa que não veio da Folha. Sem o detalhe do
+   servidor, vale o nome que a despesa recebeu. */
+export function partesDaFolha(d) {
+  if (d?.origem !== "folha" && d?.origem !== "tecnico") return null;
+  const total = valorEmpresarial(d);
+  if (!d.folha) return d.origem === "tecnico" || d.subcategoria === "Vistoriador" ? { vistorias: total, resto: 0 } : { vistorias: 0, resto: total };
+  const cheio = d.folha.vistorias + d.folha.salario + d.folha.extras;
+  const vistorias = cheio > 0 ? Math.round((total * d.folha.vistorias * 100) / cheio) / 100 : 0;
+  return { vistorias, resto: Math.round((total - vistorias) * 100) / 100 };
+}
+
 /* ---------- Situação documental de uma despesa ----------
    A ordem é a da gravidade para o contador: sem comprovante nenhum não há o que lançar; sem
    nota há recibo mas não há documento fiscal; nota sem o CNPJ da FN existe mas não é dedutível
@@ -298,6 +320,8 @@ export const noAno = (iso, ano) => String(iso || "").startsWith(`${ano}-`);
    Tudo gerado no navegador, sem biblioteca: o sistema não tem dependência de planilha e o
    formato é pequeno o bastante para escrever à mão. CSV com ";" e BOM, porque é o que o Excel
    em português abre sem embaralhar acento e coluna. */
+/* "Uso parcial (60%)": na planilha e no PDF, a mesma frase. */
+export const rotuloFinalidade = (d) => (FINALIDADES.find((f) => f.valor === d.finalidade)?.rotulo || "") + (d.finalidade === "parcial" ? ` (${d.percentualEmpresarial ?? 50}%)` : "");
 export const COLUNAS_CONTADOR = [
   ["Data", (d) => dataBr(d.data)],
   ["Descrição", (d) => d.descricao],
@@ -307,7 +331,7 @@ export const COLUNAS_CONTADOR = [
   ["Subcategoria", (d) => d.subcategoria],
   ["Valor", (d) => Number(d.valor) || 0],
   ["Valor empresarial", (d) => Math.round(valorEmpresarial(d) * 100) / 100],
-  ["Finalidade", (d) => (FINALIDADES.find((f) => f.valor === d.finalidade)?.rotulo || "") + (d.finalidade === "parcial" ? ` (${d.percentualEmpresarial ?? 50}%)` : "")],
+  ["Finalidade", rotuloFinalidade],
   ["Forma de pagamento", (d) => d.formaPagamento],
   ["Situação", (d) => d.situacaoPagamento],
   ["Número da NF", (d) => d.numeroNf],
