@@ -114,6 +114,7 @@ src/clube-fn.jsx            FN Clube: ramos, vitrine com desconto, Casa Pronta e
 src/laudo-whatsapp.jsx      laudo aprovado pelo WhatsApp do cliente (link wa.me) e a aba "Envio de laudo" do Atendimento
 src/links-publicos.js       endereços que vão para o cliente: Área do Cliente e FN_HOME_URL
 src/cobranca-mp.jsx         cobrança pelo Mercado Pago: Pix (QR Code, copia e cola) e link, na equipe e no portal
+src/prestacao-contas.jsx    Financeiro › Prestação de contas: gráficos, PDF, planilha e comprovantes do mês | prestacao-contas-regras.js (puro)
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/indicador-documentacao.jsx Documentação › TRTs de reforma: o que falta fazer, entregas por mês, tempo e a receber
 src/indicador-vistorias.jsx Gerência › Indicadores: vistorias por mês/semana/dia, por vistoriador e por empreendimento
@@ -519,6 +520,12 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   regra não se repete no front.
 - Financeiro › **Conferência de pagamentos** (`AbaConferenciaPagamentos`, no App.jsx): "Pago" só no
   registro, pago sem data, pagou a mais ou pagou e cancelou, realizado sem valor lançado e o que está a receber.
+- Financeiro › **Prestação de contas** (`src/prestacao-contas.jsx`, item `fin-prestacao`, dez/2026): o que entrou por dia, por
+  mês (12 meses) e por forma, as tarifas do Mercado Pago, e os arquivos do mês (PDF, planilha e um .zip com os dois e
+  todos os comprovantes). **Tudo sai de uma lista só**, `linhasDeRecebimento` (App.jsx), feita do `receitaDoPeriodo` "pelo
+  recebido": um total calculado à parte é o que fazia uma tela não bater com a outra. A planilha e o ZIP da Conciliação
+  são os mesmos. "Pelo Mercado Pago" na forma separa o Pix que paga tarifa do que caiu em outra conta. O gráfico
+  (`Colunas`) é desenhado na largura da tela: com `viewBox` fixo as letras sumiam no celular.
 - Financeiro › **Conciliação Mercado Pago** (`AbaConciliacaoMercadoPago`, item `fin-conciliacao`, no
   App.jsx): por mês, o extrato da conta do Mercado Pago (`GET /api/financeiro/conciliacao`) contra os
   cadastros. Primeiro o que pede ação: **entrou sem link** (Pix na chave — o Mercado Pago **não manda

@@ -21,6 +21,8 @@ import { AbaArtsVistoria, AbaFolhaPagamento, AbaDespesasFixas, CardValoresCustos
 import AbaContratos, { MeusContratos, SecaoContratosCliente } from "./contratos.jsx";
 import AbaConstrutoras, { MeusDocumentosTecnico, AvisoDocumentosTecnico, MinhasArts, AvisoAnexoArtMultipla } from "./documentacao-construtora.jsx";
 import { useCobrancaMp, BlocoCobrancaMp, BotaoComprovante, PagamentosDoCliente } from "./cobranca-mp.jsx";
+import { PrestacaoContas, comprovantesDoMes, nomeDaPlanilha, planilhaDeRecebimentos } from "./prestacao-contas.jsx";
+import { formaDoRecebimento } from "./prestacao-contas-regras.js";
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
 import IndicadorVistorias from "./indicador-vistorias.jsx";
@@ -2908,6 +2910,7 @@ const GERENCIA_MENU_LATERAL = [
     { aba: "gerencia", sub: "fin-folha", label: "Folha de pagamento", Icon: Wallet },
     { aba: "gerencia", sub: "fin-conferencia", label: "Conferência de pagamentos", Icon: Check },
     { aba: "gerencia", sub: "fin-conciliacao", label: "Conciliação Mercado Pago", Icon: Scale },
+    { aba: "gerencia", sub: "fin-prestacao", label: "Prestação de contas", Icon: BarChart3 },
     { aba: "gerencia", sub: "fin-notas", label: "Notas e Comprovantes", Icon: FileCheck },
     { aba: "gerencia", sub: "fin-deslocamentos", label: "Deslocamentos", Icon: Car },
     { aba: "gerencia", sub: "fin-relatorios", label: "Relatórios", Icon: FileBarChart },
@@ -17835,6 +17838,52 @@ function AbaMercadoPago(props) {
   );
 }
 
+/* Em que extrato procurar: a conta da baixa, ou a PJ quando veio pelo Mercado Pago. */
+const contaDoPagamento = (rec, p) => (p.conta ? rec.nomeDaConta(p.conta) || "Conta removida"
+  : p.forma === "Mercado Pago" ? rec.nomeDaConta(CONTA_MP_PJ) || "Mercado Pago PJ (CNPJ)" : "");
+/* O que entrou, um pagamento por linha, a partir da receita "pelo recebido" (receitaDoPeriodo): atendimentos,
+   devoluções e as outras receitas recebidas. A planilha, o PDF, os comprovantes e os gráficos leem daqui. "doMp" é o
+   que o servidor sabe de cada pagamento do Mercado Pago, pelo número dele: a tarifa e se foi Pix ou cartão. */
+function linhasDeRecebimento(receita, { rec, doMp = [] }) {
+  const mpPorNumero = new Map(doMp.map((p) => [String(p.numero), p]));
+  const linhas = receita.lancamentos.map(({ c, f, valor, dia, semData, pagamento: p }) => {
+    const devolucao = valor < 0;
+    const mp = !devolucao && p.mpPaymentId ? mpPorNumero.get(String(p.mpPaymentId)) : null;
+    const taxa = arred(mp?.taxa), comprovantes = rec.comprovantesDe(c.id).length;
+    return {
+      id: p.id, clienteId: c.id, data: dia || "", semData, cliente: c.nome, documento: c.cpf, servico: `${c.servico || ""}${f.cancelado ? " (cancelado)" : ""}`,
+      empreendimento: [c.empreendimento, c.blocoTorre].filter(Boolean).join(" · "), conta: contaDoPagamento(rec, p),
+      formaCompleta: devolucao ? p.forma || "" : formaDoRecebimento(p.forma, mp),
+      comprovante: devolucao ? "" : p.mpPaymentId ? "Mercado Pago" : comprovantes ? `Sim (${comprovantes})` : "Não",
+      valor, taxa, liquido: arred(valor - taxa), semTarifa: !devolucao && !!p.mpPaymentId && mp?.taxa == null, ids: devolucao ? "" : p.mpPaymentId || "",
+      origem: devolucao ? "Devolução ao cliente" : "Atendimento", nota: textoDaNota(c.nfNumero, c.nfDispensada), notaEm: c.nfEmitidaEm,
+    };
+  });
+  receita.avulsas.filter((x) => receita.valorAvulsa(x) > 0).forEach((x) => {
+    const valor = arred(receita.valorAvulsa(x));
+    linhas.push({
+      id: x.id, data: x.data || "", cliente: x.clienteNome || "", servico: x.servico || x.descricao, empreendimento: x.empreendimento || "", formaCompleta: "Outras receitas",
+      valor, taxa: 0, liquido: valor, ids: "", origem: "Outras receitas", nota: textoDaNota(x.numeroNf, x.nfDispensada), notaEm: x.nfEmitidaEm,
+    });
+  });
+  return linhas.sort((a, b) => String(a.data).localeCompare(String(b.data)));
+}
+/* O que o Mercado Pago cobrou em cada pagamento, pelo número dele. */
+const buscarTarifasDoMp = (token) => apiFetch("/api/financeiro/prestacao-contas/mercado-pago", { token }).then((r) => r.pagamentos || []);
+
+/* Financeiro › Prestação de contas (src/prestacao-contas.jsx): aqui só se monta a lista. */
+function AbaPrestacaoDeContas({ token, fin, clientes = [], docs = [], precos = [], notify }) {
+  const rec = useRecebimentos();
+  const [doMp, setDoMp] = useState(null);
+  const [falha, setFalha] = useState("");
+  const buscar = () => { setFalha(""); buscarTarifasDoMp(token).then(setDoMp, (e) => { setDoMp([]); setFalha(e.message); }); };
+  /* De novo quando os cadastros mudam: um Pix que cai com a tela aberta traz a tarifa junto. */
+  useEffect(buscar, [clientes]);
+  const receita = useMemo(() => receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo: PERIODO_TUDO, base: "recebido" }), [clientes, docs, precos, fin.receitas]);
+  const linhas = linhasDeRecebimento(receita, { rec, doMp: doMp || [] });
+  return <PrestacaoContas linhas={linhas} rec={rec} apiUrl={API_URL} token={token} notify={notify} carregando={doMp === null} falha={falha} tentarDeNovo={buscar} hoje={hojeLocal()} />;
+}
+
 function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], precos = [], notify, recarregarClientes }) {
   const mesHoje = hojeLocal().slice(0, 7);
   const [mes, setMes] = useState(mesHoje);
@@ -17898,11 +17947,9 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
   const semComprovante = naContaSecundaria.filter(({ c }) => rec.comprovantesDe(c.id).length < Math.max(1, pagamentosPorComprovante(c, rec.contas).length));
   /* O recebido do mês por conta. "Conta não informada" é baixa antiga, ou forma que não pediu
      conta (boleto, cartão): só aparece para ninguém achar que o total sumiu. */
-  const contaDoPagamento = (p) => (p.conta ? rec.nomeDaConta(p.conta) || "Conta removida"
-    : p.forma === "Mercado Pago" ? rec.nomeDaConta(CONTA_MP_PJ) || "Mercado Pago PJ (CNPJ)" : "");
   const totalPorConta = {};
   receitaDoMes.lancamentos.forEach(({ valor, pagamento }) => {
-    const chave = contaDoPagamento(pagamento) || (pagamento.forma === "Dinheiro" ? "Dinheiro" : "Conta não informada");
+    const chave = contaDoPagamento(rec, pagamento) || (pagamento.forma === "Dinheiro" ? "Dinheiro" : "Conta não informada");
     totalPorConta[chave] = arred((totalPorConta[chave] || 0) + valor);
   });
   const pendencias = semCadastro.length + faltaBaixa.length + soNoSistema.length + pagaramAMais.length + semComprovante.length;
@@ -17985,75 +18032,20 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
     setTrabalhando(null);
   };
 
-  /* Recebimentos do mês para a contabilidade: tudo o que entrou (Mercado Pago, Pix em outra
-     conta, dinheiro) mais as outras receitas recebidas — a mesma conta do Financeiro em regime de
-     caixa —, com a tarifa e o número do pagamento do Mercado Pago quando houver. */
+  /* A planilha e os comprovantes do mês são os mesmos da Prestação de contas (src/prestacao-contas.jsx): tudo o que
+     entrou, a mesma conta do Financeiro em regime de caixa, com a tarifa e o número do Mercado Pago. */
   const baixarPlanilha = async () => {
     setGerandoPlanilha(true);
     try {
-      const r = await apiFetch("/api/cobrancas", { token });
-      const cobrancaPorId = new Map((r.cobrancas || []).map((b) => [b.id, b]));
-      const receita = receitaDoMes;
-      const linhas = receita.lancamentos.map(({ c, f, valor, dia, pagamento: p }) => {
-        const devolucao = valor < 0;
-        const mp = !devolucao && p.cobrancaId ? cobrancaPorId.get(p.cobrancaId) : null;
-        const taxa = arred(mp?.taxa);
-        const comprovantes = rec.comprovantesDe(c.id).length;
-        return {
-          data: dia, cliente: c.nome, documento: c.cpf, servico: `${c.servico || ""}${f.cancelado ? " (cancelado)" : ""}`,
-          empreendimento: [c.empreendimento, c.blocoTorre].filter(Boolean).join(" · "), forma: p.forma || "",
-          /* Em que extrato o contador procura: a conta da baixa, ou a PJ quando veio pelo Mercado Pago. */
-          conta: contaDoPagamento(p),
-          comprovante: devolucao ? "" : p.mpPaymentId ? "Mercado Pago" : comprovantes ? `Sim (${comprovantes})` : "Não",
-          valor, taxa, liquido: arred(valor - taxa), ids: p.mpPaymentId || "", origem: devolucao ? "Devolução ao cliente" : "Atendimento",
-          nota: textoDaNota(c.nfNumero, c.nfDispensada), notaEm: c.nfEmitidaEm,
-        };
-      });
-      receita.avulsas.filter((x) => receita.valorAvulsa(x) > 0).forEach((x) => linhas.push({
-        data: x.data, cliente: x.clienteNome || "", documento: "", servico: x.servico || x.descricao, empreendimento: x.empreendimento || "",
-        forma: "", conta: "", comprovante: "", valor: arred(receita.valorAvulsa(x)), taxa: 0, liquido: arred(receita.valorAvulsa(x)), ids: "", origem: "Outras receitas",
-        nota: textoDaNota(x.numeroNf, x.nfDispensada), notaEm: x.nfEmitidaEm,
-      }));
-      linhas.sort((a, b) => String(a.data).localeCompare(String(b.data)));
-      const soma = (k) => arred(linhas.reduce((s, l) => s + (Number(l[k]) || 0), 0));
-      linhas.push({ data: "", cliente: "TOTAL", documento: "", servico: "", empreendimento: "", forma: "", conta: "", comprovante: "", valor: soma("valor"), taxa: soma("taxa"), liquido: soma("liquido"), ids: "", origem: "" });
-      const colunas = [
-        ["Data do pagamento", (l) => Fin.dataBr(l.data)], ["Cliente", (l) => l.cliente], ["CPF/CNPJ", (l) => Fin.formatarCpfCnpj(l.documento)],
-        ["Serviço", (l) => l.servico], ["Empreendimento", (l) => l.empreendimento], ["Forma de recebimento", (l) => l.forma],
-        ["Conta de recebimento", (l) => l.conta], ["Comprovante", (l) => l.comprovante],
-        ["Valor recebido", (l) => l.valor], ["Tarifa Mercado Pago", (l) => l.taxa], ["Valor líquido", (l) => l.liquido],
-        ["Pagamento no Mercado Pago", (l) => l.ids], ["Origem", (l) => l.origem],
-        ["Nota fiscal emitida", (l) => l.nota], ["Data da nota", (l) => Fin.dataBr(l.notaEm)],
-      ];
-      Fin.baixarBlob(Fin.gerarXlsx(linhas, colunas, "Recebimentos"), `recebimentos-fn-${mes}.xlsx`);
+      Fin.baixarBlob(planilhaDeRecebimentos(linhasDeRecebimento(receitaDoMes, { rec, doMp: await buscarTarifasDoMp(token) })), nomeDaPlanilha(mes));
     } catch (e) { notify(`Não foi possível gerar a planilha: ${e.message}`); }
     setGerandoPlanilha(false);
   };
-
-  /* Os comprovantes do Pix do mês num ZIP, uma pasta por conta — o que o contador pede junto com
-     a planilha. Um por vez, como o ZIP de despesas: em paralelo o Drive devolve erro de cota. */
   const baixarComprovantesDoMes = async () => {
-    /* Uma vez por cliente: quem pagou em duas partes no mês teria os mesmos arquivos em dobro. */
-    const entradas = [...new Map(receitaDoMes.lancamentos.filter((x) => x.valor > 0).map((x) => [x.c.id, x])).values()];
-    const lista = entradas.flatMap((x) => rec.comprovantesDe(x.c.id).map((a) => ({ ...x, a })));
-    if (!lista.length) { notify("Nenhum comprovante anexado aos recebimentos deste mês."); return; }
-    const limpo = (s) => String(s || "").replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 80);
-    setZipando({ feito: 0, total: lista.length });
-    const arquivos = [];
-    let falhas = 0;
-    for (const [i, { c, valor, dia, pagamento, a }] of lista.entries()) {
-      try {
-        const blob = await rec.baixar(a);
-        const extensao = (String(a.nomeArquivo).match(/\.[a-z0-9]{2,5}$/i)?.[0] || (a.mimeType === "application/pdf" ? ".pdf" : ".jpg")).toLowerCase();
-        const conta = limpo(contaDoPagamento(pagamento) || "Conta não informada");
-        arquivos.push({
-          caminho: `${conta}/${dia} - ${limpo(c.nome)} - ${fmtReal(valor).replace(/\s/g, " ")} - ${i + 1}${extensao}`,
-          dados: new Uint8Array(await blob.arrayBuffer()),
-        });
-      } catch { falhas += 1; }
-      setZipando({ feito: i + 1, total: lista.length });
-    }
+    setZipando({ feito: 0, total: 0 });
+    const { arquivos, falhas, total } = await comprovantesDoMes({ linhas: linhasDeRecebimento(receitaDoMes, { rec }), rec, apiUrl: API_URL, token, aoAndar: setZipando });
     setZipando(null);
+    if (!total) { notify("Nenhum comprovante nos recebimentos deste mês."); return; }
     if (!arquivos.length) { notify("Não foi possível baixar os comprovantes agora. Tente de novo em instantes."); return; }
     Fin.baixarBlob(Fin.criarZip(arquivos), `comprovantes-recebimentos-fn-${mes}.zip`);
     notify(falhas ? `ZIP gerado, mas ${falhas} comprovante(s) não baixaram — gere de novo para tentar incluí-los.` : "ZIP dos comprovantes gerado ✓");
@@ -18426,6 +18418,7 @@ function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = []
   if (sub === "fin-fixas") return <AbaDespesasFixas token={token} apiFetch={apiFetch} notify={notify} fin={fin} />;
   if (sub === "fin-conferencia") return <AbaConferenciaPagamentos clientes={clientes} docs={docs} precos={precos} updCliente={updCliente} notify={notify} />;
   if (sub === "fin-conciliacao") return <AbaMercadoPago token={token} fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} recarregarClientes={recarregarClientes} />;
+  if (sub === "fin-prestacao") return <AbaPrestacaoDeContas token={token} fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} />;
   if (sub === "fin-notas") return <AbaFinNotas {...comum} docs={docs} precos={precos} updCliente={updCliente} recarregarClientes={recarregarClientes} />;
   if (sub === "fin-deslocamentos") return <AbaFinDeslocamentos {...comum} docs={docs} precos={precos} />;
   if (sub === "fin-relatorios") return <AbaFinRelatorios fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} token={token} />;

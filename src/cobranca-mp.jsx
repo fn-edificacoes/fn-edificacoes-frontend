@@ -28,7 +28,8 @@ const leve = { background: "#fff", color: AZUL_MEDIO, border: `1px solid ${AZUL_
 const perigo = { ...linha, background: "#fff", color: VERMELHO, border: "1px solid #f3b9b9" };
 const whats = { background: VERDE, textDecoration: "none" };
 
-const dia = (instante) => new Date(instante).toLocaleDateString("pt-BR");
+/* Data sem hora ("2026-12-27") é meia-noite de Londres: no Brasil ainda era o dia anterior. */
+const dia = (instante) => new Date(/^\d{4}-\d{2}-\d{2}$/.test(instante) ? `${instante}T12:00:00` : instante).toLocaleDateString("pt-BR");
 const hora = (instante) => new Date(instante).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 const linkWhats = (telefone, texto) => { const n = numeroWhatsapp(telefone); return n ? `https://wa.me/${n}?text=${encodeURIComponent(texto)}` : ""; };
 
