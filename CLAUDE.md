@@ -21,15 +21,14 @@ também — vale anexar os dois na mesma sessão. Cada repositório tem o seu `C
 
 ```bash
 npm install
-npm run dev      # http://localhost:5173, já apontando para a API de produção
+npm run dev      # http://localhost:5173, apontando para a API do computador (http://localhost:3001)
 npm run build    # verificação mínima antes de qualquer commit
 npm run preview  # serve o dist/, útil para conferir no navegador
 ```
 
-`API_URL`, no topo do `src/App.jsx`, cai em `https://sistema.fnedificacoes.com.br` quando
-`VITE_API_URL` não é definida. Rodar local usando a API de produção mexe em dados reais —
-para tarefas que gravam, suba o backend local e ponha `VITE_API_URL` num `.env.local`
-(que é ignorado pelo git).
+`API_URL` mora em `src/api-url.js`: em `npm run dev` é a API do computador; no site montado, a de
+`https://sistema.fnedificacoes.com.br`. Já foi a de produção também no `dev`, e um teste gravava nos dados de
+verdade. Para apontar para outro lugar de propósito, `VITE_API_URL` num `.env.local` (ignorado pelo git).
 
 ## Publicação
 
@@ -167,6 +166,13 @@ Cliente novo se cadastra pela página principal; cliente sem senha usa "Esqueci 
 abre a `TelaCadastroParceiro`. O login do parceiro nasce desativado e só abre quando a
 Gerência homologa: quem mexer nesse fluxo precisa manter a mensagem de "cadastro em
 análise" que o backend devolve, senão o parceiro acha que errou a senha.
+
+### Listas que se atualizam sozinhas (dez/2026)
+
+`useAtualizacaoSozinha` busca de novo com a página à vista e na volta a ela: cadastros e agenda do técnico a cada 20 s;
+registros, documentos, avaliações, comprovantes, laudos para aprovar, despesas e receitas a cada minuto. Usa `buscarSozinha`,
+que não avisa falha e joga fora a resposta se algo foi gravado no meio (senão o valor velho voltava à tela). Ficam de fora a
+configuração fiscal (é um formulário) e a fila de laudos enquanto um laudo está aberto (`laudoEmLeitura`).
 
 ## Patologia por voz
 

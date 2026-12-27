@@ -5,6 +5,7 @@ import * as Regras from "./vistoria-regras.js";
 import { listarAmbientes, paraItemDeLaudo, todasParaImportacao } from "./patologias-consulta.js";
 import * as Fin from "./financeiro-regras.js";
 import { arred, lerValor, reais, saldoDoCliente, movimentosDe, recebidoNasLinhas } from "./dinheiro.js";
+import { API_URL } from "./api-url.js";
 import CampoDinheiro from "./campo-dinheiro.jsx";
 import AbaRedeNacional from "./rede-nacional.jsx";
 import AbaEmpreendimentosCadastro from "./empreendimentos-lista.jsx";
@@ -48,15 +49,6 @@ const CINZA_CLARO = "#F1F4F8";
 const CINZA_BORDA = "#D8DEE7";
 
 /* ---------- Backend (API real, com login) ---------- */
-/* Endereço da API. VITE_API_URL sobrescreve quando é preciso apontar para outro lugar
-   (backend local, homologação) sem editar este arquivo; sem ela, vale o endereço abaixo.
-
-   O endereço é o do próprio sistema, e não o de um provedor: site e API respondem no mesmo
-   domínio, com o nginx encaminhando /api. Isso acaba com o CORS e, principalmente, tira o
-   nome da hospedagem de dentro do código — aqui já esteve escrito o endereço do Render, e
-   trocar de servidor obrigava a mexer no arquivo, buildar e publicar o front de novo.
-   Hoje trocar de servidor é uma mudança de DNS. Ver CLAUDE.md. */
-const API_URL = import.meta.env.VITE_API_URL || "https://sistema.fnedificacoes.com.br";
 
 /* FN PROJETOS — modulo de reforma de apartamento. Roda como servico proprio na
    MESMA maquina e no MESMO dominio, servido pelo nginx em /reformas; a Gerencia o
@@ -118,7 +110,25 @@ function ligarSessaoAoApi({ perdeuSessao, renovouToken }) {
   aoRenovarToken = renovouToken;
 }
 
-async function apiFetch(caminho, { method = "GET", body, token } = {}) {
+/* Gravações no ar e já feitas, contadas para as buscas que rodam sozinhas: a resposta pedida antes de uma
+   gravação traz o valor velho, e poria de volta na tela o que a pessoa acabou de mudar. */
+const gravacoes = { noAr: 0, feitas: 0 };
+const marcaDasGravacoes = () => (gravacoes.noAr ? null : gravacoes.feitas);
+/* Busca que ninguém pediu: em silêncio, e a resposta só vale se nada foi gravado no meio (a próxima acerta). */
+async function buscarSozinha(caminho, token, aplicar) {
+  const marca = marcaDasGravacoes();
+  try {
+    const r = await apiFetch(caminho, { token });
+    if (marca !== null && marca === marcaDasGravacoes()) aplicar(r);
+  } catch { /* sem sinal ou servidor reiniciando: a próxima busca tenta de novo */ }
+}
+async function apiFetch(caminho, opcoes = {}) {
+  if ((opcoes.method || "GET") === "GET") return pedirAoServidor(caminho, opcoes);
+  gravacoes.noAr++;
+  try { return await pedirAoServidor(caminho, opcoes); }
+  finally { gravacoes.noAr--; gravacoes.feitas++; }
+}
+async function pedirAoServidor(caminho, { method = "GET", body, token } = {}) {
   const maxTentativas = method === "GET" ? TENTATIVAS_GET : 1;
   let ultimoErro = null;
   while (tokensTrocados.has(token)) token = tokensTrocados.get(token);
@@ -170,6 +180,27 @@ async function apiFetch(caminho, { method = "GET", body, token } = {}) {
   }
 
   throw ultimoErro || new Error(MSG_API_FORA);
+}
+
+/* Lista em que outra pessoa também mexe: busca de novo sozinha enquanto a página está à vista, e na hora em que
+   alguém volta para ela. Antes, despesa ou registro lançado por outro só aparecia recarregando a página, e aba
+   esquecida em segundo plano seguia consultando o servidor (auditoria de 26/12/2026). */
+function useAtualizacaoSozinha(buscar, { cada = 60000, ligado = true } = {}) {
+  const atual = useRef(buscar);
+  atual.current = buscar;
+  const ultima = useRef(Date.now());
+  useEffect(() => {
+    if (!ligado) return undefined;
+    const tentar = () => {
+      if (document.visibilityState !== "visible" || Date.now() - ultima.current < 15000) return;
+      ultima.current = Date.now();
+      atual.current();
+    };
+    tentar();
+    const t = setInterval(tentar, cada);
+    document.addEventListener("visibilitychange", tentar);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", tentar); };
+  }, [cada, ligado]);
 }
 
 /* Registra um acesso ao sistema, uma vez por aba do navegador (por área). O identificador é
@@ -2344,7 +2375,7 @@ function TelaCriarSenhaCliente({ token, onConcluido, onPedirNovoLink }) {
   const [enviando, setEnviando] = useState(false);
 
   const confirmar = async () => {
-    if (senha.length < 6) { setErro("A senha precisa ter no mínimo 6 caracteres."); return; }
+    if (senha.length < 8) { setErro("A senha precisa ter no mínimo 8 caracteres."); return; }
     if (senha !== confirmacao) { setErro("As senhas não conferem."); return; }
     setErro(""); setEnviando(true);
     try {
@@ -2366,7 +2397,7 @@ function TelaCriarSenhaCliente({ token, onConcluido, onPedirNovoLink }) {
 
         <div style={cell(true)}>
           <label style={lab}>Nova senha</label>
-          <input style={inp} type="password" value={senha} onChange={(e) => setSenha(e.target.value)} placeholder="mínimo 6 caracteres" autoFocus />
+          <input style={inp} type="password" value={senha} onChange={(e) => setSenha(e.target.value)} placeholder="mínimo 8 caracteres" autoFocus />
         </div>
         <div style={{ ...cell(true), marginTop: 12 }}>
           <label style={lab}>Confirme a senha</label>
@@ -3004,6 +3035,7 @@ function AppInterno({ session, onLogout }) {
     setDocsCarregando(false);
   };
   useEffect(() => { carregarDocs(); }, []);
+  useAtualizacaoSozinha(() => podeVerDocs && buscarSozinha("/api/docs", token, (r) => setDocs((r.docs || []).map(mapDocDaApi))));
 
   const addDoc = async (registro) => {
     try {
@@ -3063,10 +3095,10 @@ function AppInterno({ session, onLogout }) {
   useEffect(() => { carregarClientes(); }, []);
   // Novo cadastro (feito na tela pública) precisa aparecer na Fila de espera do
   // Agendamento sem precisar recarregar a página — busca de novo a cada 20s, em silêncio.
-  useEffect(() => {
-    const t = setInterval(() => carregarClientes({ silencioso: true }), 20000);
-    return () => clearInterval(t);
-  }, []);
+  useAtualizacaoSozinha(() => podeVerClientes && buscarSozinha("/api/clientes", token, (r) => {
+    setClientes((r.clientes || []).map(mapClienteDaApi));
+    clientesJaCarregados.current = true;
+  }), { cada: 20000 });
   /* Devolve se a gravação foi aceita pelo servidor. A falha continua avisada aqui (é o mesmo
      aviso em qualquer tela), mas quem chama precisa saber: sem o retorno, as telas de edição
      comemoravam "salvo ✓" logo depois de o servidor recusar a alteração — e a lista já
@@ -3192,6 +3224,7 @@ function AppInterno({ session, onLogout }) {
     } catch (e) { notify(`Não foi possível carregar documentos: ${e.message}`); }
   };
   useEffect(() => { carregarDocumentosArt(); }, []);
+  useAtualizacaoSozinha(() => podeVerDocs && buscarSozinha("/api/documentos-art", token, (r) => setDocumentosArt(r.documentos || [])));
   const enviarDocumentoArt = async (dados) => {
     await apiFetch("/api/documentos-art", { method: "POST", token, body: dados });
     notify("Documento anexado ✓");
@@ -3211,6 +3244,8 @@ function AppInterno({ session, onLogout }) {
     setAvaliacoesCarregando(false);
   };
   useEffect(() => { carregarAvaliacoes(); }, []);
+  useAtualizacaoSozinha(() => (perfil === "gerencia" || perfil === "atendimento")
+    && buscarSozinha("/api/avaliacoes", token, (r) => setAvaliacoes(r.avaliacoes || [])));
   const aprovarAvaliacao = async (id, aprovado) => {
     setAvaliacoes((atual) => atual.map((a) => (a.id === id ? { ...a, aprovado } : a)));
     try { await apiFetch(`/api/avaliacoes/${id}/aprovar`, { method: "PATCH", token, body: { aprovado } }); }
@@ -3552,6 +3587,8 @@ function AppInterno({ session, onLogout }) {
   useEffect(() => { carregarPrecos(); }, []);
   /* Contas de recebimento e comprovantes do Pix: quem dá baixa (Gerência e Atendimento). */
   useEffect(() => { if (perfil === "gerencia" || perfil === "atendimento") carregarRecebimentos(token); }, []);
+  useAtualizacaoSozinha(() => (perfil === "gerencia" || perfil === "atendimento")
+    && buscarSozinha("/api/comprovantes-recebimento", token, (r) => { recebimentosEstado.comprovantes = r.comprovantes || []; avisarRecebimentos(); }));
   /* Aviso do limite do MEI (só Gerência): espera as três listas da primeira carga. */
   useAvisoLimiteMei({
     ativo: perfil === "gerencia" && clientes.length > 0 && !clientesCarregando && !docsCarregando && !precosCarregando,
@@ -3631,6 +3668,8 @@ function AppInterno({ session, onLogout }) {
     setLaudosPendentesCarregando(false);
   };
   useEffect(() => { carregarLaudosPendentes(); }, []);
+  useAtualizacaoSozinha(() => perfil === "gerencia" && !laudoEmLeitura
+    && buscarSozinha("/api/laudos/pendentes", token, (r) => { if (!laudoEmLeitura) setLaudosPendentes(r.pendentes || []); }));
   /* versao: a que está na tela. Se o técnico reenviou ou alguém corrigiu nesse meio tempo, o servidor
      recusa — senão a Gerência aprovaria um texto que não leu.
      jaEntregue: o cliente já recebeu o laudo por fora; aprova e gera o PDF sem mandar e-mail.
@@ -3827,11 +3866,10 @@ function AppInterno({ session, onLogout }) {
   };
   useEffect(() => {
     carregarAgendaVistoriador();
-    // Recarrega em segundo plano pra que uma vistoria cancelada pela Gerência suma da
-    // agenda do técnico sem ele precisar recarregar a página.
-    const t = setInterval(() => carregarAgendaVistoriador({ silencioso: true }), 20000);
-    return () => clearInterval(t);
   }, []);
+  // Recarrega sozinha pra que uma vistoria cancelada pela Gerência suma da agenda do técnico
+  // sem ele precisar recarregar a página.
+  useAtualizacaoSozinha(() => carregarAgendaVistoriador({ silencioso: true }), { cada: 20000 });
 
   /* ---- Assinatura digital da Gerência (via API real) ---- */
   const [assinatura, setAssinatura] = useState(null); // { imagem, nome }
@@ -5841,7 +5879,7 @@ function ModalResetarSenhaCliente({ cliente, resetarSenhaCliente, notify, onFech
   const [salvando, setSalvando] = useState(false);
 
   const confirmar = async () => {
-    if (senha.length < 6) { notify("A senha precisa ter no mínimo 6 caracteres"); return; }
+    if (senha.length < 8) { notify("A senha precisa ter no mínimo 8 caracteres"); return; }
     setSalvando(true);
     const ok = await resetarSenhaCliente(cliente.id, senha);
     setSalvando(false);
@@ -5861,7 +5899,7 @@ function ModalResetarSenhaCliente({ cliente, resetarSenhaCliente, notify, onFech
         </p>
         <div style={cell(true)}>
           <label style={lab}>Nova senha</label>
-          <input style={inp} type="text" placeholder="mínimo 6 caracteres" value={senha} onChange={(e) => setSenha(e.target.value)} autoFocus />
+          <input style={inp} type="text" placeholder="mínimo 8 caracteres" value={senha} onChange={(e) => setSenha(e.target.value)} autoFocus />
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
           <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={onFechar}>Cancelar</button>
@@ -7282,10 +7320,17 @@ function AbaQualidadeFeedback({ avaliacoes, carregando, clientes = [], clientesC
                           <span style={{ fontSize: 12, color: "#2E7D32", fontWeight: 600 }}>✓ Exibida na página inicial</span>
                           <button className="btn-ghost" style={{ color: "#C62828", padding: "4px 10px" }} onClick={() => aprovarAvaliacao(a.id, false)}>Remover da vitrine</button>
                         </div>
+                      ) : a.autoriza_publicar === false ? (
+                        <span style={{ fontSize: 12, color: "#65758b", marginTop: 4 }}>O cliente não autorizou mostrar no site.</span>
                       ) : (
-                        <button className="btn-ghost" style={{ color: AZUL_MEDIO, padding: "4px 10px", marginTop: 4 }} onClick={() => aprovarAvaliacao(a.id, true)}>
-                          <Check size={14} /> Aprovar para a página inicial
-                        </button>
+                        <>
+                          <button className="btn-ghost" style={{ color: AZUL_MEDIO, padding: "4px 10px", marginTop: 4 }} onClick={() => aprovarAvaliacao(a.id, true)}>
+                            <Check size={14} /> Aprovar para a página inicial
+                          </button>
+                          <span style={{ fontSize: 12, color: "#65758b", marginTop: 4 }}>
+                            {a.autoriza_publicar ? "O cliente autorizou: aparece só o primeiro nome." : "Feita antes de o sistema perguntar: confirme com o cliente. Aparece só o primeiro nome."}
+                          </span>
+                        </>
                       )
                     ) : (
                       <span style={{ fontSize: 12, color: a.aprovado ? "#2E7D32" : "#8593a8", fontWeight: a.aprovado ? 600 : 400 }}>
@@ -9759,6 +9804,8 @@ const STATUS_COR = {
   /* Revistoria não é status, é o tipo do atendimento — mas usa o mesmo selo, porque quem
      olha a fila precisa distinguir na hora um retorno de uma vistoria nova. */
   "Revistoria": { cor: "#6E36BE", bg: "#F1EAFB" },
+  // acesso de quem usa o sistema
+  Ativo: { cor: "#2E7D32", bg: "#E6F4EA" }, Inativo: { cor: "#65758b", bg: "#EEF1F5" },
 };
 function Selo({ valor }) {
   const s = STATUS_COR[valor] || { cor: "#65758b", bg: "#EEF1F5" };
@@ -11211,6 +11258,8 @@ function EditorLaudoGerencia({ laudo, onSalvar, onCancelar, salvando, patologias
   );
 }
 
+/* Com um laudo aberto, a fila não se atualiza sozinha: o texto trocaria debaixo de quem está lendo ou corrigindo. */
+let laudoEmLeitura = false;
 function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, assinatura, notify, patologiasBanco = [], clientes = [], docs = [], token }) {
   const [previewId, setPreviewId] = useState(null);
   const [aprovandoId, setAprovandoId] = useState(null);
@@ -11225,7 +11274,18 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
   const [salvandoEdicao, setSalvandoEdicao] = useState(false);
   const laudoPreview = laudosPendentes.find((l) => l.doc_id === previewId);
 
-  const abrirPreview = (docId) => { setPreviewId(docId); setEditando(false); marcarEmAnalise?.(docId); };
+  const lendo = !!laudoPreview;
+  useEffect(() => { laudoEmLeitura = lendo; return () => { laudoEmLeitura = false; }; }, [lendo]);
+  /* A versão que foi lida aqui: se outra pessoa corrigiu depois, a pergunta de aprovar diz. */
+  const versaoLida = useRef({});
+  const abrirPreview = (docId) => {
+    versaoLida.current[docId] = Number(laudosPendentes.find((l) => l.doc_id === docId)?.laudo_versao);
+    setPreviewId(docId); setEditando(false); marcarEmAnalise?.(docId);
+  };
+  const mudouDepoisDeLido = (c) => {
+    const lida = versaoLida.current[c.laudo.doc_id];
+    return Number.isFinite(lida) && lida !== Number(c.versao ?? c.laudo.laudo_versao);
+  };
 
   /* Aprovar manda o documento para fora e fecha o laudo: pergunta antes, dizendo para qual e-mail
      vai. versao é a que acabou de ser salva, quando a aprovação vem do editor. */
@@ -11249,6 +11309,7 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
     const r = await editarLaudo(previewId, patch);
     setSalvandoEdicao(false);
     if (!r) return;
+    versaoLida.current[previewId] = Number(r.versao);
     notify("Correções salvas ✓");
     setEditando(false);
     if (enviarTambem) setConfirmando({ laudo: laudoPreview, versao: r.versao });
@@ -11417,7 +11478,7 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
       <ConfirmModal aberto={!!confirmando} titulo={confirmando?.jaEntregue ? "Marcar como já enviado?" : "Aprovar e enviar ao cliente?"}
         mensagem={confirmando && (confirmando.jaEntregue
           ? `O laudo de ${confirmando.laudo.cliente} é aprovado e sai da fila, sem mandar e-mail. O PDF fica guardado e o cliente continua podendo baixar na Área do Cliente. Use só se ele já recebeu o laudo.`
-          : `O laudo de ${confirmando.laudo.cliente} vai agora para ${emailDoCliente(confirmando.laudo) || "o e-mail do cadastro"}. Para mudar alguma coisa depois, será preciso devolver.`)}
+          : `${mudouDepoisDeLido(confirmando) ? "Atenção: este laudo foi corrigido depois que você o abriu. Abra de novo antes de aprovar. " : ""}O laudo de ${confirmando.laudo.cliente} vai agora para ${emailDoCliente(confirmando.laudo) || "o e-mail do cadastro"}. Para mudar alguma coisa depois, será preciso devolver.`)}
         rotuloConfirmar={confirmando?.jaEntregue ? "Marcar como enviado" : "Aprovar e enviar"} corConfirmar="#2E7D32"
         onConfirm={() => aprovar(confirmando)} onCancel={() => setConfirmando(null)} />
     </Card>
@@ -15354,6 +15415,13 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
     setCarregando(false);
   };
   useEffect(() => { if (ativo && !carregado && !carregando) carregar(); }, [ativo]);
+  /* A configuração fiscal fica de fora: a tela dela é um formulário, e trocá-la por baixo apagaria o que está
+     sendo digitado. */
+  useAtualizacaoSozinha(() => {
+    if (!carregado || carregando) return;
+    buscarSozinha("/api/financeiro/despesas", token, (r) => { setDespesas(r.despesas || []); setNotasRepetidas(r.notasRepetidas || []); });
+    if (ehGerencia) buscarSozinha("/api/financeiro/receitas", token, (r) => setReceitas(r.receitas || []));
+  }, { ligado: !!ativo });
 
   const trocar = (d) => setDespesas((atual) => (atual.some((x) => x.id === d.id) ? atual.map((x) => (x.id === d.id ? d : x)) : [d, ...atual]));
 
@@ -19857,7 +19925,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
 
   const salvar = async () => {
     if (!novo.nome.trim() || !novo.email.trim() || !novo.senha.trim()) { notify("Preencha nome, e-mail e senha"); return; }
-    if (novo.senha.length < 6) { notify("A senha precisa ter pelo menos 6 caracteres"); return; }
+    if (novo.senha.length < 8) { notify("A senha precisa ter pelo menos 8 caracteres"); return; }
     setSalvando(true);
     try { await criarUsuario(novo); setNovo(null); }
     catch (e) { notify(`Não foi possível criar: ${e.message}`); }
@@ -19874,7 +19942,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
     try { await atualizarUsuario(u.id, { ativo: !u.ativo }); } catch (e) { notify(`Erro: ${e.message}`); }
   };
   const confirmarReset = async (id) => {
-    if (novaSenha.length < 6) { notify("A senha precisa ter pelo menos 6 caracteres"); return; }
+    if (novaSenha.length < 8) { notify("A senha precisa ter pelo menos 8 caracteres"); return; }
     try { await atualizarUsuario(id, { senha: novaSenha }); setResetandoId(null); setNovaSenha(""); }
     catch (e) { notify(`Erro: ${e.message}`); }
   };
@@ -19933,7 +20001,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
                     </select>
                   </td>
                   <td style={{ padding: "8px 10px" }}>
-                    <Selo valor={u.ativo ? "Concluída" : "Cancelada"} />
+                    <Selo valor={u.ativo ? "Ativo" : "Inativo"} />
                   </td>
                   <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
                     <button className="icon-btn" onClick={() => alternarAtivo(u)} title={u.ativo ? "Desativar acesso" : "Reativar acesso"} disabled={u.id === usuarioAtualId}>
@@ -19978,7 +20046,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
             </div>
             <div style={{ ...cell(true), marginTop: 10 }}>
               <label style={lab}>Senha provisória</label>
-              <input style={inp} type="text" value={novo.senha} onChange={(e) => setNovo({ ...novo, senha: e.target.value })} placeholder="mínimo 6 caracteres" />
+              <input style={inp} type="text" value={novo.senha} onChange={(e) => setNovo({ ...novo, senha: e.target.value })} placeholder="mínimo 8 caracteres" />
             </div>
             <div style={{ ...cell(true), marginTop: 10 }}>
               <label style={lab}>Papel de acesso</label>
@@ -20005,7 +20073,7 @@ function CardUsuarios({ usuarios, carregando, criarUsuario, atualizarUsuario, ex
             </div>
             <div style={cell(true)}>
               <label style={lab}>Nova senha</label>
-              <input style={inp} type="text" value={novaSenha} onChange={(e) => setNovaSenha(e.target.value)} placeholder="mínimo 6 caracteres" autoFocus />
+              <input style={inp} type="text" value={novaSenha} onChange={(e) => setNovaSenha(e.target.value)} placeholder="mínimo 8 caracteres" autoFocus />
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
               <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={() => setResetandoId(null)}>Cancelar</button>
@@ -20206,6 +20274,7 @@ const CRITERIOS_AVALIACAO = {
    o CPF digitado conferir com o CPF do atendimento (POST /api/avaliacoes, que já era aberto,
    sem exigir sessão — só faltava uma tela pra chegar nele sem passar pelo portal). */
 function PaginaAvaliarPublica({ id, tipo, servico }) {
+  const [mostrarNoSite, setMostrarNoSite] = useState(null);
   const [cpf, setCpf] = useState("");
   const [notas, setNotas] = useState({});
   const [comentario, setComentario] = useState("");
@@ -20225,7 +20294,7 @@ function PaginaAvaliarPublica({ id, tipo, servico }) {
     try {
       await apiFetch("/api/avaliacoes", {
         method: "POST",
-        body: { ...(tipo === "cliente" ? { clienteId: id } : { docId: id }), cpf: cpfLimpo, notas, comentario },
+        body: { ...(tipo === "cliente" ? { clienteId: id } : { docId: id }), cpf: cpfLimpo, notas, comentario, autorizaPublicar: mostrarNoSite === true },
       });
       setEnviado(true);
     } catch (e) { setErro(e.message); }
@@ -20286,6 +20355,7 @@ function PaginaAvaliarPublica({ id, tipo, servico }) {
               <textarea style={{ ...inp, marginTop: 14, resize: "vertical" }} rows={3}
                 placeholder="Quer contar mais alguma coisa? (opcional)"
                 value={comentario} onChange={(e) => setComentario(e.target.value)} />
+              <PerguntaMostrarNoSite valor={mostrarNoSite} onChange={setMostrarNoSite} />
               {erro && (
                 <div style={{ background: "#FCEAEA", color: "#C62828", padding: "8px 10px", borderRadius: 8, fontSize: 12.5, marginTop: 10 }}>
                   {erro}
@@ -20302,7 +20372,28 @@ function PaginaAvaliarPublica({ id, tipo, servico }) {
   );
 }
 
+/* A avaliação só vai para a página inicial com o "sim" de quem avaliou, e mesmo assim só com o primeiro nome
+   (o servidor não entrega mais do que isso). */
+function PerguntaMostrarNoSite({ valor, onChange }) {
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div style={{ fontSize: 13, fontWeight: 600 }}>Podemos mostrar sua avaliação no nosso site?</div>
+      <div style={{ fontSize: 12, color: "#65758b", marginTop: 2 }}>Aparece só o seu primeiro nome, com as estrelas e o comentário.</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 6 }}>
+        {[["Sim, podem", true], ["Não", false]].map(([rotulo, opcao]) => (
+          <button key={rotulo} type="button" className="btn-ghost" aria-pressed={valor === opcao} onClick={() => onChange(opcao)}
+            style={{ background: valor === opcao ? AZUL_MARINHO : CINZA_CLARO, color: valor === opcao ? "#fff" : AZUL_MARINHO }}>
+            {valor === opcao && <Check size={14} />} {rotulo}
+          </button>
+        ))}
+        {valor === null && <span style={{ fontSize: 12, color: "#8593a8" }}>Sem resposta, vale como não.</span>}
+      </div>
+    </div>
+  );
+}
+
 function AvaliarServico({ doc, notify, fotoCliente, cpf }) {
+  const [mostrarNoSite, setMostrarNoSite] = useState(null);
   const [aberto, setAberto] = useState(false);
   const [notas, setNotas] = useState({});
   const [comentario, setComentario] = useState("");
@@ -20327,6 +20418,7 @@ function AvaliarServico({ doc, notify, fotoCliente, cpf }) {
           cpf,
           notas,
           comentario,
+          autorizaPublicar: mostrarNoSite === true,
         },
       });
       setEnviado(true);
@@ -20379,6 +20471,7 @@ function AvaliarServico({ doc, notify, fotoCliente, cpf }) {
 
       <textarea style={{ ...inp, marginTop: 12, resize: "vertical" }} rows={2} placeholder="Quer contar mais alguma coisa? (opcional)"
         value={comentario} onChange={(e) => setComentario(e.target.value)} />
+      <PerguntaMostrarNoSite valor={mostrarNoSite} onChange={setMostrarNoSite} />
 
       <div style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "center", flexWrap: "wrap" }}>
         <button className="btn-solid" onClick={enviar} disabled={enviando}>{enviando ? "Enviando…" : "Enviar avaliação"}</button>
@@ -20620,7 +20713,7 @@ function AbaCliente({ notify, onLogin }) {
     if (!form.nome.trim() || !form.telefone.trim()) { notify("Informe pelo menos nome e telefone"); return; }
     if (form.cpf && form.cpf.length !== 11) { notify("O CPF deve ter 11 dígitos"); return; }
     if (form.cpf && !cpfValido(form.cpf)) { notify("CPF inválido — confira os números digitados"); return; }
-    if (!form.senha.trim() || form.senha.length < 6) { notify("Crie uma senha de no mínimo 6 caracteres para acessar seu portal"); return; }
+    if (!form.senha.trim() || form.senha.length < 8) { notify("Crie uma senha de no mínimo 8 caracteres para acessar seu portal"); return; }
     if (!form.email.trim()) { notify("Informe um e-mail para criar a senha do portal"); return; }
     if (!form.aceiteTermos) { notify("Marque o aceite da política de privacidade para continuar"); return; }
     if (!form.aceiteAnexoArt) { notify("Marque o aceite do anexo da ART/TRT múltipla para continuar"); return; }
@@ -20746,7 +20839,7 @@ function AbaCliente({ notify, onLogin }) {
           </div>
           <div style={cell(true)}>
             <label style={lab}>Crie uma senha</label>
-            <input style={inp} type="password" placeholder="mínimo 6 caracteres" value={form.senha}
+            <input style={inp} type="password" placeholder="mínimo 8 caracteres" value={form.senha}
               onChange={(e) => setF("senha", e.target.value)} />
             <span style={{ fontSize: 11.5, color: "#8593a8" }}>
               Com ela você acessa o portal do cliente: acompanha seu atendimento, baixa a documentação
@@ -21029,7 +21122,7 @@ function ModalCriarParceiroManual({ onFechar, criarParceiroManual, notify }) {
   const enviar = async () => {
     setErro("");
     if (!form.email.trim() || !form.senha.trim()) { setErro("Informe e-mail e senha de acesso do parceiro."); return; }
-    if (form.senha.length < 6) { setErro("A senha precisa ter pelo menos 6 caracteres."); return; }
+    if (form.senha.length < 8) { setErro("A senha precisa ter pelo menos 8 caracteres."); return; }
     if (!form.empresa.trim() || !form.responsavel.trim()) { setErro("Informe a empresa e o responsável."); return; }
     if (!form.cidade.trim() || !form.uf.trim()) { setErro("Informe cidade e UF."); return; }
     if (!form.whatsapp.trim()) { setErro("Informe um WhatsApp para contato."); return; }
@@ -21698,7 +21791,7 @@ function TelaCadastroParceiro({ convite, onVoltar, onIrParaLogin }) {
   const enviar = async () => {
     setErro("");
     if (!form.email.trim() || !form.senha.trim()) { setErro("Informe e-mail e senha de acesso."); return; }
-    if (form.senha.length < 6) { setErro("A senha precisa ter pelo menos 6 caracteres."); return; }
+    if (form.senha.length < 8) { setErro("A senha precisa ter pelo menos 8 caracteres."); return; }
     if (!form.empresa.trim() || !form.responsavel.trim()) { setErro("Informe a empresa e o responsável."); return; }
     if (!form.cidade.trim() || !form.uf.trim()) { setErro("Informe cidade e UF."); return; }
     if (!form.whatsapp.trim()) { setErro("Informe um WhatsApp para contato."); return; }
@@ -24368,7 +24461,6 @@ function SecaoFeedbackVitrine({ notify }) {
                   {a.servico}
                 </span>
               )}
-              {a.empreendimento && <span style={{ fontSize: 12, color: "#65758b" }}>{a.empreendimento}</span>}
             </div>
             {a.comentario && <div style={{ fontSize: 13.5, color: "#334", background: CINZA_CLARO, borderRadius: 8, padding: "8px 10px" }}>{a.comentario}</div>}
           </div>

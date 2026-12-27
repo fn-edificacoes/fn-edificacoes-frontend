@@ -13,12 +13,12 @@
    - O servidor junta tudo num PDF só e envia sozinho (src/documentacao-construtora.js no
      backend). Faltando algo obrigatório, não envia pela metade: avisa a Gerência por e-mail. */
 import React, { useEffect, useMemo, useState } from "react";
+import { API_URL } from "./api-url.js";
 import {
   FileText, Upload, Eye, Send, RefreshCcw, Building2, Mail, AlertTriangle, CheckCircle, Clock, Trash2, Save, Plus, X,
   Users, ChevronDown, ChevronRight, Loader2, BadgeCheck, Paperclip,
 } from "lucide-react";
 
-const API_URL = import.meta.env.VITE_API_URL || "https://sistema.fnedificacoes.com.br";
 const AZUL_MEDIO = "#2C75B5";
 const AZUL_MARINHO = "#12335B";
 const CINZA_CLARO = "#F1F4F8";
