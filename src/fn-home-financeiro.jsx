@@ -228,6 +228,7 @@ function GraficoMeses({ serie, comCliques }) {
               <span style={{ width: 10, height: 10, borderRadius: 2, background: AZUL_MEDIO, display: "inline-block" }} />
               Comissão: <strong>{brl(m.comissao)}</strong>
             </div>
+            {m.aConfirmar > 0 && <div style={{ color: AMBAR }}>+ {brl(m.aConfirmar)} a confirmar no Mercado Livre</div>}
             <div>Vendido: {brl(m.faturamento)}</div>
             <div>{numero(m.vendas)} venda(s) · {numero(m.itens)} item(ns)</div>
             {comCliques && <div>Cliques no Mercado Livre: {numero(m.cliquesMl)}</div>}
@@ -250,7 +251,8 @@ function GraficoMeses({ serie, comCliques }) {
                 <tr key={mes.mes}>
                   <td style={td}>{maiuscula(rotuloMes(mes.mes))}</td>
                   <td style={tdN}>{numero(mes.vendas)}</td><td style={tdN}>{numero(mes.itens)}</td>
-                  <td style={tdN}>{brl(mes.faturamento)}</td><td style={tdN}>{brl(mes.comissao)}</td>
+                  <td style={tdN}>{brl(mes.faturamento)}</td>
+                  <td style={tdN}>{brl(mes.comissao)}{mes.aConfirmar > 0 && <div style={{ fontSize: 11, color: AMBAR }}>+ {brl(mes.aConfirmar)} a confirmar</div>}</td>
                   {comCliques && <td style={tdN}>{numero(mes.cliquesMl)}</td>}
                 </tr>
               ))}
@@ -392,6 +394,23 @@ function useResumoFnHome({ apiFetch, token, de, ate, area }) {
   return { dados, carregando, falha, carregar };
 }
 
+/* Venda sem comissão: o item não tem percentual e a categoria dele não está na tabela do parceiro. Quem sabe
+   o combinado é a Gerência, que digita o percentual aqui (também em Parceiros › Vendas e comissões). */
+export function DefinirComissao({ aoSalvar }) {
+  const [texto, setTexto] = useState("");
+  const [salvando, setSalvando] = useState(false);
+  const p = Number(texto.replace(",", "."));
+  const vale = texto.trim() !== "" && Number.isFinite(p) && p >= 0 && p <= 100;
+  const salvar = async () => { if (!vale || salvando) return; setSalvando(true); await aoSalvar(p); setSalvando(false); };
+  return (
+    <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+      <input style={{ ...inp, width: 58, padding: "4px 7px", textAlign: "right" }} inputMode="decimal" placeholder="%" value={texto}
+        aria-label="Comissão da FN em %" onChange={(e) => setTexto(e.target.value.replace(/[^\d.,]/g, ""))} onKeyDown={(e) => e.key === "Enter" && salvar()} />
+      <button type="button" style={{ ...btn, padding: "4px 9px", fontSize: 12, opacity: vale ? 1 : 0.5 }} disabled={!vale || salvando} onClick={salvar}>Definir</button>
+    </span>
+  );
+}
+
 /* ---------------- tela inteira ---------------- */
 
 export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
@@ -429,6 +448,14 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
       notify(`Não foi possível salvar: ${e.message}`);
     }
     setMexendo(null);
+  };
+
+  const definirComissao = async (v, percentual) => {
+    try {
+      await apiFetch(`/api/vendas/${v.id}`, { method: "PATCH", token, body: { comissaoPercentual: percentual } });
+      notify(`Comissão de ${pct(percentual)} definida ✓`);
+      await carregar();
+    } catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
   };
 
   const abrirFormMl = (inicial = {}) => {
@@ -508,16 +535,15 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
             <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 14 }}>
               <div>
                 <div style={{ fontSize: 12.5, color: TEXTO_APOIO, fontWeight: 600 }}>Comissão da FN no período</div>
-                <div style={{ fontSize: 48, fontWeight: 700, color: AZUL_MARINHO, lineHeight: 1.05 }}>{brl(t.comissao)}</div>
+                <div style={{ fontSize: 48, fontWeight: 700, color: AZUL_MARINHO, lineHeight: 1.05 }}>{brl(t.comissaoConfirmada)}</div>
+                {t.aConfirmar > 0 && <div style={{ fontSize: 13.5, fontWeight: 700, color: AMBAR, marginTop: 4 }}>+ {brl(t.aConfirmar)} a confirmar no Mercado Livre</div>}
                 <div style={{ fontSize: 12.5, color: TEXTO_APOIO, marginTop: 2, display: "flex", gap: 8, flexWrap: "wrap" }}>
                   {(() => {
-                    const d = variacao(t.comissao, antes?.comissao);
+                    const d = variacao(t.comissaoConfirmada, antes?.comissaoConfirmada);
                     return d && <span style={{ fontWeight: 700, color: d.sobe ? VERDE : VERMELHO }}>{d.sobe ? "▲" : "▼"} {d.texto} sobre {dataBr(antes.de)} a {dataBr(antes.ate)}</span>;
                   })()}
                   <span>média de {pct(t.percentualMedio)} sobre o vendido</span>
-                  {t.mercadoLivre.comissao > 0 && (
-                    <span>· {brl(t.mercadoLivre.comissao)} do Mercado Livre{t.mercadoLivre.aConfirmar > 0 ? ` (${brl(t.mercadoLivre.aConfirmar)} a confirmar)` : ""}</span>
-                  )}
+                  {t.mercadoLivre.confirmada > 0 && <span>· {brl(t.mercadoLivre.confirmada)} do Mercado Livre</span>}
                 </div>
               </div>
             </div>
@@ -527,7 +553,8 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
               <Kpi rotulo="Vendas" valor={numero(t.vendas)} delta={variacao(t.vendas, antes?.vendas)} apoio={`${numero(t.itens)} item(ns) · ${numero(t.compras)} compra(s)`} />
               <Kpi rotulo="Tarifa do Mercado Pago" valor={brl(t.tarifa)} cor={AMBAR}
                 apoio={t.pedidosSemTarifa ? `${t.pedidosSemTarifa} pedido(s) antigo(s) sem tarifa gravada` : "do carrinho, já descontada abaixo"} />
-              <Kpi rotulo="Fica para a FN" valor={brl(t.resultado)} cor={t.resultado < 0 ? VERMELHO : VERDE} apoio="comissão menos a tarifa" />
+              <Kpi rotulo="Fica para a FN" valor={brl(t.resultado)} cor={t.resultado < 0 ? VERMELHO : VERDE}
+                apoio={t.aConfirmar > 0 ? "comissão menos a tarifa, sem o que falta confirmar" : "comissão menos a tarifa"} />
               <Kpi rotulo="A repassar aos parceiros" valor={brl(dados.emAberto.repassar)} cor={dados.emAberto.repassar > 0 ? VERMELHO : AZUL_MARINHO}
                 apoio={`${dados.emAberto.vendasRepassar} venda(s) do carrinho, todas as datas`} />
               <Kpi rotulo="A receber dos parceiros" valor={brl(dados.emAberto.receber)} cor={dados.emAberto.receber > 0 ? AMBAR : AZUL_MARINHO}
@@ -548,7 +575,7 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
             )}
             {(t.semComissao > 0 || t.canceladas > 0) && (
               <Nota cor={AMBAR}>
-                {t.semComissao > 0 && `${t.semComissao} venda(s) do período sem comissão cadastrada — ajuste em Parceiros → Vendas e comissões. `}
+                {t.semComissao > 0 && `${t.semComissao} venda(s) do período sem comissão definida: informe o percentual em "Vendas do período", mais abaixo. `}
                 {t.canceladas > 0 && `${t.canceladas} venda(s) cancelada(s) ficaram fora das somas.`}
               </Nota>
             )}
@@ -579,7 +606,7 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
                           </td>
                           <td style={tdN}>{numero(i.quantidade)}</td>
                           <td style={tdN}>{brl(i.faturamento)}</td>
-                          <td style={{ ...tdN, fontWeight: 700 }}>{brl(i.comissao)}</td>
+                          <td style={{ ...tdN, fontWeight: 700 }}>{brl(i.comissao)}{i.aConfirmar > 0 && <div style={{ fontSize: 11, fontWeight: 400, color: AMBAR }}>{brl(i.aConfirmar)} a confirmar</div>}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -619,7 +646,7 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
             </div>}>
             <p style={{ fontSize: 13, color: TEXTO_APOIO, margin: "0 0 10px" }}>
               Todos os itens dos parceiros aprovados, com o que a FN ganha a cada venda. A comissão é a do próprio item;
-              sem ela, a da categoria na tabela do parceiro; sem categoria, a primeira linha da tabela — a mesma regra do carrinho.
+              sem ela, a da categoria na tabela do parceiro. Parceiro com uma comissão só usa a mesma em tudo. A regra vale igual para o carrinho e para o orçamento.
             </p>
             {catalogo.length === 0 ? <Vazio>{termo ? "Nenhum item com esse nome." : "Nenhum item cadastrado pelos parceiros."}</Vazio> : (
               <div style={{ overflowX: "auto" }}>
@@ -805,11 +832,13 @@ export default function AbaFinanceiroFnHome({ token, apiFetch, notify }) {
                         <td style={td}>{v.cliente || "—"}</td>
                         <td style={tdN}>{brl(v.valor)}</td>
                         <td style={tdN}>
-                          {v.comissao != null ? <>{brl(v.comissao)}<div style={{ fontSize: 11, color: TEXTO_APOIO }}>{pct(v.comissaoPercentual)}</div></> : <span style={{ color: VERMELHO }}>sem comissão</span>}
+                          {v.comissao != null ? <>{brl(v.comissao)}<div style={{ fontSize: 11, color: TEXTO_APOIO }}>{pct(v.comissaoPercentual)}</div></> : v.cancelada ? <span style={{ color: VERMELHO }}>sem comissão</span>
+                            : <DefinirComissao aoSalvar={(p) => definirComissao(v, p)} />}
                         </td>
                         <td style={tdN}>{v.tarifa != null ? brl(v.tarifa) : "—"}</td>
                         <td style={{ ...td, minWidth: 190 }}>
-                          {v.cancelada ? <span style={{ color: TEXTO_APOIO }}>Cancelada</span> : (
+                          {v.cancelada ? <span style={{ color: TEXTO_APOIO }}>Cancelada</span>
+                            : v.comissao == null && !v.acerto.feito ? <span style={{ color: AMBAR, fontWeight: 600 }}>Defina a comissão antes do acerto</span> : (
                             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                               <span style={{ color: v.acerto.feito ? VERDE : (v.acerto.tipo === "repassar" ? VERMELHO : AMBAR), fontWeight: 600 }}>
                                 {({
@@ -863,7 +892,8 @@ export function CardFnHomeNosIndicadores({ token, apiFetch, de = null, ate = nul
       {!t && carregando && <Vazio>Carregando…</Vazio>}
       {t && (
         <GradeKpi>
-          <Kpi rotulo="Comissão da FN" valor={brl(t.comissao)} delta={variacao(t.comissao, antes?.comissao)} apoio={`média de ${pct(t.percentualMedio)}`} />
+          <Kpi rotulo="Comissão da FN" valor={brl(t.comissaoConfirmada)} delta={variacao(t.comissaoConfirmada, antes?.comissaoConfirmada)}
+            apoio={t.aConfirmar > 0 ? `+ ${brl(t.aConfirmar)} a confirmar no Mercado Livre` : `média de ${pct(t.percentualMedio)}`} />
           <Kpi rotulo="Vendido" valor={brl(t.faturamento)} delta={variacao(t.faturamento, antes?.faturamento)} />
           <Kpi rotulo="Itens vendidos" valor={numero(t.itens)} apoio={`${numero(t.vendas)} venda(s)`} />
           <Kpi rotulo="Fica para a FN" valor={brl(t.resultado)} cor={t.resultado < 0 ? VERMELHO : VERDE} apoio="comissão menos a tarifa do Mercado Pago" />

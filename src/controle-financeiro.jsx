@@ -10,7 +10,7 @@
    taxa do ano (R$ 68,17 em 2026) para até 50 pessoas do mesmo empreendimento, válida por 30 dias a partir da emissão.
    Aqui a tela só mostra o que o servidor calculou e manda as ações. Cada pagamento de técnico
    e cada ART emitida vira UMA despesa no Financeiro, lançada pelo próprio sistema. */
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileCheck, Users, Plus, X, Check, RefreshCcw, Search, Trash2, ChevronDown, ChevronRight, Save, Wallet, Settings,
   Repeat, Paperclip, RotateCcw, Edit3, Power,
@@ -1054,8 +1054,10 @@ function CampoComprovante({ arquivos, aoMudar }) {
 }
 
 function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
-  /* Mês que já passou: a data sugerida é a do vencimento; mês corrente ou futuro, hoje. */
-  const dataPadrao = mes < hoje().slice(0, 7) ? fixa.vencimento : hoje();
+  /* De mês que já passou, a conta pode ter sido paga no vencimento e só registrada agora, ou paga hoje, com
+     atraso. As duas datas caem em meses diferentes dos relatórios: quem sabe é a pessoa, com um toque. */
+  const deOutroMes = mes < hoje().slice(0, 7);
+  const dataPadrao = deOutroMes ? "" : hoje();
   const [f, setF] = useState({ valor: valorNoCampo(fixa.valor), data: dataPadrao, formaPagamento: fixa.formaPagamento || "Pix", numeroNf: "", observacoes: "", arquivos: [] });
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const valor = f.valor;
@@ -1065,6 +1067,14 @@ function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
       <div style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MARINHO }}>
         Pagar {fixa.nome} — vencimento {dataBr(fixa.vencimento)}{fixa.valor == null ? " (valor varia: informe o que foi pago)" : ""}
       </div>
+      {deOutroMes && !f.data && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+          Quando ela foi paga?
+          <button type="button" style={{ ...btnLeve, padding: "4px 10px", fontSize: 12.5 }} onClick={() => set("data", fixa.vencimento)}>No vencimento, {dataBr(fixa.vencimento)}</button>
+          <button type="button" style={{ ...btnLeve, padding: "4px 10px", fontSize: 12.5 }} onClick={() => set("data", hoje())}>Hoje</button>
+          <span style={{ color: "#65758b" }}>ou escolha a data abaixo</span>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Valor pago (R$)</label>
           <CampoDinheiro style={{ ...inp, width: 120 }} valor={f.valor} autoFocus={fixa.valor == null} aoMudar={(v) => set("valor", v)} aria-label="Valor pago" /></div>
@@ -1081,7 +1091,7 @@ function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
       </div>
       <CampoComprovante arquivos={f.arquivos} aoMudar={(a) => set("arquivos", a)} />
       <div style={{ display: "flex", gap: 8 }}>
-        <button style={btn} disabled={enviando || !valido} onClick={() => onConfirmar({ ...f, valor })}>
+        <button style={{ ...btn, opacity: enviando || !valido ? 0.5 : 1 }} disabled={enviando || !valido} onClick={() => onConfirmar({ ...f, valor })}>
           <Check size={14} /> {enviando ? "Registrando…" : `Registrar pagamento${valor > 0 ? ` de ${brl(valor)}` : ""}`}
         </button>
         <button style={btnLeve} onClick={onCancelar}>Cancelar</button>
@@ -1135,10 +1145,11 @@ function FormFixa({ inicial, enviando, onSalvar, onCancelar }) {
 
 export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   const [mes, setMes] = useState(() => hoje().slice(0, 7));
-  const [dados, setDados] = useState({ fixas: [], cadastro: [] });
+  const [dados, setDados] = useState({ fixas: [], cadastro: [], atrasadas: [] });
   const [carregando, setCarregando] = useState(false);
   const [carregado, setCarregado] = useState(false);
   const [pagando, setPagando] = useState(null); // id da despesa fixa com o formulário de pagamento aberto
+  const pagarAoAbrir = useRef(null); // a atrasada de outro mês cujo formulário abre quando o mês dela carregar
   const [editando, setEditando] = useState(null); // cadastro em edição (sem id = nova)
   const [enviando, setEnviando] = useState(false);
 
@@ -1148,7 +1159,12 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
     catch (e) { notify(`Não foi possível carregar as despesas fixas: ${e.message}`); }
     setCarregando(false);
   };
-  useEffect(() => { carregar(); setPagando(null); }, [mes]);
+  useEffect(() => {
+    const abrir = pagarAoAbrir.current;
+    pagarAoAbrir.current = null;
+    setPagando(null);
+    carregar().then(() => { if (abrir) setPagando(abrir); });
+  }, [mes]);
 
   const despesaPorId = useMemo(() => Object.fromEntries((fin?.despesas || []).map((d) => [d.id, d])), [fin?.despesas]);
   const anexosDe = (despesaId) => (despesaId ? despesaPorId[despesaId]?.anexos || [] : []);
@@ -1159,12 +1175,12 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
     return ok;
   };
 
-  const pagar = async (fixa, form) => {
+  const pagar = async (fixa, form, confirmado = false) => {
     setEnviando(true);
     try {
       const r = await apiFetch(`/api/financeiro/fixas/${fixa.id}/pagar`, {
         method: "POST", token,
-        body: { competencia: mes, valor: form.valor, data: form.data, formaPagamento: form.formaPagamento, numeroNf: form.numeroNf, observacoes: form.observacoes },
+        body: { competencia: mes, valor: form.valor, data: form.data, formaPagamento: form.formaPagamento, numeroNf: form.numeroNf, observacoes: form.observacoes, confirmado },
       });
       notify(`${fixa.nome}: pagamento de ${brl(r.valor)} registrado ✓${form.arquivos.length ? "" : " — anexe o comprovante quando tiver"}`);
       setPagando(null);
@@ -1172,7 +1188,11 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
          o botão de anexar continua ali. */
       if (form.arquivos.length) await anexar(r.despesaId, form.arquivos);
       await Promise.all([carregar(), fin?.carregar?.()]);
-    } catch (e) { notify(`Não foi possível registrar o pagamento: ${e.message}`); }
+    } catch (e) {
+      /* A nota digitada já está em outra despesa: o servidor pergunta antes de gravar. */
+      if (e.corpo?.codigo === "confirmar" && window.confirm(e.message)) return pagar(fixa, form, true);
+      if (e.corpo?.codigo !== "confirmar") notify(`Não foi possível registrar o pagamento: ${e.message}`);
+    }
     setEnviando(false);
   };
   const desfazer = async (fixa) => {
@@ -1214,6 +1234,8 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   const totalAberto = abertas.reduce((s, f) => s + (f.valor || 0), 0);
   const variaveisAbertas = abertas.filter((f) => f.valor == null).length;
   const vencidas = fixas.filter((f) => f.situacao === "vencida");
+  /* As do mês aberto já estão na tabela, com o selo "vencida". */
+  const deOutrosMeses = (dados.atrasadas || []).filter((a) => a.competencia !== mes);
   const semComprovante = fin?.carregado ? pagas.filter((f) => anexosDe(f.pagamento.despesaId).length === 0).length : 0;
   const modelosLivres = MODELOS_FIXA.filter((m) => !cadastro.some((c) => c.nome.toLowerCase() === m.nome.toLowerCase()));
 
@@ -1225,6 +1247,22 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
           O que a FN paga todo mês — crédito de telefone, marketing, DAS… <strong>Pagar</strong> lança a despesa no Financeiro (entra nos
           relatórios e no ZIP do contador) e o <strong>comprovante</strong> fica anexado nela, na hora ou depois, na mesma linha.
         </p>
+        {deOutrosMeses.length > 0 && (
+          <div style={{ border: "1px solid #F3C6C6", background: "#FFF6F6", borderRadius: 10, padding: "10px 12px", marginBottom: 14 }}>
+            <div style={{ fontWeight: 700, color: VERMELHO, fontSize: 13.5 }}>
+              {deOutrosMeses.length === 1 ? "1 conta atrasada de outro mês" : `${deOutrosMeses.length} contas atrasadas de outros meses`}
+              {deOutrosMeses.some((a) => a.valor) ? ` · ${brl(deOutrosMeses.reduce((s, a) => s + (a.valor || 0), 0))}` : ""}
+            </div>
+            {deOutrosMeses.map((a) => (
+              <div key={`${a.id}|${a.competencia}`} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", padding: "7px 0", borderTop: "1px solid #F7DADA", marginTop: 7, fontSize: 13 }}>
+                <span style={{ flex: "1 1 200px" }}><strong style={{ color: AZUL_MARINHO }}>{a.nome}</strong> · venceu em {dataBr(a.vencimento)}</span>
+                <span>{a.valor != null ? brl(a.valor) : "valor varia"}</span>
+                <button style={{ ...btnLeve, padding: "4px 10px", fontSize: 12.5 }} onClick={() => { pagarAoAbrir.current = a.id; setEditando(null); setMes(a.competencia); }}>Abrir {mesBr(a.competencia)}</button>
+              </div>
+            ))}
+            <div style={{ fontSize: 12, color: "#65758b", marginTop: 7 }}>Já foi paga e lançada em Despesas, ou só começou depois? Corrija o mês de início dela no cadastro, aqui embaixo.</div>
+          </div>
+        )}
         <div style={{ display: "grid", gap: 4, marginBottom: 14, width: "fit-content" }}><label style={lab}>Mês do vencimento</label>
           <input style={inp} type="month" value={mes} onChange={(e) => setMes(e.target.value || hoje().slice(0, 7))} /></div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginBottom: 14 }}>

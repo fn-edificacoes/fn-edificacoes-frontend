@@ -381,6 +381,16 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
 - Regra única em `src/financeiro-regras.js`: o que entra nos indicadores (pessoal e rejeitada
   não entram; parcial entra pela parte empresarial), saúde documental, limite do MEI, CSV/Excel/ZIP.
   Dashboard, relatório e planilha do contador saem dessas mesmas funções.
+- **Pendência de documento** (`contaNaDocumentacao`): despesa que o próprio sistema lança (folha, ART, tarifa do Mercado
+  Pago) não pede nota nem comprovante e tem o selo "Lançada pelo sistema" — com ela na conta, a pendência nunca zerava.
+- **A mesma nota em duas despesas**: o servidor pergunta antes de gravar (`mandarComConfirmacao`), e as que já estavam
+  repetidas aparecem em Notas e Comprovantes (`CardNotasRepetidas`), com "São despesas diferentes".
+- **Notas emitidas pela FN** (Notas e Comprovantes › "Emitidas para clientes", `NotasEmitidas`): cada receita que já
+  conta como faturamento está em Falta emitir, Com nota ou Não precisa, com planilha. O número e a data também ficam em
+  "Editar cliente" (`CamposNotaEmitida`) e na planilha do mês para o contador. Só anota; não decide quem precisa de nota.
+- **Deslocamento** (`despesasDoKm`, `custoMedioPorKm`): o custo do período é o que foi pago, e nada além. A média por km é
+  o combustível — das viagens e o lançado em Despesas por quem registrou km — dividido por todos os km; cada viagem
+  leva a parte dela. Combustível de quem não registrou km aparece à parte, senão encareceria o km dos outros.
 - **A receita sai de `fichaFinanceira(cliente, doc, precoPorChave)`, e de nenhum outro lugar.**
   Setor de cobrança, Indicadores, Receitas, Painel estratégico, Indicadores financeiros, MEI e
   relatórios leem a ficha (direto, ou por `resumirAtendimentos`/`receitaDoPeriodo`). Antes cada
@@ -472,7 +482,9 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
 - `AbaDespesasFixas` (Financeiro › Despesas fixas, só Gerência): o que se paga todo mês — telefone, marketing, DAS…
   Por mês do vencimento: paga / a pagar / vencida, "Pagar" com valor, data, forma e o comprovante (`CampoComprovante`,
   na hora ou depois, na mesma linha) e "Desfazer" (a despesa vai para a Lixeira). Cadastro com modelos prontos (`MODELOS_FIXA`).
-  O pagamento é despesa comum (`fixaId` na lista de Despesas mostra "Despesa fixa · mês").
+  O pagamento é despesa comum (`fixaId` na lista de Despesas mostra "Despesa fixa · mês"). O quadro vermelho no topo
+  lista as atrasadas de **outros** meses; "Abrir MM/AAAA" muda o mês e já abre o pagamento. De mês que passou, a data
+  nasce vazia, com "No vencimento" e "Hoje": sugerir uma delas punha a despesa no mês errado.
 - Não existe mais custo fixo por empreendimento: a coluna saiu de Preços por empreendimento e a
   Rede Nacional mostra o valor do técnico pela regra do dia (`valor_tecnico_regra`).
 - `CardValoresCustos` (Configurações Fiscais): valores do técnico, da ART e o salário fixo do Atendimento. Cada mudança
@@ -738,7 +750,8 @@ todos os itens, itens mais vendidos". Três lugares, um componente:
   Home" leva à tela inteira (`aoAbrirFnHome`).
 
 Na tela: período (este mês, ano, tudo ou um mês) e área (FN Home, FN Clube, tudo); comissão da FN em
-destaque com a variação sobre o período anterior; vendido, vendas, tarifa do Mercado Pago, "fica para a
+destaque com a variação sobre o período anterior — a **confirmada**; a do Mercado Livre que o painel ainda não
+confirmou vem ao lado, em âmbar, e não entra no "fica para a FN" —; vendido, vendas, tarifa do Mercado Pago, "fica para a
 FN" (comissão − tarifa), **a repassar** e **a receber** dos parceiros (todas as datas); gráfico de 12 meses
 da comissão (uma série, tooltip com o mês inteiro, "Ver em tabela"); mais vendidos; por parceiro;
 **comissão de cada item** do catálogo (do item / da categoria / padrão do parceiro, e "você ganha por
@@ -749,6 +762,8 @@ confirmar, cliques e ganho por venda); e a lista de vendas com o acerto:
 - Orçamento: o cliente pagou o parceiro, então é **"Recebi"** (a comissão).
 - Os dois mandam `PATCH /api/vendas/:id` `{ statusComissao: "paga" | "pendente" }`, o mesmo de
   Parceiros → Vendas e comissões, e recarregam.
+- Venda sem comissão (item sem percentual e categoria fora da tabela do parceiro): `DefinirComissao`, o campo de %
+  na própria linha, aqui e em Parceiros → Vendas e comissões. O botão do acerto só aparece depois.
 - Mercado Livre: **"Confirmada"** quando o painel de afiliados confirma a comissão
   (`PATCH /api/financeiro/fn-home/vendas-ml/:id` `{ situacao }`).
 

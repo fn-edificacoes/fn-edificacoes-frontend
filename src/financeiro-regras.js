@@ -71,15 +71,14 @@ export function grupoDoRelatorio(d) {
    "Aguardando conferência" entra: é gasto real que só não foi conferido ainda, e deixá-lo de
    fora faria o resultado do mês melhorar sozinho sempre que a conferência atrasasse. */
 export const contaNosIndicadores = (d) => d && d.statusAprovacao !== "Rejeitada" && d.finalidade !== "pessoal";
-export function valorEmpresarial(d) {
+/* A parte da empresa num número da despesa: o valor, ou os km da viagem. */
+function parteEmpresarial(d, total) {
   if (!contaNosIndicadores(d)) return 0;
-  const v = Number(d.valor) || 0;
-  if (d.finalidade === "parcial") {
-    const pct = d.percentualEmpresarial == null ? 50 : Number(d.percentualEmpresarial);
-    return v * Math.min(100, Math.max(0, pct)) / 100;
-  }
-  return v;
+  if (d.finalidade !== "parcial") return total;
+  const pct = d.percentualEmpresarial == null ? 50 : Number(d.percentualEmpresarial);
+  return total * Math.min(100, Math.max(0, pct)) / 100;
 }
+export const valorEmpresarial = (d) => parteEmpresarial(d, Number(d?.valor) || 0);
 export const somaEmpresarial = (lista) => lista.reduce((s, d) => s + valorEmpresarial(d), 0);
 
 /* ---------- Em que mês a despesa pesa no resultado ----------
@@ -107,13 +106,19 @@ export function partesDaFolha(d) {
 /* ---------- Situação documental de uma despesa ----------
    A ordem é a da gravidade para o contador: sem comprovante nenhum não há o que lançar; sem
    nota há recibo mas não há documento fiscal; nota sem o CNPJ da FN existe mas não é dedutível
-   como despesa da empresa. */
+   como despesa da empresa.
+   O que o próprio sistema lança (folha, técnico, ART, tarifa do Mercado Pago) fica fora desta conta:
+   o valor sai de uma regra daqui, não de um papel que alguém recebeu, e cobrar nota de cada um deixava
+   a pendência sempre acima de zero. Dá para anexar o comprovante assim mesmo. */
+export const lancadaPeloSistema = (d) => !!d?.origem;
+export const contaNaDocumentacao = (d) => contaNosIndicadores(d) && !lancadaPeloSistema(d);
 export const PENDENCIAS_DOC = {
   semComprovante: "Falta comprovante",
   semNota: "Sem nota fiscal",
   notaSemCnpj: "Nota sem CNPJ da FN",
 };
 export function pendenciasDocumentais(d) {
+  if (lancadaPeloSistema(d)) return [];
   const p = [];
   const temAnexo = (d?.anexos?.length || 0) > 0;
   if (!temAnexo) p.push("semComprovante");
@@ -122,8 +127,9 @@ export function pendenciasDocumentais(d) {
   return p;
 }
 export function statusDocumental(d) {
+  if (lancadaPeloSistema(d)) return { chave: "sistema", rotulo: "Lançada pelo sistema", ok: true, todas: ["sistema"] };
   const p = pendenciasDocumentais(d);
-  if (!p.length) return { chave: "completo", rotulo: "Documento completo", ok: true };
+  if (!p.length) return { chave: "completo", rotulo: "Documento completo", ok: true, todas: ["completo"] };
   return { chave: p[0], rotulo: PENDENCIAS_DOC[p[0]], ok: false, todas: p };
 }
 
@@ -133,8 +139,9 @@ export function statusDocumental(d) {
    comprovante conta 3/5, e não "zero" como numa régua de tudo-ou-nada, que esconderia se a
    documentação está melhorando.
    Despesa pessoal fica fora da base: ela não é da empresa, então não é documentação que o
-   contador vá cobrar. "Finalidade empresarial" é a despesa dizer para que serviu — ligada a um
-   atendimento/empreendimento, ou com descrição. */
+   contador vá cobrar. A que o sistema lançou também (ver contaNaDocumentacao). "Finalidade
+   empresarial" é a despesa dizer para que serviu — ligada a um atendimento/empreendimento, ou com
+   descrição. */
 export const CRITERIOS_SAUDE = [
   { chave: "documento", rotulo: "Documento anexado", testa: (d) => (d.anexos?.length || 0) > 0 },
   { chave: "fornecedor", rotulo: "Fornecedor identificado", testa: (d) => !!String(d.fornecedor || "").trim() },
@@ -143,7 +150,7 @@ export const CRITERIOS_SAUDE = [
   { chave: "finalidade", rotulo: "Finalidade empresarial descrita", testa: (d) => !!(d.clienteId || String(d.empreendimento || "").trim() || String(d.servicoRelacionado || "").trim() || String(d.descricao || "").trim().length >= 4) },
 ];
 export function saudeDocumental(lista) {
-  const base = lista.filter(contaNosIndicadores);
+  const base = lista.filter(contaNaDocumentacao);
   const porCriterio = CRITERIOS_SAUDE.map((c) => {
     const ok = base.filter(c.testa).length;
     return { ...c, ok, total: base.length, pct: base.length ? (ok / base.length) * 100 : 0 };
@@ -196,28 +203,31 @@ export function formatarCpfCnpj(v) {
 }
 
 /* ---------- Deslocamentos ----------
-   km e custo por km saem daqui, não do banco, para a regra ficar num lugar só. Viagem sem
-   abastecimento (só o registro de km) não tem valor próprio: o custo dela é estimado pela
-   média de custo por km do período — e a tela diz que é estimativa. */
+   km e custo por km saem daqui, não do banco, para a regra ficar num lugar só. Um tanque cheio paga
+   várias viagens: o custo do período é o que foi abastecido, e nada além disso. A média por km é todo
+   esse dinheiro dividido por todos os km rodados, e o custo de uma viagem é a parte dela (km × média).
+   Antes a média saía só das viagens com abastecimento, e as outras ganhavam um custo estimado por cima
+   do que já estava pago: R$ 200 de gasolina em 6 viagens de 50 km viravam R$ 1.200. */
 export function kmRodados(d) {
   const ini = Number(d?.deslocamento?.kmInicial), fim = Number(d?.deslocamento?.kmFinal);
   return Number.isFinite(ini) && Number.isFinite(fim) && fim > ini ? fim - ini : 0;
 }
+/* Na viagem de uso parcial, só a parte da empresa roda por conta dela, como o valor. */
+export const kmDaEmpresa = (d) => parteEmpresarial(d, kmRodados(d));
 export function custoMedioPorKm(deslocamentos) {
   let km = 0, valor = 0;
-  deslocamentos.forEach((d) => {
-    const k = kmRodados(d), v = valorEmpresarial(d);
-    if (k > 0 && v > 0) { km += k; valor += v; }
-  });
+  deslocamentos.forEach((d) => { km += kmDaEmpresa(d); valor += valorEmpresarial(d); });
   return km > 0 ? valor / km : 0;
 }
-export function calculoDeslocamento(d, mediaKm = 0) {
-  const km = kmRodados(d);
-  const valor = valorEmpresarial(d);
-  const estimado = valor === 0 && km > 0 && mediaKm > 0;
-  const custoTotal = estimado ? km * mediaKm : valor;
-  return { km, custoKm: km > 0 && custoTotal > 0 ? custoTotal / km : 0, custoTotal, estimado };
+/* O que entra na média por km: as viagens e o combustível lançado em Despesas pela nota do posto, sem viagem
+   junto. Esse só conta para quem registrou km no período: o de quem não registrou km nenhum não tem por
+   quanto dividir, e encareceria o km dos outros. */
+export const ehCombustivelSemViagem = (d) => !ehDeslocamento(d) && d?.categoria === "Deslocamento" && d?.subcategoria === "Combustível";
+export function despesasDoKm(despesas) {
+  const comKm = new Set(despesas.filter((d) => kmDaEmpresa(d) > 0).map((d) => d.colaboradorId || ""));
+  return despesas.filter((d) => ehDeslocamento(d) || (ehCombustivelSemViagem(d) && comKm.has(d.colaboradorId || "")));
 }
+export const calculoDeslocamento = (d, mediaKm = 0) => ({ km: kmRodados(d), kmEmpresa: kmDaEmpresa(d), custo: kmDaEmpresa(d) * mediaKm });
 /* Litros, preço por litro e valor: dois deles determinam o terceiro. Devolve só o que dá para
    completar, sem sobrescrever o que a pessoa digitou. */
 export function completarAbastecimento({ valor, litros, precoLitro }) {
@@ -230,6 +240,9 @@ export function completarAbastecimento({ valor, litros, precoLitro }) {
 const num = (v) => { const n = Number(String(v ?? "").replace(",", ".")); return Number.isFinite(n) && n > 0 ? n : 0; };
 const arred = (n, casas) => Math.round(n * 10 ** casas) / 10 ** casas;
 export const ehDeslocamento = (d) => !!d?.deslocamento;
+/* Ir à vistoria custa a viagem registrada e também o pedágio ou estacionamento lançado como despesa
+   comum. A tela de Deslocamentos e os Indicadores somam por aqui. */
+export const ehCustoDeDeslocamento = (d) => ehDeslocamento(d) || d?.categoria === "Deslocamento";
 
 /* ---------- MEI ----------
    R$ 81.000/ano é o teto do MEI em vigor quando este módulo foi escrito. No ano da abertura o

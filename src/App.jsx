@@ -11,7 +11,7 @@ import AbaEmpreendimentosCadastro from "./empreendimentos-lista.jsx";
 import { Building as IconeEmpreendimento, ShoppingBag } from "lucide-react";
 import AbaProdutosMercadoLivre, { SecaoOfertasMercadoLivre, DestaqueLojaFnHome, AbaLojaParaCliente, temRascunhoMercadoLivre } from "./fn-home-mercadolivre.jsx";
 import { VitrineClubeFn, FaixaClubeFn, SeletorRamo, AvisoCasaProntaNoClube, rotuloDoRamo, useClubeVisivel, clubeVisivelParaClientes, AbaVisibilidadeClube } from "./clube-fn.jsx";
-import AbaFinanceiroFnHome, { CardFnHomeNosIndicadores } from "./fn-home-financeiro.jsx";
+import AbaFinanceiroFnHome, { CardFnHomeNosIndicadores, DefinirComissao } from "./fn-home-financeiro.jsx";
 import AbaMapaAtuacao from "./mapa-atuacao.jsx";
 import { usePatologiaVoz, PainelPatologiaVoz, AvisoPendentesVoz } from "./patologia-voz.jsx";
 import AbaCreditosIA from "./ia-creditos.jsx";
@@ -235,6 +235,8 @@ function mapClienteDaApi(c) {
     /* Em que conta o dinheiro caiu (id de /api/contas-recebimento): a PJ do Mercado Pago ou outra
        que a Gerência cadastrou. Só diz onde conferir — a receita é a mesma em qualquer conta. */
     contaRecebimento: c.conta_recebimento || "",
+    /* A nota fiscal que a FN emitiu para este serviço, ou a anotação de que ele não precisa de nota. */
+    nfNumero: c.nf_numero || "", nfEmitidaEm: c.nf_emitida_em || "", nfDispensada: !!c.nf_dispensada,
     /* Um item por pagamento, com a data, a forma e a conta dele; devolução é negativa. Os campos acima
        são o resumo destas linhas, feito no servidor. */
     pagamentos: Array.isArray(c.pagamentos) ? c.pagamentos : [],
@@ -4816,7 +4818,7 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "marketing" && <AbaMarketing />}
         {abaTop === "vendas" && (
           <AbaGerenciaParceiros parceiros={parceiros} parceirosCarregando={parceirosCarregando} atualizarParceiro={atualizarParceiro}
-            vales={vales} valesCarregando={valesCarregando} vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda}
+            vales={vales} valesCarregando={valesCarregando} vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda} recarregarVendas={carregarVendas}
             criarParceiroManual={criarParceiroManual} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
             salvarItemCatalogo={salvarItemCatalogoAdmin} excluirItemCatalogo={excluirItemCatalogoAdmin} notify={notify}
             podeExcluir={perfil === "gerencia"} excluirParceiro={excluirParceiro}
@@ -4852,7 +4854,7 @@ function AppInterno({ session, onLogout }) {
             excluirParceiro={excluirParceiro}
             salvarItemCatalogo={salvarItemCatalogoAdmin} excluirItemCatalogo={excluirItemCatalogoAdmin}
             vales={vales} valesCarregando={valesCarregando}
-            vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda}
+            vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda} recarregarVendas={carregarVendas}
             precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef} carregarEmpreendimentosRef={carregarEmpreendimentosRef}
             padronizarEmpreendimento={padronizarEmpreendimento}
             prospeccao={prospeccao} prospeccaoCarregando={prospeccaoCarregando} atualizarProspeccao={atualizarProspeccao}
@@ -5680,6 +5682,16 @@ function camposAlterados(original = {}, editado = {}) {
   }
   return patch;
 }
+/* A nota que a FN emitiu. Sem número a data não quer dizer nada, e sai junto; a data não nasce como "hoje"
+   porque a nota pode ser antiga, e uma data inventada iria para a planilha do contador. */
+function CamposNotaEmitida({ numero, emitidaEm, aoMudar }) {
+  return (
+    <>
+      <Field label="Nº da nota fiscal emitida pela FN" value={numero || ""} onChange={(v) => aoMudar({ numero: v, emitidaEm: v.trim() ? emitidaEm || "" : "" })} />
+      <Field label="Data da nota" type="date" value={emitidaEm || ""} disabled={!String(numero || "").trim()} onChange={(v) => aoMudar({ numero, emitidaEm: v })} />
+    </>
+  );
+}
 function CamposCadastroCliente({ dados, onChange }) {
   const set = (patch) => onChange({ ...dados, ...patch });
   return (
@@ -5738,6 +5750,8 @@ function CamposCadastroCliente({ dados, onChange }) {
             <option value="1">Concluído</option>
           </select>
         </div>
+        <CamposNotaEmitida numero={dados.nfNumero} emitidaEm={dados.nfEmitidaEm}
+          aoMudar={(n) => set({ nfNumero: n.numero, nfEmitidaEm: n.emitidaEm })} />
       </Grid>
       <Area label="Observações" value={dados.observacoes} onChange={(v) => set({ observacoes: v })} rows={2} />
     </>
@@ -14236,8 +14250,10 @@ function CardProspeccaoParceiros({ empresas = [], carregando, onAtualizar, onAdi
   );
 }
 
-function AbaGerenciaParceiros({ parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, podeExcluir = false, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas = [], vendasCarregando, atualizarVenda, notify, token, perfil, decidirComissaoItem, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite }) {
+function AbaGerenciaParceiros({ parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, podeExcluir = false, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas = [], vendasCarregando, atualizarVenda, recarregarVendas, notify, token, perfil, decidirComissaoItem, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite }) {
   const [cadastrando, setCadastrando] = useState(false);
+  /* A comissão e o acerto também se mudam em FN Home › Vendas e comissões: a lista se relê ao abrir. */
+  useEffect(() => { recarregarVendas?.(); }, []);
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <CardIndicadoresParceiros parceiros={parceiros} vales={vales} valesCarregando={valesCarregando} vendas={vendas} />
@@ -14312,13 +14328,14 @@ function CardVendasComissoes({ vendas, carregando, atualizarVenda, notify }) {
                     <td style={{ padding: "8px 10px" }}>{v.servico_titulo || "—"}</td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>{fmtReal(v.valor_venda)}</td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
-                      {v.comissao_valor != null ? `${fmtReal(v.comissao_valor)} (${Number(v.comissao_percentual)}%)` : <span style={{ color: "#C62828" }}>sem comissão cadastrada</span>}
+                      {v.comissao_valor != null ? `${fmtReal(v.comissao_valor)} (${String(Number(v.comissao_percentual)).replace(".", ",")}%)`
+                        : <DefinirComissao aoSalvar={async (p) => { if (await atualizarVenda(v.id, { comissaoPercentual: p })) notify("Comissão definida ✓"); }} />}
                     </td>
                     <td style={{ padding: "8px 10px" }}><Selo valor={STATUS_COMISSAO_LABEL[v.status_comissao] || v.status_comissao} /></td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
                       {salvandoId === v.id ? <Loader2 size={15} className="spin" /> : v.status_comissao === "paga" ? (
                         <button className="btn-ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={() => marcarPendente(v.id)}>Desfazer</button>
-                      ) : (
+                      ) : v.comissao_valor == null ? <span style={{ fontSize: 12, color: "#B26A00", fontWeight: 600 }}>Defina a comissão</span> : (
                         <button className="btn-solid" style={{ width: "auto", padding: "5px 10px", fontSize: 12 }} onClick={() => marcarPaga(v.id)}>Marcar paga</button>
                       )}
                     </td>
@@ -15174,6 +15191,7 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
   const ehGerencia = perfil === "gerencia";
   const [despesas, setDespesas] = useState([]);
   const [receitas, setReceitas] = useState([]);
+  const [notasRepetidas, setNotasRepetidas] = useState([]); // grupos de ids com a mesma nota (o servidor compara)
   const [config, setConfig] = useState({});
   const [carregando, setCarregando] = useState(false);
   const [carregado, setCarregado] = useState(false);
@@ -15187,6 +15205,7 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
         ehGerencia ? apiFetch("/api/financeiro/receitas", { token }) : Promise.resolve({ receitas: [] }),
       ]);
       setDespesas(rd.despesas || []);
+      setNotasRepetidas(rd.notasRepetidas || []);
       setConfig(rc.config || {});
       setReceitas(rr.receitas || []);
       setCarregado(true);
@@ -15198,15 +15217,26 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
   const trocar = (d) => setDespesas((atual) => (atual.some((x) => x.id === d.id) ? atual.map((x) => (x.id === d.id ? d : x)) : [d, ...atual]));
 
   /* Devolve a despesa gravada (ou null): o cadastro rápido precisa do id para anexar a foto
-     logo em seguida. */
-  const salvarDespesa = async (dados, id) => {
+     logo em seguida. Nota que já está em outra despesa volta como pergunta, e só grava com o sim. */
+  const salvarDespesa = async (dados, id, perguntar) => {
+    const mandar = (corpo) => (id
+      ? apiFetch(`/api/financeiro/despesas/${id}`, { method: "PATCH", token, body: corpo })
+      : apiFetch("/api/financeiro/despesas", { method: "POST", token, body: corpo }));
+    const r = await mandarComConfirmacao(mandar, dados, {
+      perguntar, notify: (m) => notify(`Não foi possível salvar a despesa: ${m}`),
+      titulo: "Esta nota já está lançada", confirmar: id ? "Salvar mesmo assim" : "Lançar mesmo assim",
+    });
+    if (!r) return null;
+    trocar(r.despesa);
+    if (notasRepetidas.length) carregar();
+    return r.despesa;
+  };
+  const conferirNotas = async (ids) => {
     try {
-      const r = id
-        ? await apiFetch(`/api/financeiro/despesas/${id}`, { method: "PATCH", token, body: dados })
-        : await apiFetch("/api/financeiro/despesas", { method: "POST", token, body: dados });
-      trocar(r.despesa);
-      return r.despesa;
-    } catch (e) { notify(`Não foi possível salvar a despesa: ${e.message}`); return null; }
+      await apiFetch("/api/financeiro/despesas/notas-conferidas", { method: "POST", token, body: { ids } });
+      setNotasRepetidas((atual) => atual.filter((g) => !g.some((id) => ids.includes(id))));
+      notify("Anotado ✓: são despesas diferentes.");
+    } catch (e) { notify(`Não foi possível gravar: ${e.message}`); }
   };
   /* Foto de celular sai com 4–8 MB; reduzida para 1600px fica legível (número da nota, CNPJ)
      e cabe folgada no limite do servidor. PDF vai como está. */
@@ -15260,15 +15290,23 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
       notify("Despesa excluída: foi para a Lixeira.", desfazer(r, aoVoltar));
     } catch (e) { notify(`Não foi possível excluir: ${e.message}`); }
   };
-  const salvarReceita = async (dados, id) => {
+  const salvarReceita = async (dados, id, aviso = "Receita salva ✓") => {
     try {
       const r = id
         ? await apiFetch(`/api/financeiro/receitas/${id}`, { method: "PATCH", token, body: dados })
         : await apiFetch("/api/financeiro/receitas", { method: "POST", token, body: dados });
       setReceitas((atual) => (id ? atual.map((x) => (x.id === id ? r.receita : x)) : [r.receita, ...atual]));
-      notify("Receita salva ✓");
+      notify(aviso);
       return true;
     } catch (e) { notify(`Não foi possível salvar a receita: ${e.message}`); return false; }
+  };
+  /* "Não precisa de nota" para várias receitas de uma vez. Devolve false quando o servidor recusa. */
+  const dispensarNotas = async (ids) => {
+    try {
+      const r = await apiFetch("/api/financeiro/notas-emitidas/dispensar", { method: "POST", token, body: ids });
+      setReceitas((atual) => atual.map((x) => (r.receitas.includes(x.id) ? { ...x, nfDispensada: true } : x)));
+      return true;
+    } catch (e) { notify(`Não foi possível gravar: ${e.message}`); return false; }
   };
   const excluirReceita = async (id) => {
     try {
@@ -15286,8 +15324,8 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
     } catch (e) { notify(`Não foi possível salvar: ${e.message}`); return false; }
   };
 
-  return { ehGerencia, despesas, receitas, config, carregando, carregado, carregar, salvarDespesa, anexar, removerAnexo,
-    baixarAnexo, abrirAnexo, decidir, excluir, salvarReceita, excluirReceita, salvarConfig };
+  return { ehGerencia, despesas, receitas, notasRepetidas, conferirNotas, config, carregando, carregado, carregar, salvarDespesa, anexar, removerAnexo,
+    baixarAnexo, abrirAnexo, decidir, excluir, salvarReceita, excluirReceita, dispensarNotas, salvarConfig };
 }
 
 /* Aviso do limite do MEI por e-mail. Roda uma vez por sessão da Gerência, quando cadastros,
@@ -15434,6 +15472,9 @@ function SeloFin({ texto, cor, fundo, title }) {
 }
 function SeloDocumental({ despesa }) {
   const s = Fin.statusDocumental(despesa);
+  if (s.chave === "sistema") {
+    return <SeloFin texto={s.rotulo} cor="#4a5a70" fundo={CINZA_CLARO} title="O sistema não cobra nota nem comprovante deste lançamento. Se você tiver o arquivo, pode anexar assim mesmo." />;
+  }
   return s.ok
     ? <SeloFin texto="✅ Documento completo" cor="#1B7F4B" fundo="#E6F4EC" />
     : <SeloFin texto={`⚠️ ${s.rotulo}`} cor="#B26A00" fundo="#FFF4E0" title={s.todas.map((k) => Fin.PENDENCIAS_DOC[k]).join(" · ")} />;
@@ -15457,14 +15498,15 @@ function AvisoFin({ tom = "atencao", children }) {
 
 /* ---------- Alertas automáticos ----------
    Só dizem o que falta e onde. Nenhum deles muda a despesa sozinho. */
-function AlertasFinanceiro({ despesas = [], ehGerencia = false }) {
-  const empresariais = despesas.filter(Fin.contaNosIndicadores);
-  const semDoc = empresariais.filter((d) => !(d.anexos?.length)).length;
-  const semCnpj = empresariais.filter((d) => String(d.numeroNf || "").trim() && d.nfCnpjFn !== true).length;
+function AlertasFinanceiro({ despesas = [], ehGerencia = false, repetidas = 0 }) {
+  const cobradas = despesas.filter(Fin.contaNaDocumentacao);
+  const semDoc = cobradas.filter((d) => !(d.anexos?.length)).length;
+  const semCnpj = cobradas.filter((d) => String(d.numeroNf || "").trim() && d.nfCnpjFn !== true).length;
   const pessoais = despesas.filter((d) => d.finalidade === "pessoal" && d.statusAprovacao !== "Rejeitada").length;
   const aguardando = despesas.filter((d) => d.statusAprovacao === "Aguardando conferência").length;
   const corrigir = despesas.filter((d) => d.statusAprovacao === "Necessita correção").length;
   const itens = [];
+  if (repetidas) itens.push(["erro", `${repetidas === 1 ? "1 nota aparece" : `${repetidas} notas aparecem`} em mais de uma despesa, e o gasto pode estar contando em dobro. Confira em Notas e Comprovantes.`]);
   if (semDoc) itens.push(["atencao", semDoc === 1 ? "Existe 1 despesa sem documentação." : `Existem ${semDoc} despesas sem documentação.`]);
   if (semCnpj) itens.push(["atencao", semCnpj === 1 ? "1 despesa empresarial não possui o CNPJ da FN informado na nota." : `${semCnpj} despesas empresariais não possuem o CNPJ da FN informado na nota.`]);
   if (pessoais) itens.push(["info", pessoais === 1 ? "1 despesa foi classificada como pessoal e não é considerada nos indicadores empresariais." : `${pessoais} despesas foram classificadas como pessoais e não são consideradas nos indicadores empresariais.`]);
@@ -15525,6 +15567,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
   const [arquivos, setArquivos] = useState([]);
   const [salvando, setSalvando] = useState(false);
   const [erro, setErro] = useState("");
+  const [perguntar, pergunta] = usePergunta();
   const set = (campo, valor) => setF((x) => ({ ...x, [campo]: valor }));
   const setDesl = (campo, valor) => setF((x) => {
     const deslocamento = { ...x.deslocamento, [campo]: valor };
@@ -15549,11 +15592,14 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
     setF((x) => ({ ...x, clienteId: id, ...(c ? { empreendimento: c.empreendimento || x.empreendimento, vinculoTipo: tipoVinculoDoCliente(c) } : {}) }));
   };
 
-  /* Prévia do cálculo da viagem, com a mesma regra da tela de Deslocamentos. */
-  const previaDesl = comDeslocamento ? Fin.calculoDeslocamento({
-    valor: f.valor || 0, finalidade: f.finalidade, percentualEmpresarial: numeroSimples(f.percentualEmpresarial),
+  /* Prévia do cálculo da viagem, com a mesma regra da tela de Deslocamentos: a média do mês dela, já
+     contando com ela. */
+  const viagem = comDeslocamento ? {
+    colaboradorId: f.colaboradorId || usuarioAtual?.id || "", valor: f.valor || 0, finalidade: f.finalidade, percentualEmpresarial: numeroSimples(f.percentualEmpresarial || 50),
     deslocamento: { kmInicial: km("kmInicial"), kmFinal: km("kmFinal") },
-  }, Fin.custoMedioPorKm(fin.despesas.filter(Fin.ehDeslocamento))) : null;
+  } : null;
+  const mediaDoMes = viagem ? Fin.custoMedioPorKm(Fin.despesasDoKm([viagem, ...fin.despesas.filter((d) => Fin.contaNosIndicadores(d) && d.id !== inicial?.id && String(d.data).slice(0, 7) === String(f.data).slice(0, 7))])) : 0;
+  const previaDesl = viagem ? Fin.calculoDeslocamento(viagem, mediaDoMes) : null;
   const completarAbastecimento = () => {
     const extra = Fin.completarAbastecimento({ valor: f.valor || "", litros: f.deslocamento.litros, precoLitro: f.deslocamento.precoLitro });
     if (extra.valor != null) set("valor", extra.valor);
@@ -15584,7 +15630,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
     };
     delete corpo.anexos;
     setSalvando(true);
-    const salva = await fin.salvarDespesa(corpo, editando ? inicial.id : null);
+    const salva = await fin.salvarDespesa(corpo, editando ? inicial.id : null, perguntar);
     if (!salva) { setSalvando(false); return; }
     let falhas = 0;
     for (const arq of arquivos) { if (!(await fin.anexar(salva.id, arq))) falhas += 1; }
@@ -15608,7 +15654,10 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
       onChange={(e) => { const lista = [...(e.target.files || [])]; if (lista.length) setArquivos((a) => [...a, ...lista]); e.target.value = ""; }} />
   );
 
+  /* A pergunta da nota repetida fica fora do fundo escuro do formulário: dentro dele, o clique nela
+     chegaria ao fundo e fecharia tudo o que a pessoa digitou. */
   return (
+    <>
     <div className="no-print" style={{ ...overlay, alignItems: telaEstreita ? "stretch" : "center", padding: telaEstreita ? 0 : 20 }} onClick={onFechar}>
       <div onClick={(e) => e.stopPropagation()}
         style={{ ...modal, maxWidth: 720, maxHeight: telaEstreita ? "100vh" : "92vh", overflowY: "auto", borderRadius: telaEstreita ? 0 : 14 }}>
@@ -15735,9 +15784,9 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
               <button type="button" className="btn-mini" style={{ justifySelf: "start" }} onClick={completarAbastecimento}>Completar litros / preço / valor</button>
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                 <CartaoIndicador titulo="Km rodados" valor={previaDesl.km ? previaDesl.km.toLocaleString("pt-BR") : "—"} />
-                <CartaoIndicador titulo="Custo por km" valor={previaDesl.custoKm ? Fin.brl(previaDesl.custoKm) : "—"} />
-                <CartaoIndicador titulo="Custo do deslocamento" valor={previaDesl.custoTotal ? Fin.brl(previaDesl.custoTotal) : "—"}
-                  apoio={previaDesl.estimado ? "estimado pela média de custo por km" : f.finalidade === "parcial" ? "só a parte empresarial" : null} />
+                <CartaoIndicador titulo="Custo médio por km no mês" valor={mediaDoMes ? Fin.brl(mediaDoMes) : "—"} apoio="todo o combustível ÷ km rodados" />
+                <CartaoIndicador titulo="Parte desta viagem" valor={previaDesl.custo ? Fin.brl(previaDesl.custo) : "—"}
+                  apoio={f.finalidade === "parcial" ? "km da empresa × custo médio" : "km × custo médio"} />
               </div>
             </div>
           )}
@@ -15841,6 +15890,8 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
         </div>
       </div>
     </div>
+    {pergunta}
+    </>
   );
 }
 
@@ -15951,8 +16002,7 @@ function useFiltroDespesas(despesas, clientesPorId = {}) {
     if (categoria && d.categoria !== categoria) return false;
     if (aprovacao && d.statusAprovacao !== aprovacao) return false;
     if (documento) {
-      const s = Fin.statusDocumental(d);
-      if (documento === "completo" ? !s.ok : !(s.todas || []).includes(documento)) return false;
+      if (!Fin.statusDocumental(d).todas.includes(documento)) return false;
     }
     if (termo) {
       const alvo = [d.descricao, d.fornecedor, d.fornecedorDocumento, d.numeroNf, d.subcategoria, d.empreendimento, d.servicoRelacionado, d.colaboradorNome, clientesPorId[d.clienteId]?.nome].join(" ").toLowerCase();
@@ -15984,6 +16034,7 @@ function useFiltroDespesas(despesas, clientesPorId = {}) {
           <option value="semNota">⚠️ Sem nota fiscal</option>
           <option value="notaSemCnpj">⚠️ Nota sem CNPJ da FN</option>
           <option value="semComprovante">⚠️ Falta comprovante</option>
+          <option value="sistema">Lançada pelo sistema</option>
         </select>
       </div>
     </div>
@@ -16012,7 +16063,7 @@ function AbaFinDespesas({ fin, clientes = [], usuarios = [], usuarioAtual, telaE
         <button className="btn-solid" style={{ background: AZUL_MARINHO }} onClick={() => setEditando({ despesa: null, modo: "deslocamento" })}><Car size={15} /> Deslocamento</button>
         <button className="btn-solid" style={{ background: "#fff", color: AZUL_MEDIO, border: `1px solid ${CINZA_BORDA}` }} onClick={fin.carregar}><RefreshCcw size={15} className={fin.carregando ? "spin" : ""} /></button>
       </div>
-      <AlertasFinanceiro despesas={fin.despesas.filter((d) => dentroDoPeriodo(d.data, filtro.periodo))} ehGerencia />
+      <AlertasFinanceiro despesas={fin.despesas.filter((d) => dentroDoPeriodo(d.data, filtro.periodo))} ehGerencia repetidas={fin.notasRepetidas.length} />
 
       {aguardando.length > 0 && (
         <Card icon={ClipboardCheck} titulo={`Aguardando conferência (${aguardando.length})`}>
@@ -16084,30 +16135,203 @@ function AbaMinhasDespesas({ fin, clientes = [], usuarioAtual, telaEstreita, not
   );
 }
 
+/* A mesma nota em mais de uma despesa, do que já estava lançado antes de o sistema perguntar. Quem decide é
+   a Gerência: excluir a que sobra, ou dizer que são despesas diferentes (parcelas da mesma nota). */
+function CardNotasRepetidas({ fin, clientesPorId, onEditar }) {
+  const porId = useMemo(() => Object.fromEntries(fin.despesas.map((d) => [d.id, d])), [fin.despesas]);
+  const grupos = fin.notasRepetidas.map((ids) => ids.map((id) => porId[id]).filter(Boolean)).filter((g) => g.length > 1);
+  if (!grupos.length) return null;
+  return (
+    <Card icon={AlertTriangle} titulo={`Nota lançada mais de uma vez (${grupos.length})`}>
+      <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
+        O mesmo número de nota está em mais de uma despesa. Se for a mesma compra, o gasto conta em dobro: exclua a que sobra.
+        Se forem despesas diferentes, como duas parcelas, toque em "São despesas diferentes" e o aviso some.
+      </p>
+      <div style={{ display: "grid", gap: 14 }}>
+        {grupos.map((g) => (
+          <div key={g[0].id} style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 12, padding: 12 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+              <strong style={{ flex: 1, color: AZUL_MARINHO, fontSize: 14 }}>Nota {g[0].numeroNf}{g[0].fornecedor ? ` · ${g[0].fornecedor}` : ""}</strong>
+              <button className="btn-mini" onClick={() => fin.conferirNotas(g.map((d) => d.id))}>São despesas diferentes</button>
+            </div>
+            <TabelaDespesas lista={g} fin={fin} clientesPorId={clientesPorId} onEditar={onEditar} />
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 /* ============================================================
    Notas e Comprovantes — a central de documentos
    ============================================================ */
-function AbaFinNotas({ fin, clientes = [], usuarios = [], usuarioAtual, telaEstreita, notify }) {
+function AbaFinNotas(props) {
+  const [lado, setLado] = useState("despesas");
+  return (
+    <div style={{ display: "grid", gap: 16 }}>
+      <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Notas e Comprovantes</h2>
+      <LadosDaTela nome="Notas e Comprovantes" lado={lado} aoMudar={setLado}
+        opcoes={[["despesas", "Das despesas", FileCheck], ["emitidas", "Emitidas para clientes", FileText]]} />
+      {lado === "despesas" ? <NotasDasDespesas {...props} /> : <NotasEmitidas {...props} />}
+    </div>
+  );
+}
+
+/* O que vai na planilha: o número, "Não precisa" ou nada (falta emitir). */
+const textoDaNota = (numero, dispensada) => numero || (dispensada ? "Não precisa" : "");
+
+/* As notas que a FN emite. O outro lado desta tela cobra a nota das despesas; este diz de quais vistorias,
+   ART/TRT e outras receitas a nota já saiu, e quanto falta. A lista é o faturamento por competência, o mesmo
+   dos Indicadores financeiros: serviço que ainda não aconteceu nem foi pago não pede nota.
+   Quando a nota é obrigatória quem diz é a contabilidade. O sistema só anota. */
+function NotasEmitidas({ fin, clientes = [], docs = [], precos = [], updCliente, recarregarClientes, notify }) {
+  const [periodo, setPeriodo] = useState(PERIODO_TUDO);
+  const [filtro, setFiltro] = useState("falta");
+  const [busca, setBusca] = useState("");
+  const [perguntar, pergunta] = usePergunta();
+  const abertura = fin.config?.dataAbertura || "";
+  const linhas = useMemo(() => {
+    const r = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo, base: "cobrado", aPartirDe: abertura });
+    return [
+      ...r.lancamentos.map(({ c, valor, dia }) => ({
+        id: c.id, cadastro: true, dia, valor, nome: c.nome, documento: c.cpf, servico: c.servico,
+        lugar: [c.empreendimento, c.blocoTorre, c.apartamento].filter(Boolean).join(" · "), numero: c.nfNumero, emitidaEm: c.nfEmitidaEm, dispensada: c.nfDispensada,
+      })),
+      ...r.avulsas.map((x) => ({
+        id: x.id, cadastro: false, dia: x.data, valor: Number(x.valor) || 0, nome: x.clienteNome || x.descricao, documento: "", servico: x.clienteNome ? `${x.servico} · ${x.descricao}` : x.servico,
+        lugar: x.empreendimento, numero: x.numeroNf, emitidaEm: x.nfEmitidaEm, dispensada: x.nfDispensada,
+      })),
+    ].sort((a, b) => String(b.dia).localeCompare(String(a.dia)));
+  }, [clientes, docs, precos, fin.receitas, periodo, abertura]);
+
+  const grupoDe = (x) => (x.numero ? "comNota" : x.dispensada ? "dispensada" : "falta");
+  const termo = semAcentoMinusculo(busca);
+  const procuradas = linhas.filter((x) => !termo || semAcentoMinusculo([x.nome, x.servico, x.lugar, x.numero, x.documento].join(" ")).includes(termo));
+  const grupos = [["falta", "Falta emitir"], ["comNota", "Com nota"], ["dispensada", "Não precisa"]].map(([id, rotulo]) => {
+    const lista = procuradas.filter((x) => grupoDe(x) === id);
+    return { id, rotulo, lista, total: arred(lista.reduce((s, x) => s + x.valor, 0)) };
+  });
+  const { lista, total } = grupos.find((g) => g.id === filtro);
+  const longa = useListaLonga(lista, 50, `${filtro}|${termo}|${JSON.stringify(periodo)}`);
+
+  const salvar = async (x, nota) => {
+    const aviso = nota.numero ? `Nota ${nota.numero} anotada ✓` : nota.dispensada ? "Marcado: não precisa de nota ✓" : "Voltou para “Falta emitir” ✓";
+    if (!x.cadastro) return fin.salvarReceita({ numeroNf: nota.numero, nfEmitidaEm: nota.emitidaEm, nfDispensada: nota.dispensada }, x.id, aviso);
+    const ok = await updCliente(x.id, { nfNumero: nota.numero, nfEmitidaEm: nota.emitidaEm, nfDispensada: nota.dispensada });
+    if (ok) notify(aviso);
+    return ok;
+  };
+  const dispensarTodas = async () => {
+    const sim = await perguntar({
+      titulo: "Marcar todos como “não precisa de nota”?", confirmar: `Marcar os ${lista.length}`,
+      mensagem: `Os ${lista.length} serviços desta lista (${Fin.brl(total)}) saem de “Falta emitir”. Confirme antes com a contabilidade. Dá para voltar atrás em cada um, em “Não precisa”.`,
+    });
+    if (!sim) return;
+    const ids = (cadastro) => lista.filter((x) => x.cadastro === cadastro).map((x) => x.id);
+    if (!(await fin.dispensarNotas({ clientes: ids(true), receitas: ids(false) }))) return;
+    await recarregarClientes?.();
+    notify(`${lista.length} serviços marcados como “não precisa de nota” ✓`);
+  };
+  const baixar = () => Fin.baixarBlob(Fin.gerarXlsx(lista, [
+    ["Data do serviço", (x) => Fin.dataBr(x.dia)], ["Cliente", (x) => x.nome], ["CPF/CNPJ", (x) => Fin.formatarCpfCnpj(x.documento)], ["Serviço", (x) => x.servico],
+    ["Empreendimento", (x) => x.lugar], ["Valor", (x) => x.valor], ["Nota fiscal emitida", (x) => textoDaNota(x.numero, x.dispensada)], ["Data da nota", (x) => Fin.dataBr(x.emitidaEm)],
+  ], "Notas emitidas"), `notas-emitidas-fn-${filtro === "falta" ? "falta-emitir" : filtro === "comNota" ? "com-nota" : "nao-precisa"}.xlsx`);
+
+  return (
+    <Card icon={FileText} titulo="Notas emitidas pela FN">
+      <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
+        Vistorias, ART/TRT e outras receitas que já contam como faturamento{abertura ? ` desde a abertura do CNPJ (${Fin.dataBr(abertura)})` : ""}.
+        Anote aqui o número e a data da nota que a FN emitiu. Quando a nota é obrigatória, quem diz é a contabilidade: o sistema só anota.
+      </p>
+      <FiltroPeriodo periodo={periodo} aoMudar={setPeriodo} anos={anosDasDespesas([], fin.receitas, clientes, docs)} />
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0" }}>
+        {grupos.map((g) => (
+          <button key={g.id} type="button" aria-pressed={filtro === g.id} onClick={() => setFiltro(g.id)}
+            style={{ textAlign: "left", flex: "1 1 150px", borderRadius: 10, padding: "9px 12px", cursor: "pointer", background: filtro === g.id ? "#EEF4FF" : "#fff", border: `1px solid ${filtro === g.id ? AZUL_MEDIO : CINZA_BORDA}` }}>
+            <span style={{ display: "block", fontSize: 12, color: "#65758b", fontWeight: 600 }}>{g.rotulo} ({g.lista.length})</span>
+            <strong style={{ fontSize: 16, color: g.id === "falta" && g.lista.length ? "#B26A00" : AZUL_MARINHO }}>{Fin.brl(g.total)}</strong>
+          </button>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+        <input style={{ ...inp, flex: "1 1 200px" }} placeholder="Buscar por cliente, empreendimento ou nota" value={busca} onChange={(e) => setBusca(e.target.value)} aria-label="Buscar nota emitida" />
+        <button className="btn-mini" onClick={baixar} disabled={!lista.length}><Download size={13} /> Planilha</button>
+        {filtro === "falta" && lista.length > 1 && <button className="btn-mini" style={{ background: "#fff", color: AZUL_MEDIO, border: `1px solid ${CINZA_BORDA}` }} onClick={dispensarTodas}>Marcar todos: não precisa</button>}
+      </div>
+      {lista.length === 0
+        ? <p style={{ fontSize: 13.5, color: "#65758b", margin: "10px 0 0" }}>{filtro === "falta" ? "Nada falta emitir neste recorte." : "Nada neste recorte."}</p>
+        : longa.visiveis.map((x) => <LinhaNotaEmitida key={`${x.id}|${grupoDe(x)}`} x={x} aoSalvar={salvar} />)}
+      {longa.rodape}
+      {pergunta}
+    </Card>
+  );
+}
+
+function LinhaNotaEmitida({ x, aoSalvar }) {
+  const [corrigindo, setCorrigindo] = useState(false);
+  const [numero, setNumero] = useState(x.numero || "");
+  const [emitidaEm, setEmitidaEm] = useState(x.emitidaEm || "");
+  const [gravando, setGravando] = useState(false);
+  const gravar = async (nota) => { setGravando(true); if (await aoSalvar(x, nota)) setCorrigindo(false); setGravando(false); };
+  const leve = { background: "#fff", color: "#4a5a70", border: `1px solid ${CINZA_BORDA}` };
+  const formulario = corrigindo || (!x.numero && !x.dispensada);
+  return (
+    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", padding: "10px 0", borderTop: `1px solid ${CINZA_CLARO}` }}>
+      <div style={{ flex: "1 1 230px", minWidth: 0, fontSize: 13 }}>
+        <strong style={{ color: AZUL_MARINHO }}>{x.nome || "—"}</strong>
+        <div style={{ fontSize: 11.5, color: "#65758b" }}>{[Fin.dataBr(x.dia), x.servico, x.lugar].filter(Boolean).join(" · ")}</div>
+      </div>
+      <strong style={{ fontSize: 13, whiteSpace: "nowrap" }}>{Fin.brl(x.valor)}</strong>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flex: "0 1 auto" }}>
+        {formulario ? (
+          <>
+            <input style={{ ...inp, width: 110 }} placeholder="Nº da nota" value={numero} onChange={(e) => setNumero(e.target.value)} aria-label={`Número da nota de ${x.nome}`} />
+            <input style={{ ...inp, width: 140 }} type="date" max={Fin.hojeIso()} value={emitidaEm} onChange={(e) => setEmitidaEm(e.target.value)} aria-label={`Data da nota de ${x.nome}`} />
+            <button className="btn-mini" disabled={gravando || !numero.trim() || !emitidaEm} title={!numero.trim() || !emitidaEm ? "Preencha o número e a data da nota" : ""}
+              onClick={() => gravar({ numero: numero.trim(), emitidaEm, dispensada: false })}>Salvar</button>
+            {corrigindo
+              ? <>
+                  <button className="btn-mini" style={{ ...leve, color: "#C62828" }} disabled={gravando} onClick={() => gravar({ numero: "", emitidaEm: "", dispensada: false })}>Apagar nota</button>
+                  <button className="btn-mini" style={leve} disabled={gravando} onClick={() => { setNumero(x.numero || ""); setEmitidaEm(x.emitidaEm || ""); setCorrigindo(false); }}>Cancelar</button>
+                </>
+              : <button className="btn-mini" style={leve} disabled={gravando} onClick={() => gravar({ numero: "", emitidaEm: "", dispensada: true })}>Não precisa</button>}
+          </>
+        ) : x.numero ? (
+          <>
+            <span style={{ fontSize: 13 }}>Nota <strong>{x.numero}</strong> · {x.emitidaEm ? Fin.dataBr(x.emitidaEm) : <span style={{ color: "#B26A00", fontWeight: 600 }}>sem data</span>}</span>
+            <button className="btn-mini" style={leve} onClick={() => setCorrigindo(true)}>Corrigir</button>
+          </>
+        ) : (
+          <button className="btn-mini" style={leve} disabled={gravando} onClick={() => gravar({ numero: "", emitidaEm: "", dispensada: false })}>Precisa de nota</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function NotasDasDespesas({ fin, clientes = [], usuarios = [], usuarioAtual, telaEstreita, notify }) {
   const clientesPorId = useMemo(() => indexarClientes(clientes), [clientes]);
   const filtro = useFiltroDespesas(fin.despesas, clientesPorId);
   const [editando, setEditando] = useState(null);
   const lista = filtro.filtradas.filter((d) => d.statusAprovacao !== "Rejeitada");
-  const contagem = { completo: 0, semNota: 0, notaSemCnpj: 0, semComprovante: 0 };
-  lista.filter(Fin.contaNosIndicadores).forEach((d) => {
-    const s = Fin.statusDocumental(d);
-    if (s.ok) contagem.completo += 1; else s.todas.forEach((k) => { contagem[k] += 1; });
-  });
+  const contagem = { completo: 0, semNota: 0, notaSemCnpj: 0, semComprovante: 0, sistema: 0 };
+  lista.filter(Fin.contaNosIndicadores).forEach((d) => { Fin.statusDocumental(d).todas.forEach((k) => { contagem[k] += 1; }); });
   const th = { textAlign: "left", padding: "8px 10px", fontSize: 11.5, color: "#65758b", fontWeight: 700, borderBottom: `1px solid ${CINZA_BORDA}`, whiteSpace: "nowrap" };
   const td = { padding: "9px 10px", borderBottom: `1px solid ${CINZA_CLARO}`, fontSize: 13, verticalAlign: "top" };
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Notas e Comprovantes</h2>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
         <CartaoIndicador titulo="✅ Documento completo" valor={contagem.completo} cor="#1B7F4B" />
         <CartaoIndicador titulo="⚠️ Sem nota fiscal" valor={contagem.semNota} cor="#B26A00" />
         <CartaoIndicador titulo="⚠️ Nota sem CNPJ da FN" valor={contagem.notaSemCnpj} cor="#B26A00" />
         <CartaoIndicador titulo="⚠️ Falta comprovante" valor={contagem.semComprovante} cor="#C62828" />
       </div>
+      {contagem.sistema > 0 && (
+        <p style={{ fontSize: 12.5, color: "#65758b", margin: "-6px 0 0" }}>
+          {contagem.sistema === 1 ? "1 lançamento do próprio sistema (folha, ART ou tarifa) fica" : `${contagem.sistema} lançamentos do próprio sistema (folha, ART, tarifa) ficam`} fora desta conta: neles o sistema não cobra nota nem comprovante.
+        </p>
+      )}
+      <CardNotasRepetidas fin={fin} clientesPorId={clientesPorId} onEditar={setEditando} />
       <Card icon={FileCheck} titulo="Documentos das despesas">
         {filtro.controles(anosDasDespesas(fin.despesas), { mostrarAprovacao: false })}
         <div style={{ overflowX: "auto", marginTop: 14 }}>
@@ -16163,18 +16387,19 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
   const [editando, setEditando] = useState(null);
   const viagens = fin.despesas.filter((d) => Fin.ehDeslocamento(d) && d.statusAprovacao !== "Rejeitada" && dentroDoPeriodo(d.data, periodo));
   const empresariais = viagens.filter(Fin.contaNosIndicadores);
-  /* A média de custo por km sai só das viagens com abastecimento E quilometragem — é ela que
-     estima o custo das viagens registradas sem abastecer. */
-  const mediaKm = Fin.custoMedioPorKm(empresariais);
+  const doPeriodo = fin.despesas.filter((d) => Fin.contaNosIndicadores(d) && Fin.ehCustoDeDeslocamento(d) && dentroDoPeriodo(d.data, periodo));
+  const doKm = Fin.despesasDoKm(doPeriodo);
+  const mediaKm = Fin.custoMedioPorKm(doKm);
   const calculos = Object.fromEntries(viagens.map((d) => [d.id, Fin.calculoDeslocamento(d, mediaKm)]));
-  const kmTotal = empresariais.reduce((s, d) => s + calculos[d.id].km, 0);
-  const combustivel = Fin.somaEmpresarial(empresariais);
-  const custoViagens = empresariais.reduce((s, d) => s + calculos[d.id].custoTotal, 0);
-  /* Outros gastos de deslocamento (pedágio, estacionamento, aplicativo) lançados como despesa
-     comum também são custo de ir à vistoria. */
-  const outrosDesl = Fin.somaEmpresarial(fin.despesas.filter((d) => !Fin.ehDeslocamento(d) && d.categoria === "Deslocamento" && dentroDoPeriodo(d.data, periodo)));
+  const kmTotal = empresariais.reduce((s, d) => s + calculos[d.id].kmEmpresa, 0);
+  /* O combustível vem das viagens e das notas do posto lançadas em Despesas. Pedágio, estacionamento e
+     aplicativo lançados como despesa comum também são custo de ir à vistoria. */
+  const abastecido = Fin.somaEmpresarial(empresariais);
+  const emDespesas = Fin.somaEmpresarial(doPeriodo.filter(Fin.ehCombustivelSemViagem));
+  const semKm = abastecido + emDespesas - Fin.somaEmpresarial(doKm);
+  const outrosDesl = Fin.somaEmpresarial(doPeriodo) - abastecido - emDespesas;
   const { vistorias } = receitaDoPeriodo({ clientes, docs, precos, periodo });
-  const custoTotalDesl = custoViagens + outrosDesl;
+  const custoTotalDesl = Fin.somaEmpresarial(doPeriodo);
 
   const th = { textAlign: "left", padding: "8px 10px", fontSize: 11.5, color: "#65758b", fontWeight: 700, borderBottom: `1px solid ${CINZA_BORDA}`, whiteSpace: "nowrap" };
   const td = { padding: "9px 10px", borderBottom: `1px solid ${CINZA_CLARO}`, fontSize: 13, verticalAlign: "top" };
@@ -16190,9 +16415,11 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
       </Card>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
         <CartaoIndicador titulo="Km rodados" valor={n(kmTotal, 0)} apoio="uso empresarial" />
-        <CartaoIndicador titulo="Combustível" valor={Fin.brl(combustivel)} />
-        <CartaoIndicador titulo="Custo médio por km" valor={mediaKm ? Fin.brl(mediaKm) : "—"} />
-        <CartaoIndicador titulo="Custo total de deslocamento" valor={Fin.brl(custoTotalDesl)} apoio={outrosDesl ? `inclui ${Fin.brl(outrosDesl)} de pedágio, estacionamento etc.` : null} />
+        <CartaoIndicador titulo="Combustível" valor={Fin.brl(abastecido + emDespesas)}
+          apoio={!emDespesas ? "abastecido nas viagens" : !abastecido ? "lançado em Despesas" : `${Fin.brl(abastecido)} nas viagens e ${Fin.brl(emDespesas)} lançados em Despesas`} />
+        <CartaoIndicador titulo="Custo médio por km" valor={mediaKm ? Fin.brl(mediaKm) : "—"}
+          apoio={semKm > 0.004 ? `fora ${Fin.brl(semKm)} de quem não registrou km` : "combustível ÷ km rodados"} />
+        <CartaoIndicador titulo="Custo total de deslocamento" valor={Fin.brl(custoTotalDesl)} apoio={outrosDesl > 0.004 ? `inclui ${Fin.brl(outrosDesl)} de pedágio, estacionamento e outros` : null} />
         <CartaoIndicador titulo="Custo de deslocamento por vistoria" valor={vistorias ? Fin.brl(custoTotalDesl / vistorias) : "—"} apoio={`${vistorias} vistoria(s) no período`} />
       </div>
       {viagens.some((d) => d.finalidade === "pessoal") && (
@@ -16205,7 +16432,7 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
               <thead><tr>
                 <th style={th}>Data</th><th style={th}>Veículo / motorista</th><th style={th}>Trajeto</th><th style={{ ...th, textAlign: "right" }}>Km</th>
                 <th style={{ ...th, textAlign: "right" }}>Abastecido</th><th style={{ ...th, textAlign: "right" }}>Litros · R$/L</th>
-                <th style={{ ...th, textAlign: "right" }}>Custo/km</th><th style={{ ...th, textAlign: "right" }}>Custo total</th><th style={th}>Uso</th><th style={th}>Documento</th>
+                <th style={{ ...th, textAlign: "right" }}>Parte no custo</th><th style={th}>Uso</th><th style={th}>Documento</th>
               </tr></thead>
               <tbody>
                 {viagens.map((d) => {
@@ -16218,11 +16445,10 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
                       <td style={td}>{x.veiculo || "—"}<div style={{ fontSize: 11.5, color: "#65758b" }}>{x.motorista || d.colaboradorNome}</div></td>
                       <td style={td}>{[x.origem, x.destino].filter(Boolean).join(" → ") || "—"}
                         <div style={{ fontSize: 11.5, color: "#65758b" }}>{[x.motivo, cliente?.nome, d.empreendimento].filter(Boolean).join(" · ")}</div></td>
-                      <td style={{ ...td, textAlign: "right" }}>{n(c.km, 0)}</td>
+                      <td style={{ ...td, textAlign: "right" }}>{n(c.km, 0)}{d.finalidade === "parcial" && c.km > 0 && <div style={{ fontSize: 10.5, color: "#65758b" }}>{n(c.kmEmpresa, 0)} da empresa</div>}</td>
                       <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>{d.valor ? Fin.brl(d.valor) : "—"}</td>
                       <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>{n(x.litros)} · {x.precoLitro ? Fin.brl(x.precoLitro) : "—"}</td>
-                      <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>{c.custoKm ? Fin.brl(c.custoKm) : "—"}</td>
-                      <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{c.custoTotal ? Fin.brl(c.custoTotal) : "—"}{c.estimado && <div style={{ fontSize: 10.5, color: "#B26A00", fontWeight: 600 }}>estimado</div>}</td>
+                      <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{c.custo ? Fin.brl(c.custo) : "—"}</td>
                       <td style={td}>{d.finalidade === "pessoal" ? "Pessoal" : d.finalidade === "parcial" ? `Parcial (${d.percentualEmpresarial ?? 50}%)` : "100% empresa"}</td>
                       <td style={td}><SeloDocumental despesa={d} /></td>
                     </tr>
@@ -16232,6 +16458,12 @@ function AbaFinDeslocamentos({ fin, clientes = [], docs = [], precos = [], usuar
             </table>
           )}
         </div>
+        {mediaKm > 0 && (
+          <p style={{ fontSize: 12, color: "#65758b", margin: "10px 0 0" }}>
+            Um abastecimento paga várias viagens. "Parte no custo" divide o combustível do período pelos km de cada viagem
+            ({Fin.brl(mediaKm)} por km); somadas, as partes dão os {Fin.brl(Fin.somaEmpresarial(doKm))} pagos.
+          </p>
+        )}
       </Card>
       {editando && (
         <ModalDespesa inicial={editando.despesa} modo="deslocamento" fin={fin} clientes={clientes} usuarios={usuarios} usuarioAtual={usuarioAtual}
@@ -16642,7 +16874,8 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
      despesa, como em Notas e Comprovantes. */
   const empresariais = despesasNoResultado(fin.despesas, periodo, base);
   const doPeriodo = fin.despesas.filter((d) => dentroDoPeriodo(d.data, periodo));
-  const comDocumento = doPeriodo.filter(Fin.contaNosIndicadores);
+  /* Sem as que o sistema lançou: delas não se cobra nota nem comprovante. */
+  const comDocumento = doPeriodo.filter(Fin.contaNaDocumentacao);
   /* A folha ainda a pagar no período entra nas despesas, como no relatório mensal — o total
      daqui e o de lá não podem sair de contas diferentes. */
   const folha = useFolhaEmAberto({ token, apiFetch, meses: mesesDoPeriodo(periodo, anosDasDespesas(fin.despesas, fin.receitas)), ativo: fin.ehGerencia !== false });
@@ -16667,9 +16900,7 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
     const deVistoria = c ? ehTrabalhoDeVistoria(c) : d.vinculoTipo === "Vistoria" || d.vinculoTipo === "Revistoria";
     return deVistoria ? s + Fin.valorEmpresarial(d) : s;
   }, folha.vistorias);
-  const mediaKm = Fin.custoMedioPorKm(empresariais.filter(Fin.ehDeslocamento));
-  const custoDesl = empresariais.filter((d) => d.categoria === "Deslocamento")
-    .reduce((s, d) => s + (Fin.ehDeslocamento(d) ? Fin.calculoDeslocamento(d, mediaKm).custoTotal : Fin.valorEmpresarial(d)), 0);
+  const custoDesl = Fin.somaEmpresarial(empresariais.filter(Fin.ehCustoDeDeslocamento));
 
   /* A folha paga já é despesa de "Profissionais e Prestadores"; a ainda a pagar soma ali, para as
      barras fecharem com o total. */
@@ -16754,7 +16985,7 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
             ))}
           </div>
         </div>
-        <p style={{ fontSize: 12, color: "#65758b", margin: "12px 0 0" }}>🟢 90–100% Excelente · 🟡 70–89% Atenção · 🔴 abaixo de 70% Documentação insuficiente. Cada despesa empresarial vale cinco pontos, um por critério.</p>
+        <p style={{ fontSize: 12, color: "#65758b", margin: "12px 0 0" }}>🟢 90–100% Excelente · 🟡 70–89% Atenção · 🔴 abaixo de 70% Documentação insuficiente. Cada despesa empresarial vale cinco pontos, um por critério. As lançadas pelo próprio sistema (folha, ART, tarifa) ficam fora.</p>
       </Card>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 16 }}>
@@ -16989,7 +17220,7 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
    Receitas — o Financeiro de sempre + o que não passa por vistoria
    ============================================================ */
 function CardOutrasReceitas({ fin, notify }) {
-  const vazio = { data: Fin.hojeIso(), descricao: "", valor: null, servico: "Reforma", clienteNome: "", empreendimento: "", recebido: true, numeroNf: "", observacoes: "" };
+  const vazio = { data: Fin.hojeIso(), descricao: "", valor: null, servico: "Reforma", clienteNome: "", empreendimento: "", recebido: true, numeroNf: "", nfEmitidaEm: "", observacoes: "" };
   const [f, setF] = useState(null);
   const [excluindo, setExcluindo] = useState(null);
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
@@ -17021,7 +17252,7 @@ function CardOutrasReceitas({ fin, notify }) {
             </div>
             <Field label="Cliente" value={f.clienteNome} onChange={(v) => set("clienteNome", v)} />
             <Field label="Empreendimento" value={f.empreendimento} onChange={(v) => set("empreendimento", v)} />
-            <Field label="Número da NF emitida" value={f.numeroNf} onChange={(v) => set("numeroNf", v)} />
+            <CamposNotaEmitida numero={f.numeroNf} emitidaEm={f.nfEmitidaEm} aoMudar={(n) => setF((x) => ({ ...x, numeroNf: n.numero, nfEmitidaEm: n.emitidaEm }))} />
             <div style={cell()}>
               <label style={lab}>Recebido?</label>
               <BotaoSimNao valor={f.recebido} onChange={(v) => set("recebido", v !== false)} />
@@ -17415,28 +17646,33 @@ const soDigitosDe = (s) => String(s || "").replace(/\D/g, "");
 /* A aba do Mercado Pago tem dois lados: a conciliação da conta e o financeiro das vendas do FN
    Home, cujo carrinho recebe nessa mesma conta (pedido da Gerência, out/2026). O financeiro do FN
    Home também abre por FN Home → Vendas e comissões — é a mesma tela (src/fn-home-financeiro.jsx). */
+/* Dois assuntos na mesma tela: opcoes = [[id, rótulo, Ícone]]. */
+function LadosDaTela({ nome, opcoes, lado, aoMudar }) {
+  return (
+    <div role="tablist" aria-label={nome} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      {opcoes.map(([id, rotulo, Icone]) => {
+        const ativo = lado === id;
+        return (
+          <button key={id} type="button" role="tab" aria-selected={ativo} onClick={() => aoMudar(id)}
+            style={{
+              display: "inline-flex", alignItems: "center", gap: 7, padding: "8px 14px", borderRadius: 9, cursor: "pointer",
+              fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap",
+              background: ativo ? AZUL_MEDIO : "#fff", color: ativo ? "#fff" : AZUL_MARINHO,
+              border: `1px solid ${ativo ? AZUL_MEDIO : CINZA_BORDA}`,
+            }}>
+            <Icone size={15} /> {rotulo}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 function AbaMercadoPago(props) {
   const [lado, setLado] = useState("conciliacao");
-  const aba = (id, rotulo, Icone) => {
-    const ativo = lado === id;
-    return (
-      <button key={id} type="button" role="tab" aria-selected={ativo} onClick={() => setLado(id)}
-        style={{
-          display: "inline-flex", alignItems: "center", gap: 7, padding: "8px 14px", borderRadius: 9, cursor: "pointer",
-          fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap",
-          background: ativo ? AZUL_MEDIO : "#fff", color: ativo ? "#fff" : AZUL_MARINHO,
-          border: `1px solid ${ativo ? AZUL_MEDIO : CINZA_BORDA}`,
-        }}>
-        <Icone size={15} /> {rotulo}
-      </button>
-    );
-  };
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      <div role="tablist" aria-label="Mercado Pago" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {aba("conciliacao", "Conciliação da conta", Scale)}
-        {aba("fn-home", "Financeiro do FN Home", Wallet)}
-      </div>
+      <LadosDaTela nome="Mercado Pago" lado={lado} aoMudar={setLado}
+        opcoes={[["conciliacao", "Conciliação da conta", Scale], ["fn-home", "Financeiro do FN Home", Wallet]]} />
       {lado === "conciliacao"
         ? <AbaConciliacaoMercadoPago {...props} />
         : <AbaFinanceiroFnHome token={props.token} apiFetch={apiFetch} notify={props.notify} />}
@@ -17615,11 +17851,13 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
           conta: contaDoPagamento(p),
           comprovante: devolucao ? "" : p.mpPaymentId ? "Mercado Pago" : comprovantes ? `Sim (${comprovantes})` : "Não",
           valor, taxa, liquido: arred(valor - taxa), ids: p.mpPaymentId || "", origem: devolucao ? "Devolução ao cliente" : "Atendimento",
+          nota: textoDaNota(c.nfNumero, c.nfDispensada), notaEm: c.nfEmitidaEm,
         };
       });
       receita.avulsas.filter((x) => receita.valorAvulsa(x) > 0).forEach((x) => linhas.push({
         data: x.data, cliente: x.clienteNome || "", documento: "", servico: x.servico || x.descricao, empreendimento: x.empreendimento || "",
         forma: "", conta: "", comprovante: "", valor: arred(receita.valorAvulsa(x)), taxa: 0, liquido: arred(receita.valorAvulsa(x)), ids: "", origem: "Outras receitas",
+        nota: textoDaNota(x.numeroNf, x.nfDispensada), notaEm: x.nfEmitidaEm,
       }));
       linhas.sort((a, b) => String(a.data).localeCompare(String(b.data)));
       const soma = (k) => arred(linhas.reduce((s, l) => s + (Number(l[k]) || 0), 0));
@@ -17630,6 +17868,7 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
         ["Conta de recebimento", (l) => l.conta], ["Comprovante", (l) => l.comprovante],
         ["Valor recebido", (l) => l.valor], ["Tarifa Mercado Pago", (l) => l.taxa], ["Valor líquido", (l) => l.liquido],
         ["Pagamento no Mercado Pago", (l) => l.ids], ["Origem", (l) => l.origem],
+        ["Nota fiscal emitida", (l) => l.nota], ["Data da nota", (l) => Fin.dataBr(l.notaEm)],
       ];
       Fin.baixarBlob(Fin.gerarXlsx(linhas, colunas, "Recebimentos"), `recebimentos-fn-${mes}.xlsx`);
     } catch (e) { notify(`Não foi possível gerar a planilha: ${e.message}`); }
@@ -18029,7 +18268,7 @@ function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = []
   if (sub === "fin-fixas") return <AbaDespesasFixas token={token} apiFetch={apiFetch} notify={notify} fin={fin} />;
   if (sub === "fin-conferencia") return <AbaConferenciaPagamentos clientes={clientes} docs={docs} precos={precos} updCliente={updCliente} notify={notify} />;
   if (sub === "fin-conciliacao") return <AbaMercadoPago token={token} fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} recarregarClientes={recarregarClientes} />;
-  if (sub === "fin-notas") return <AbaFinNotas {...comum} />;
+  if (sub === "fin-notas") return <AbaFinNotas {...comum} docs={docs} precos={precos} updCliente={updCliente} recarregarClientes={recarregarClientes} />;
   if (sub === "fin-deslocamentos") return <AbaFinDeslocamentos {...comum} docs={docs} precos={precos} />;
   if (sub === "fin-relatorios") return <AbaFinRelatorios fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} token={token} />;
   if (sub === "fin-indicadores") return <AbaFinIndicadores fin={fin} clientes={clientes} docs={docs} precos={precos} token={token} />;
@@ -19327,7 +19566,7 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   );
 }
 
-function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
+function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarregarVendas, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, painelPatologias, painelPatologiasCarregando, painelPatologiasIndisponivel, carregarPainelPatologias, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
   if (sub === "painel" || sub === "indicadores") {
     const painelEstrategico = <AbaGerenciaPainelEstrategico dentroDosIndicadores={sub === "indicadores"} clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
       avaliacoes={avaliacoes} prospeccao={prospeccao} prospeccaoParceiros={prospeccaoParceiros}
@@ -19394,7 +19633,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
         <AbaGerenciaParceiros parceiros={parceiros} parceirosCarregando={parceirosCarregando} atualizarParceiro={atualizarParceiro}
           criarParceiroManual={criarParceiroManual} podeExcluir excluirParceiro={excluirParceiro}
           salvarItemCatalogo={salvarItemCatalogo} excluirItemCatalogo={excluirItemCatalogo}
-          vales={vales} valesCarregando={valesCarregando} vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda}
+          vales={vales} valesCarregando={valesCarregando} vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda} recarregarVendas={recarregarVendas}
           notify={notify} token={token} perfil={perfil} decidirComissaoItem={decidirComissaoItem}
           prospeccaoParceiros={prospeccaoParceiros} prospeccaoParceirosCarregando={prospeccaoParceirosCarregando}
           atualizarProspeccaoParceiro={atualizarProspeccaoParceiro} adicionarEmpresaProspeccao={adicionarEmpresaProspeccao}
@@ -21833,7 +22072,7 @@ function CardVendasParceiro({ vendas, carregando }) {
                     <td style={{ padding: "8px 10px" }}>{v.servico_titulo || "—"}</td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>{fmtReal(v.valor_venda)}</td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
-                      {v.comissao_valor != null ? `${fmtReal(v.comissao_valor)} (${Number(v.comissao_percentual)}%)` : "—"}
+                      {v.comissao_valor != null ? `${fmtReal(v.comissao_valor)} (${String(Number(v.comissao_percentual)).replace(".", ",")}%)` : "—"}
                     </td>
                     <td style={{ padding: "8px 10px" }}><Selo valor={STATUS_COMISSAO_LABEL[v.status_comissao] || v.status_comissao} /></td>
                   </tr>
