@@ -18,6 +18,7 @@ import {
 import { CATEGORIAS, CATEGORIAS_DESPESA, FORMAS_PAGAMENTO } from "./financeiro-regras.js";
 import { AnexoArtVistoria, lerArquivoComoDataUrl } from "./documentacao-construtora.jsx";
 import CampoDinheiro from "./campo-dinheiro.jsx";
+import { acaoDesfazer } from "./lixeira.jsx";
 
 const AZUL_MEDIO = "#2C75B5";
 const AZUL_MARINHO = "#12335B";
@@ -634,11 +635,12 @@ export function AbaFolhaPagamento({ token, apiFetch, notify, fin, usuarios = [] 
     await Promise.all([carregar(), form.lancarDespesa ? fin?.carregar?.() : null]);
   };
   const desfazer = async (pagamento) => {
-    if (!window.confirm(`Desfazer o pagamento de ${brl(pagamento.valor)} de ${dataBr(pagamento.pagoEm)}? O que ele pagou volta para "a pagar".`)) return;
+    if (!window.confirm(`Desfazer o pagamento de ${brl(pagamento.valor)} de ${dataBr(pagamento.pagoEm)}? O que ele pagou volta para "a pagar"${pagamento.despesaId ? ", e a despesa vai para a Lixeira, com o comprovante, se houver" : ""}.`)) return;
     try {
-      await apiFetch(`/api/folha/pagamentos/${pagamento.id}`, { method: "DELETE", token });
-      notify("Pagamento desfeito");
-      await Promise.all([carregar(), pagamento.despesaId ? fin?.carregar?.() : null]);
+      const r = await apiFetch(`/api/folha/pagamentos/${pagamento.id}`, { method: "DELETE", token });
+      const reler = () => Promise.all([carregar(), pagamento.despesaId ? fin?.carregar?.() : null]);
+      notify("Pagamento desfeito", r.lixeiraId ? acaoDesfazer({ apiFetch, token, notify, lixeiraId: r.lixeiraId, aoMudar: reler }) : null);
+      await reler();
     } catch (e) { notify(e.message); }
   };
   const lancarExtra = async (p) => {
@@ -1155,8 +1157,8 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   };
   const desfazer = async (fixa) => {
     const n = anexosDe(fixa.pagamento.despesaId).length;
-    if (!window.confirm(`Desfazer o pagamento de ${fixa.nome} (${brl(fixa.pagamento.valor)})? A despesa sai do Financeiro${n ? ` e ${n > 1 ? "os comprovantes são apagados" : "o comprovante é apagado"}` : ""}, e o mês volta para "a pagar".`)) return;
-    await fin.excluir(fixa.pagamento.despesaId);
+    if (!window.confirm(`Desfazer o pagamento de ${fixa.nome} (${brl(fixa.pagamento.valor)})? A despesa${n ? ` e ${n > 1 ? "os comprovantes" : "o comprovante"} vão` : " vai"} para a Lixeira, e o mês volta para "a pagar".`)) return;
+    await fin.excluir(fixa.pagamento.despesaId, () => carregar());
     await carregar();
   };
 

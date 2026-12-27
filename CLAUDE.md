@@ -120,6 +120,7 @@ src/indicador-vistorias.jsx Gerência › Indicadores: vistorias por mês/semana
 src/indicadores-resumo.jsx  Gerência › Indicadores: "Como a FN está agora" e "Ritmo das vistorias"
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
 src/laudos-prazos.jsx       Gerência › Vistoria › Prazos dos laudos: todo laudo pendente pós-vistoria, por técnico
+src/lixeira.jsx             a janela única de excluir, os cadastros de um prédio fora da lista e Gerência › Sistema › Lixeira
 src/colaboradores.jsx       Gerência › Equipe › Colaboradores: ficha por pessoa (painel, folha, documentos, perfil) e cadastro de colaborador novo — só lê/grava em rotas que já existem (/api/users, /api/folha, credenciais)
 ```
 
@@ -457,7 +458,7 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   quando o pagamento já foi lançado à mão em Despesas. `SalariosFixos` tem o mês de início ("Desde").
 - `AbaDespesasFixas` (Financeiro › Despesas fixas, só Gerência): o que se paga todo mês — telefone, marketing, DAS…
   Por mês do vencimento: paga / a pagar / vencida, "Pagar" com valor, data, forma e o comprovante (`CampoComprovante`,
-  na hora ou depois, na mesma linha) e "Desfazer" (exclui a despesa). Cadastro com modelos prontos (`MODELOS_FIXA`).
+  na hora ou depois, na mesma linha) e "Desfazer" (a despesa vai para a Lixeira). Cadastro com modelos prontos (`MODELOS_FIXA`).
   O pagamento é despesa comum (`fixaId` na lista de Despesas mostra "Despesa fixa · mês").
 - Não existe mais custo fixo por empreendimento: a coluna saiu de Preços por empreendimento e a
   Rede Nacional mostra o valor do técnico pela regra do dia (`valor_tecnico_regra`).
@@ -904,6 +905,22 @@ PDF e envia à construtora dias antes da vistoria (ver o CLAUDE.md do backend). 
 - **Portal do cliente**: `MinhasArts`, logo abaixo de Meus contratos — só aparece com PDF anexado.
 - **Gerência › Construtoras e documentos**: vistorias com o que falta e a situação do envio (prévia do PDF,
   "Enviar agora"/"Reenviar"), e-mails e antecedência de cada construtora, e documentos de cada técnico.
+
+## Excluir e a Lixeira
+
+`src/lixeira.jsx` (auditoria de 26/12/2026). Quem decide é o servidor (`src/lixeira.js` no backend); a tela pergunta
+antes e mostra a resposta.
+
+- **`useExclusao`** (uma vez, no `AppInterno`): `pedirExclusao("cadastro" | "registro" | "documento", id)` abre a janela
+  com o que impede ou o que vai junto e devolve se saiu. `delCliente`, `delDoc` e `excluirDocumentoArt` são isso.
+  **Não abra um `ConfirmModal` próprio para excluir** nem tire a linha da tela antes da resposta: com a exclusão
+  recusada, ela sumia e não voltava.
+- **"Desfazer" no recado**: `notify(texto, acaoDesfazer({ … lixeiraId, aoMudar }))`, por 12 segundos. O Financeiro, a
+  folha e as despesas fixas usam o mesmo.
+- **Padronização de empreendimentos**: o "Excluir cadastros" que apagava todos virou "Ver cadastros"
+  (`JanelaCadastrosDoGrupo`): um por um, com o motivo de quem não pode sair e nenhum marcado.
+- **Sistema › Lixeira** (`TelaLixeira`, só Gerência): restaurar e "Apagar de vez". Este é para o pedido de exclusão de
+  dados do cliente, e não tem volta.
 
 ## Convenções
 

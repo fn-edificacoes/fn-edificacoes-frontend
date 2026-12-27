@@ -25,6 +25,7 @@ import IndicadorVistorias from "./indicador-vistorias.jsx";
 import { AgoraNaFn, RitmoDasVistorias } from "./indicadores-resumo.jsx";
 import IndicadorDocumentacao, { lerPedidos, usePedidosFiltrados, PrazoDoPedido } from "./indicador-documentacao.jsx";
 import AbaLaudosPrazos from "./laudos-prazos.jsx";
+import TelaLixeira, { useExclusao, acaoDesfazer, JanelaCadastrosDoGrupo } from "./lixeira.jsx";
 import {
   FileText, Plus, Trash2, Camera, X, Printer, Save, FolderOpen,
   Building2, User, ClipboardList, ChevronDown, ChevronRight, ChevronLeft, Check,
@@ -2808,6 +2809,7 @@ const GERENCIA_MENU_LATERAL = [
   { titulo: "Sistema", itens: [
     { aba: "gerencia", sub: "reformas", label: "Reformas", Icon: Building2 },
     { aba: "gerencia", sub: "importacao", label: "Importar base", Icon: Upload },
+    { aba: "gerencia", sub: "lixeira", label: "Lixeira", Icon: Trash2 },
     { aba: "usuarios", label: "Usuários", Icon: UserCog },
   ] },
 ];
@@ -2897,10 +2899,12 @@ function AppInterno({ session, onLogout }) {
   /* O recado fica o tempo de ser lido: "Salvo ✓" 2 segundos, o que explica o que fazer até 9.
      O relógio do recado anterior é cancelado — era ele que apagava o novo antes da hora. */
   const relogioDoRecado = useRef(null);
-  const notify = (m) => {
+  const [acaoDoRecado, setAcaoDoRecado] = useState(null); // { rotulo, fazer }: o "Desfazer" do que acabou de sair
+  const notify = (m, acao = null) => {
     clearTimeout(relogioDoRecado.current);
     setToast(m);
-    relogioDoRecado.current = setTimeout(() => setToast(""), Math.min(9000, Math.max(2200, String(m).length * 60)));
+    setAcaoDoRecado(acao?.fazer ? acao : null);
+    relogioDoRecado.current = setTimeout(() => setToast(""), acao?.fazer ? 12000 : Math.min(9000, Math.max(2200, String(m).length * 60)));
   };
 
   /* ---- Financeiro: despesas e controle fiscal ---- */
@@ -2944,11 +2948,13 @@ function AppInterno({ session, onLogout }) {
       return false;
     }
   };
-  const delDoc = async (id) => {
-    setDocs((atual) => atual.filter((d) => d.id !== id));
-    try { await apiFetch(`/api/docs/${id}`, { method: "DELETE", token }); }
-    catch (e) { notify(`Não foi possível excluir: ${e.message}`); }
-  };
+  /* Excluir cadastro, registro ou documento: a janela pergunta ao servidor o que impede e o que vai junto,
+     e o que sai vai para a Lixeira (src/lixeira.jsx). Devolvem se saiu. A tela só tira a linha depois da
+     resposta: antes ela sumia e, com a exclusão recusada, não voltava. */
+  const [pedirExclusao, janelaExclusao] = useExclusao({ apiFetch, token, perfil, notify, aoMudar: () => recarregarBase() });
+  const delDoc = (id) => pedirExclusao("registro", id);
+  const delCliente = (id) => pedirExclusao("cadastro", id);
+  const excluirDocumentoArt = (id) => pedirExclusao("documento", id);
 
   /* ---- Cliente: cadastros (lidos via API — cadastro em si acontece na tela pública, sem login) ---- */
   const [clientes, setClientes] = useState([]);
@@ -3072,12 +3078,6 @@ function AppInterno({ session, onLogout }) {
     } catch (e) { notify(`Não foi possível padronizar: ${e.message}`); }
   };
 
-  /* Exclusão definitiva — só Gerência tem essa opção na tela. */
-  const delCliente = async (id) => {
-    setClientes((atual) => atual.filter((c) => c.id !== id));
-    try { await apiFetch(`/api/clientes/${id}`, { method: "DELETE", token }); notify("Cliente excluído"); }
-    catch (e) { notify(`Não foi possível excluir: ${e.message}`); carregarClientes(); }
-  };
   /* "Esqueci minha senha" do cliente não é self-service — ele fala com o suporte pelo
      WhatsApp e a Gerência define a senha nova aqui (cria a conta na hora, se ele nunca
      tinha tido uma). */
@@ -3102,13 +3102,6 @@ function AppInterno({ session, onLogout }) {
     await apiFetch("/api/documentos-art", { method: "POST", token, body: dados });
     notify("Documento anexado ✓");
     await Promise.all([carregarDocumentosArt(), carregarClientes()]);
-  };
-  const excluirDocumentoArt = async (id) => {
-    try {
-      await apiFetch(`/api/documentos-art/${id}`, { method: "DELETE", token });
-      notify("Documento removido");
-      await Promise.all([carregarDocumentosArt(), carregarClientes()]);
-    } catch (e) { notify(`Não foi possível remover: ${e.message}`); }
   };
 
   /* ---- Qualidade: avaliações que os clientes deixaram (nota + comentário) ---- */
@@ -4855,7 +4848,7 @@ function AppInterno({ session, onLogout }) {
             vales={vales} valesCarregando={valesCarregando}
             vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda}
             precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef} carregarEmpreendimentosRef={carregarEmpreendimentosRef}
-            padronizarEmpreendimento={padronizarEmpreendimento} excluirCliente={delCliente}
+            padronizarEmpreendimento={padronizarEmpreendimento}
             prospeccao={prospeccao} prospeccaoCarregando={prospeccaoCarregando} atualizarProspeccao={atualizarProspeccao}
             publicarProspeccaoDrive={publicarProspeccaoDrive}
             adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento}
@@ -4901,7 +4894,16 @@ function AppInterno({ session, onLogout }) {
           notify={notify} onFechar={() => setNovaDespesaAberta(false)} />
       )}
 
-      {toast && <div className="no-print" style={toastStyle}><Check size={15} /> {toast}</div>}
+      {toast && (
+        <div className="no-print" role="status" style={toastStyle}>
+          <Check size={15} style={{ flexShrink: 0 }} /> <span style={{ minWidth: 0 }}>{toast}</span>
+          {acaoDoRecado && (
+            <button onClick={() => { const { fazer } = acaoDoRecado; setToast(""); setAcaoDoRecado(null); fazer(); }}
+              style={{ background: "#fff", color: AZUL_MARINHO, border: "none", borderRadius: 14, padding: "6px 13px", fontSize: 13, fontWeight: 700, cursor: "pointer", flexShrink: 0 }}>{acaoDoRecado.rotulo}</button>
+          )}
+        </div>
+      )}
+      {janelaExclusao}
 
       {avisoVozAberto && (
         <AvisoPendentesVoz pendentes={voz.pendentes}
@@ -5779,7 +5781,6 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
   const [editando, setEditando] = useState(null); // cópia do cliente em edição
   const [visualizacao, setVisualizacao] = useState("kanban"); // "kanban" | "tabela"
   const [cpfsRevelados, setCpfsRevelados] = useState({}); // { [clienteId]: true } — revelação é por sessão, não persiste
-  const [confirmandoExclusao, setConfirmandoExclusao] = useState(null); // cliente a excluir definitivamente
   const [resetandoSenha, setResetandoSenha] = useState(null); // cliente cuja senha do portal está sendo resetada
   /* Atendimento vê o CPF sem precisar clicar em "revelar": é ele quem monta a documentação
      (ART/TRT), que pede o CPF do cliente, e ficar clicando pra revelar a cada linha só
@@ -5827,12 +5828,6 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
       setEditando(null);
       notify("Cliente atualizado ✓");
     } catch (e) { notify(`Erro: ${e.message}`); }
-  };
-  const confirmarExclusao = async () => {
-    const c = confirmandoExclusao;
-    setConfirmandoExclusao(null);
-    if (editando?.id === c.id) setEditando(null);
-    try { await excluirCliente(c.id); } catch (e) { notify(`Erro: ${e.message}`); }
   };
 
   // Mesmas etapas dos "Indicadores do Agendamento", na mesma ordem, mais os casos fora do
@@ -5993,7 +5988,7 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
             <div className="modal-acoes">
               <div>
                 {podeExcluir && (
-                  <button className="btn-ghost" style={{ color: "#C62828", background: "#FDECEC" }} onClick={() => setConfirmandoExclusao(editando)}>
+                  <button className="btn-ghost" style={{ color: "#C62828", background: "#FDECEC" }} onClick={async () => { if (await excluirCliente(editando.id)) setEditando(null); }}>
                     <Trash2 size={15} /> Excluir cliente
                   </button>
                 )}
@@ -6011,11 +6006,6 @@ function AbaClientesComercial({ clientes, carregando, atualizarCliente, excluirC
           </div>
         </div>
       )}
-
-      <ConfirmModal aberto={!!confirmandoExclusao}
-        titulo="Excluir cliente"
-        mensagem={`Tem certeza que deseja excluir o cadastro de "${confirmandoExclusao?.nome || ""}"? Essa ação não pode ser desfeita.`}
-        onConfirm={confirmarExclusao} onCancel={() => setConfirmandoExclusao(null)} />
 
       {resetandoSenha && (
         <ModalResetarSenhaCliente cliente={resetandoSenha} resetarSenhaCliente={resetarSenhaCliente}
@@ -9898,7 +9888,7 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
           </div>
           <Selo valor={completo ? STATUS_DOC_CONCLUIDA : STATUS_DOC_PROCESSANDO} />
           {onExcluirCadastro && (
-            <button className="icon-btn" onClick={() => onExcluirCadastro(cliente)} title="Apagar cadastro deste pedido">
+            <button className="icon-btn" onClick={() => onExcluirCadastro(cliente)} title="Excluir cadastro deste pedido" aria-label="Excluir cadastro deste pedido">
               <Trash2 size={15} color="#c62828" />
             </button>
           )}
@@ -9925,7 +9915,7 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
                   onChange={(e) => { aoEscolherArquivo(tipo, e.target.files?.[0]); e.target.value = ""; }} />
               </label>
               {doc && (
-                <button className="icon-btn" title="Remover anexo" onClick={() => excluirDocumento(doc.id)}>
+                <button className="icon-btn" title="Remover anexo" aria-label={`Remover ${tipo}`} onClick={() => excluirDocumento(doc.id)}>
                   <Trash2 size={15} color="#c62828" />
                 </button>
               )}
@@ -9972,7 +9962,6 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
 }
 
 function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
-  const [removendoCliente, setRemovendoCliente] = useState(null); // cadastro (clientes) do pedido a apagar
 
   /* Cobrança da ART/TRT pela mesma regra da vistoria: sugestão da ficha (tabela de documentação
      do empreendimento), e o lançamento grava valor, situação, data e forma no cadastro — é dali
@@ -10088,7 +10077,7 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
                   atualizarEmpreendimento={(id, empreendimento) => updCliente(id, { empreendimento })}
                   empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}
                   notify={notify}
-                  onExcluirCadastro={perfil === "gerencia" ? setRemovendoCliente : null}
+                  onExcluirCadastro={perfil === "gerencia" ? (c) => excluirCliente(c.id) : null}
                   onConverterParaVistoria={converterParaVistoria} />
               ))}
             </div>
@@ -10102,10 +10091,6 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
           este mesmo componente sem esse filtro. */}
       <TabelaRegistrosVistoriaDoc docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={carregando}
         notify={notify} clientes={clientes} somenteDocumentacao precos={precos} />
-
-      <ConfirmModal aberto={!!removendoCliente} titulo="Apagar cadastro do pedido"
-        mensagem={removendoCliente ? `Tem certeza que deseja apagar o cadastro de "${removendoCliente.nome || "cliente sem nome"}"? Os documentos já anexados também somem. Essa ação não pode ser desfeita.` : ""}
-        onConfirm={() => { excluirCliente(removendoCliente.id); setRemovendoCliente(null); }} onCancel={() => setRemovendoCliente(null)} />
     </div>
   );
 }
@@ -10120,7 +10105,6 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
   const precoPorChave = useMemo(() => indexarPrecos(precos), [precos]);
   const [filtroVistoria, setFiltroVistoria] = useState("");
   const [busca, setBusca] = useState("");
-  const [removendo, setRemovendo] = useState(null);
 
   /* Na tela da Documentação entra só o que é dela. Registro sem cadastro correspondente
      (cliente apagado, ou criado à mão aqui) também fica de fora: não dá para saber a que
@@ -10232,7 +10216,7 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                     </td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
                       <button className="icon-btn" onClick={() => abrirEdicao(d)}><Edit3 size={15} color={AZUL_MEDIO} /></button>
-                      <button className="icon-btn" onClick={() => setRemovendo(d)}><Trash2 size={15} color="#c62828" /></button>
+                      <button className="icon-btn" title="Excluir registro" aria-label={`Excluir registro de ${d.cliente || "cliente sem nome"}`} onClick={() => delDoc(d.id)}><Trash2 size={15} color="#c62828" /></button>
                     </td>
                   </tr>
                   );
@@ -10326,10 +10310,6 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
           </div>
         </div>
       )}
-
-      <ConfirmModal aberto={!!removendo} titulo="Excluir registro"
-        mensagem={removendo ? `Tem certeza que deseja excluir o registro de "${removendo.cliente || "cliente sem nome"}"? Essa ação não pode ser desfeita.` : ""}
-        onConfirm={() => { delDoc(removendo.id); setRemovendo(null); }} onCancel={() => setRemovendo(null)} />
     </>
   );
 }
@@ -10701,7 +10681,9 @@ function CardIndicadoresGerais({ clientes = [] }) {
           <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>
             <FileText size={14} /> ART Documentações
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+          {/* Três lado a lado só onde cabem: no celular a página ficava mais larga que a tela, e a janela
+              aberta por cima dela saía cortada. */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10 }}>
             <KpiCard label="Pedidos" valor={clientesArt.length} cor="#2C75B5" Icon={FileText} />
             <KpiCard label="Elaborando" valor={artElaborando} cor="#B26A00" Icon={FileText} />
             <KpiCard label="Prontas" valor={artProntas} cor="#2E7D32" Icon={ClipboardCheck} />
@@ -11466,10 +11448,10 @@ function sugerirOficial(nome, oficiais) {
   return menor <= limite ? melhor : null;
 }
 
-function CardPadronizarEmpreendimentos({ clientes = [], empreendimentosRef = [], padronizar, excluirCliente, notify }) {
+function CardPadronizarEmpreendimentos({ clientes = [], empreendimentosRef = [], padronizar, token, recarregarBase, notify }) {
   const [escolhas, setEscolhas] = useState({}); // { nomeAtual: nomeOficial }
   const [aplicando, setAplicando] = useState(null);
-  const [confirmandoLimpeza, setConfirmandoLimpeza] = useState(null);
+  const [vendo, setVendo] = useState(null); // o nome cujos cadastros estão abertos na janela
 
   const oficiais = [...new Set(empreendimentosRef.map((e) => e.empreendimento).filter(Boolean))].sort();
   const oficiaisNormalizados = new Set(oficiais.map(semAcento));
@@ -11508,8 +11490,8 @@ function CardPadronizarEmpreendimentos({ clientes = [], empreendimentosRef = [],
     <Card icon={Building2} titulo={`Padronização de empreendimentos (${foraDoPadrao.length})`}>
       <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
         Estes nomes aparecem nos cadastros mas não estão na lista oficial. Unificar corrige os
-        indicadores, os preços e a busca por tipologia. Escolha o nome correto e aplique — ou
-        exclua, se for cadastro de teste.
+        indicadores, os preços e a busca por tipologia. Escolha o nome correto e aplique. Em “Ver
+        cadastros” dá para excluir um por um os que foram feitos por engano.
       </p>
 
       {/* minmax(0, 1fr) + minWidth:0: a caixa "renomear para…" mede pelo nome oficial mais comprido da
@@ -11539,29 +11521,18 @@ function CardPadronizarEmpreendimentos({ clientes = [], empreendimentosRef = [],
                 onClick={() => aplicar(l)} disabled={aplicando === l.nome}>
                 {aplicando === l.nome ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Aplicar
               </button>
-              {excluirCliente && (
-                <button className="btn-ghost" style={{ color: "#C62828" }}
-                  onClick={() => setConfirmandoLimpeza(l)}>
-                  <Trash2 size={14} /> Excluir cadastros
-                </button>
-              )}
+              <button className="btn-ghost" onClick={() => setVendo(l)}>
+                <Users size={14} /> Ver cadastros
+              </button>
             </div>
           </div>
         ))}
       </div>
 
-      <ConfirmModal aberto={!!confirmandoLimpeza}
-        titulo="Excluir cadastros de teste"
-        mensagem={confirmandoLimpeza
-          ? `Excluir os ${confirmandoLimpeza.qtd} cadastro(s) de "${confirmandoLimpeza.nome}"? Os clientes serão apagados junto. Essa ação não pode ser desfeita.`
-          : ""}
-        onConfirm={async () => {
-          const alvo = confirmandoLimpeza;
-          setConfirmandoLimpeza(null);
-          for (const c of alvo.clientes) await excluirCliente(c.id);
-          notify(`${alvo.qtd} cadastro(s) excluído(s)`);
-        }}
-        onCancel={() => setConfirmandoLimpeza(null)} />
+      {vendo && (
+        <JanelaCadastrosDoGrupo apiFetch={apiFetch} token={token} notify={notify} nome={vendo.nome} ids={vendo.clientes.map((c) => c.id)}
+          aoFechar={() => setVendo(null)} aoMudar={recarregarBase} />
+      )}
     </Card>
   );
 }
@@ -12900,7 +12871,8 @@ function CardPedidosExclusao({ token, notify }) {
   return (
     <Card icon={Trash2} titulo={`Pedidos de exclusão de dados${abertos.length ? ` (${abertos.length} aberto(s))` : ""}`}>
       <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px" }}>
-        Prazo de resposta: 15 dias. Recusar exige escrever o motivo — é o que a lei cobra depois.
+        Prazo de resposta: 15 dias. Recusar exige escrever o motivo — é o que a lei cobra depois. Para atender: exclua o
+        cadastro em Clientes, apague-o de vez em Sistema › Lixeira e só então marque “Dados excluídos”.
       </p>
       <div style={{ display: "grid", gap: 10 }}>
         {pedidos.slice(0, 20).map((p) => (
@@ -13437,7 +13409,7 @@ function AbaGerenciaPainelEstrategico({
   );
 }
 
-function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEmpreendimento, excluirCliente, empreendimentosRef = [], carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco }) {
+function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEmpreendimento, recarregarBase, empreendimentosRef = [], carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco }) {
   /* Pelo cadastro, e não pelo registro da vistoria: o registro só nasce com o laudo, e aqui toda vistoria
      aparecia "Concluída" e nenhuma "Agendada". */
   const porVistoria = Object.fromEntries(ETAPAS_VISTORIA.map((e) => [e, 0]));
@@ -13484,7 +13456,7 @@ function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEm
       <CardAcessos dados={acessos} carregando={acessosCarregando} />
 
       <CardPadronizarEmpreendimentos clientes={clientes} empreendimentosRef={empreendimentosRef}
-        padronizar={padronizarEmpreendimento} excluirCliente={excluirCliente} notify={notify} />
+        padronizar={padronizarEmpreendimento} token={token} recarregarBase={recarregarBase} notify={notify} />
 
       <CardIndicadoresGerais clientes={clientes} />
 
@@ -15180,10 +15152,13 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
       return r.despesa;
     } catch (e) { notify(`Não foi possível anexar ${arquivo.name || "o comprovante"}: ${e.message}`); return null; }
   };
+  /* O que sai do Financeiro também vai para a Lixeira (src/lixeira.jsx), e o recado traz a volta. */
+  const desfazer = (r, tambem) => acaoDesfazer({ apiFetch, token, notify, lixeiraId: r.lixeiraId, aoMudar: () => Promise.all([carregar(), tambem?.()]) });
   const removerAnexo = async (anexoId) => {
     try {
       const r = await apiFetch(`/api/financeiro/anexos/${anexoId}`, { method: "DELETE", token });
       trocar(r.despesa);
+      notify("Comprovante removido: foi para a Lixeira.", desfazer(r));
     } catch (e) { notify(`Não foi possível remover o comprovante: ${e.message}`); }
   };
   const baixarAnexo = (anexo) => baixarComToken(`/api/financeiro/anexos/${anexo.id}/arquivo`, token);
@@ -15206,11 +15181,11 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
       return true;
     } catch (e) { notify(`Não foi possível registrar a decisão: ${e.message}`); return false; }
   };
-  const excluir = async (id) => {
+  const excluir = async (id, aoVoltar) => {
     try {
-      await apiFetch(`/api/financeiro/despesas/${id}`, { method: "DELETE", token });
+      const r = await apiFetch(`/api/financeiro/despesas/${id}`, { method: "DELETE", token });
       setDespesas((atual) => atual.filter((d) => d.id !== id));
-      notify("Despesa excluída");
+      notify("Despesa excluída: foi para a Lixeira.", desfazer(r, aoVoltar));
     } catch (e) { notify(`Não foi possível excluir: ${e.message}`); }
   };
   const salvarReceita = async (dados, id) => {
@@ -15225,8 +15200,9 @@ function useFinanceiro({ token, perfil, notify, ativo }) {
   };
   const excluirReceita = async (id) => {
     try {
-      await apiFetch(`/api/financeiro/receitas/${id}`, { method: "DELETE", token });
+      const r = await apiFetch(`/api/financeiro/receitas/${id}`, { method: "DELETE", token });
       setReceitas((atual) => atual.filter((x) => x.id !== id));
+      notify("Receita excluída: foi para a Lixeira.", desfazer(r));
     } catch (e) { notify(`Não foi possível excluir: ${e.message}`); }
   };
   const salvarConfig = async (nova) => {
@@ -15876,7 +15852,7 @@ function TabelaDespesas({ lista, fin, clientesPorId = {}, onEditar, vazio = "Nen
           onConfirmar={async (motivo) => { if (await fin.decidir(decidindo.despesa.id, decidindo.decisao, motivo)) setDecidindo(null); }} />
       )}
       <ConfirmModal aberto={!!excluindo} titulo="Excluir despesa"
-        mensagem={excluindo ? `Excluir "${excluindo.descricao}" (${Fin.brl(excluindo.valor)})? Os comprovantes anexados também são apagados do Drive. Não dá para desfazer.` : ""}
+        mensagem={excluindo ? `Excluir "${excluindo.descricao}" (${Fin.brl(excluindo.valor)})? Ela vai para a Lixeira com os comprovantes, e dá para restaurar por 90 dias.` : ""}
         onConfirm={async () => { const d = excluindo; setExcluindo(null); await fin.excluir(d.id); }} onCancel={() => setExcluindo(null)} />
     </div>
   );
@@ -16961,7 +16937,7 @@ function CardOutrasReceitas({ fin, notify }) {
           </table>
         </div>
       )}
-      <ConfirmModal aberto={!!excluindo} titulo="Excluir receita" mensagem={excluindo ? `Excluir "${excluindo.descricao}" (${Fin.brl(excluindo.valor)})?` : ""}
+      <ConfirmModal aberto={!!excluindo} titulo="Excluir receita" mensagem={excluindo ? `Excluir "${excluindo.descricao}" (${Fin.brl(excluindo.valor)})? Ela vai para a Lixeira, e dá para restaurar por 90 dias.` : ""}
         onConfirm={async () => { const x = excluindo; setExcluindo(null); await fin.excluirReceita(x.id); }} onCancel={() => setExcluindo(null)} />
     </Card>
   );
@@ -17656,7 +17632,12 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
                   <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)}</td>
                   <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700 }}>{fmtReal(p.valor)}</td>
                   <td style={td}>{quemPagou(p)}</td>
-                  <td style={{ ...td, minWidth: 260 }}>
+                  {p.naLixeira ? (
+                    <td style={{ ...td, minWidth: 260 }}>
+                      O link era de <strong>{p.naLixeira}</strong>, e esse cadastro está na Lixeira. Restaure-o em Sistema › Lixeira
+                      e atualize esta tela: o pagamento passa para “sem baixa no cadastro”, com o botão “Dar baixa”.
+                    </td>
+                  ) : <td style={{ ...td, minWidth: 260 }}>
                     {sug.length > 0 && (
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
                         {sug.map(({ c, motivo, detalhe }) => (
@@ -17689,7 +17670,7 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
                         Não é de cliente
                       </button>
                     </div>
-                  </td>
+                  </td>}
                 </tr>
               );
             }))}
@@ -17708,7 +17689,7 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
                   {cadastro(p)}
                   {p.cadastroReaberto && (
                     <div style={{ fontSize: 11.5, color: "#A12020" }}>
-                      Este pagamento já estava no cadastro, e alguém o voltou para "Pendente". O dinheiro continua na conta.
+                      O pagamento está registrado, mas o cadastro está como "Pendente": alguém o mudou, ou ele estava na Lixeira. O dinheiro continua na conta.
                     </div>
                   )}
                   {p.linkCancelado && (
@@ -19254,6 +19235,9 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
       onCriar={criarPatologia} onAtualizar={atualizarPatologia} onExcluir={excluirPatologia}
       onImportar={importarPatologiasEstaticas} notify={notify} />;
   }
+  if (sub === "lixeira") {
+    return <TelaLixeira token={token} apiFetch={apiFetch} notify={notify} aoMudar={recarregarBase} />;
+  }
   if (sub === "laudos-prazos") {
     return <AbaLaudosPrazos token={token} apiFetch={apiFetch} notify={notify} />;
   }
@@ -19315,7 +19299,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
   }
   return (
     <AbaGerenciaVisaoGeral token={token} docs={docs} clientes={clientes} updCliente={updCliente} carregando={carregando}
-      padronizarEmpreendimento={padronizarEmpreendimento} excluirCliente={excluirCliente} empreendimentosRef={empreendimentosRef} assinatura={assinatura} salvarAssinatura={salvarAssinatura} removerAssinatura={removerAssinatura} notify={notify}
+      padronizarEmpreendimento={padronizarEmpreendimento} recarregarBase={recarregarBase} empreendimentosRef={empreendimentosRef} assinatura={assinatura} salvarAssinatura={salvarAssinatura} removerAssinatura={removerAssinatura} notify={notify}
       usuarios={usuarios} usuariosCarregando={usuariosCarregando} criarUsuario={criarUsuario} atualizarUsuario={atualizarUsuario} excluirUsuario={excluirUsuario} salvarPerfilTecnico={salvarPerfilTecnico} usuarioAtualId={usuarioAtualId}
       avaliacoes={avaliacoes} avaliacoesCarregando={avaliacoesCarregando}
       laudosPendentes={laudosPendentes} laudosPendentesCarregando={laudosPendentesCarregando} aprovarLaudo={aprovarLaudo} devolverLaudo={devolverLaudo} editarLaudo={editarLaudo} reenviarDrive={reenviarDrive} marcarEmAnalise={marcarEmAnalise}
