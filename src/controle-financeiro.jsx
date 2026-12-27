@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { CATEGORIAS, CATEGORIAS_DESPESA, FORMAS_PAGAMENTO } from "./financeiro-regras.js";
 import { AnexoArtVistoria, lerArquivoComoDataUrl } from "./documentacao-construtora.jsx";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 
 const AZUL_MEDIO = "#2C75B5";
 const AZUL_MARINHO = "#12335B";
@@ -577,7 +578,7 @@ export function AbaFolhaPagamento({ token, apiFetch, notify, fin, usuarios = [] 
   /* Qual formulário de pagamento está aberto: { usuarioId, dia } (dia vazio = o mês), ou "todos". */
   const [pagando, setPagando] = useState(null);
   const [extraDe, setExtraDe] = useState(null);
-  const [formExtra, setFormExtra] = useState({ descricao: "", valor: "" });
+  const [formExtra, setFormExtra] = useState({ descricao: "", valor: null });
   const [enviando, setEnviando] = useState(false);
   const [diaFechamento, setDiaFechamento] = useState(hoje());
 
@@ -818,8 +819,7 @@ export function AbaFolhaPagamento({ token, apiFetch, notify, fin, usuarios = [] 
                         <div style={{ display: "grid", gap: 4, flex: 1, minWidth: 200 }}><label style={lab}>Extra de {mesBr(mes)}</label>
                           <input style={inp} value={formExtra.descricao} placeholder="Ex.: hora extra, bônus" onChange={(e) => setFormExtra({ ...formExtra, descricao: e.target.value })} /></div>
                         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Valor (R$)</label>
-                          <input style={{ ...inp, width: 120 }} inputMode="decimal" value={formExtra.valor} placeholder="0,00"
-                            onChange={(e) => setFormExtra({ ...formExtra, valor: e.target.value.replace(/[^\d,.]/g, "") })} /></div>
+                          <CampoDinheiro style={{ ...inp, width: 120 }} valor={formExtra.valor} aoMudar={(v) => setFormExtra((x) => ({ ...x, valor: v }))} aria-label="Valor do extra" /></div>
                         <button style={btn} disabled={enviando} onClick={() => lancarExtra(p)}><Plus size={14} /> Lançar extra</button>
                         <button style={btnLeve} onClick={() => setExtraDe(null)}>Cancelar</button>
                       </div>
@@ -920,7 +920,7 @@ function DiasDoTecnico({ vistorias, pagarDia, formDoDia }) {
    criado; aqui se muda o valor, o mês de início (quem entrou em setembro), se inclui outra
    pessoa ou se tira alguém da folha fixa. */
 function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizados, inicioPadrao, recarregar }) {
-  const [form, setForm] = useState({ usuarioId: "", valor: "", inicio: "" });
+  const [form, setForm] = useState({ usuarioId: "", valor: null, inicio: "" });
   const padrao = Number(config?.salarioFixoAtendimento ?? 400);
   const porId = Object.fromEntries(personalizados.map((s) => [s.usuarioId, s]));
   const inicioDe = Object.fromEntries(inicioPadrao.map((x) => [x.usuarioId, x.inicio]));
@@ -982,14 +982,13 @@ function SalariosFixos({ token, apiFetch, notify, usuarios, config, personalizad
             {equipe.map((u) => <option key={u.id} value={u.id}>{u.nome} ({ROTULO_PAPEL[u.role] || u.role})</option>)}
           </select></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Salário/mês (R$)</label>
-          <input style={{ ...inp, width: 130 }} inputMode="decimal" value={form.valor} placeholder={String(padrao)}
-            onChange={(e) => setForm({ ...form, valor: e.target.value.replace(/[^\d,.]/g, "") })} /></div>
+          <CampoDinheiro style={{ ...inp, width: 130 }} valor={form.valor} placeholder={brl(padrao)} aoMudar={(v) => setForm((x) => ({ ...x, valor: v }))} aria-label="Salário por mês" /></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Desde (mês)</label>
           <input style={inp} type="month" value={form.inicio} onChange={(e) => setForm({ ...form, inicio: e.target.value })} /></div>
-        <button style={btn} disabled={!form.usuarioId || (!form.valor && !form.inicio)}
+        <button style={btn} disabled={!form.usuarioId || Number.isNaN(form.valor) || (!form.valor && !form.inicio)}
           onClick={async () => {
             const corpo = { ativo: true, ...(form.valor ? { valor: form.valor } : {}), ...(form.inicio ? { inicio: form.inicio } : {}) };
-            if (await salvar(form.usuarioId, corpo)) setForm({ usuarioId: "", valor: "", inicio: "" });
+            if (await salvar(form.usuarioId, corpo)) setForm({ usuarioId: "", valor: null, inicio: "" });
           }}>
           <Save size={14} /> Definir
         </button>
@@ -1014,14 +1013,8 @@ const MODELOS_FIXA = [
 ];
 const FIXA_VAZIA = { nome: "", categoria: "Administrativo", subcategoria: "", valor: "", diaVencimento: 10, fornecedor: "", formaPagamento: "Pix", inicio: "", observacoes: "" };
 const SITUACAO_FIXA = { paga: [VERDE, "#E6F4EC"], "a pagar": [AMBAR, "#FFF4E0"], vencida: [VERMELHO, "#FDECEC"] };
-/* Valor como se digita no Brasil: "1.412,50". Vazio = null (varia todo mês). */
-const lerValor = (v) => {
-  const s = String(v ?? "").trim();
-  if (!s) return null;
-  const n = Number(s.replace(/\./g, "").replace(",", "."));
-  return Number.isFinite(n) ? n : NaN;
-};
-const valorNaTela = (v) => (v == null || v === "" ? "" : Number(v).toFixed(2).replace(".", ","));
+/* O valor como o CampoDinheiro o guarda: número, ou null para vazio (varia todo mês). */
+const valorNoCampo = (v) => (v == null || v === "" ? null : Number(v));
 const ACEITA_COMPROVANTE = "application/pdf,image/*";
 
 /* O lugar do comprovante: escolher um ou mais arquivos (PDF ou foto), ver o que foi escolhido. */
@@ -1041,9 +1034,9 @@ function CampoComprovante({ arquivos, aoMudar }) {
 function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
   /* Mês que já passou: a data sugerida é a do vencimento; mês corrente ou futuro, hoje. */
   const dataPadrao = mes < hoje().slice(0, 7) ? fixa.vencimento : hoje();
-  const [f, setF] = useState({ valor: valorNaTela(fixa.valor), data: dataPadrao, formaPagamento: fixa.formaPagamento || "Pix", numeroNf: "", observacoes: "", arquivos: [] });
+  const [f, setF] = useState({ valor: valorNoCampo(fixa.valor), data: dataPadrao, formaPagamento: fixa.formaPagamento || "Pix", numeroNf: "", observacoes: "", arquivos: [] });
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
-  const valor = lerValor(f.valor);
+  const valor = f.valor;
   const valido = valor > 0 && !!f.data;
   return (
     <div style={{ display: "grid", gap: 10 }}>
@@ -1052,8 +1045,7 @@ function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
       </div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Valor pago (R$)</label>
-          <input style={{ ...inp, width: 120 }} inputMode="decimal" value={f.valor} placeholder="0,00" autoFocus={fixa.valor == null}
-            onChange={(e) => set("valor", e.target.value.replace(/[^\d,.]/g, ""))} /></div>
+          <CampoDinheiro style={{ ...inp, width: 120 }} valor={f.valor} autoFocus={fixa.valor == null} aoMudar={(v) => set("valor", v)} aria-label="Valor pago" /></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Data do pagamento</label>
           <input style={inp} type="date" value={f.data} max={hoje()} onChange={(e) => set("data", e.target.value)} /></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Forma</label>
@@ -1077,7 +1069,7 @@ function FormPagarFixa({ fixa, mes, enviando, onConfirmar, onCancelar }) {
 }
 
 function FormFixa({ inicial, enviando, onSalvar, onCancelar }) {
-  const [f, setF] = useState(() => ({ ...FIXA_VAZIA, ...inicial, valor: valorNaTela(inicial.valor), inicio: inicial.inicio || hoje().slice(0, 7) }));
+  const [f, setF] = useState(() => ({ ...FIXA_VAZIA, ...inicial, valor: valorNoCampo(inicial.valor), inicio: inicial.inicio || hoje().slice(0, 7) }));
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const subcategorias = CATEGORIAS_DESPESA[f.categoria] || [];
   return (
@@ -1096,7 +1088,7 @@ function FormFixa({ inicial, enviando, onSalvar, onCancelar }) {
             {subcategorias.map((s) => <option key={s}>{s}</option>)}
           </select></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Valor previsto (R$)</label>
-          <input style={inp} inputMode="decimal" value={f.valor} placeholder="vazio = varia todo mês" onChange={(e) => set("valor", e.target.value.replace(/[^\d,.]/g, ""))} /></div>
+          <CampoDinheiro style={inp} valor={f.valor} placeholder="vazio = varia todo mês" aoMudar={(v) => set("valor", v)} aria-label="Valor previsto" /></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Vence todo dia</label>
           <input style={inp} type="number" min={1} max={31} value={f.diaVencimento} onChange={(e) => set("diaVencimento", e.target.value)} /></div>
         <div style={{ display: "grid", gap: 4 }}><label style={lab}>Forma de pagamento</label>
@@ -1169,7 +1161,7 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
   };
 
   const salvarCadastro = async (f) => {
-    const valor = lerValor(f.valor);
+    const valor = f.valor;
     if (Number.isNaN(valor) || valor === 0) { notify("Valor previsto inválido — deixe vazio se ele muda todo mês."); return; }
     setEnviando(true);
     try {
@@ -1337,6 +1329,7 @@ export function AbaDespesasFixas({ token, apiFetch, notify, fin }) {
 /* ============================================================
    VALORES DOS CUSTOS (Configurações Fiscais)
    ============================================================ */
+const CUSTOS_SEM_REAIS = ["artCapacidade", "artValidadeDias"]; // pessoas e dias
 const CAMPOS_CUSTO = [
   ["tecnicoPrimeiraDoDia", "Técnico — 1ª vistoria do dia (R$)"],
   ["tecnicoDemaisDoDia", "Técnico — demais vistorias do dia (R$)"],
@@ -1353,6 +1346,8 @@ export function CardValoresCustos({ token, apiFetch, notify }) {
     apiFetch("/api/financeiro/custos-config", { token }).then((r) => setF(r.config)).catch((e) => notify(`Não foi possível carregar os valores: ${e.message}`));
   }, []);
   const salvar = async () => {
+    /* Valor em branco viraria zero, e o técnico passaria a "receber" R$ 0,00 por vistoria. */
+    if (CAMPOS_CUSTO.some(([k]) => f[k] === "" || f[k] == null || Number.isNaN(f[k]))) { notify("Preencha todos os valores."); return; }
     setSalvando(true);
     try { const r = await apiFetch("/api/financeiro/custos-config", { method: "PUT", token, body: f }); setF(r.config); notify("Valores dos custos salvos ✓"); }
     catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
@@ -1369,7 +1364,9 @@ export function CardValoresCustos({ token, apiFetch, notify }) {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
             {CAMPOS_CUSTO.map(([k, rotulo]) => (
               <div key={k} style={{ display: "grid", gap: 4 }}><label style={lab}>{rotulo}</label>
-                <input style={inp} inputMode="decimal" value={f[k] ?? ""} onChange={(e) => setF({ ...f, [k]: e.target.value.replace(/[^\d,.]/g, "") })} /></div>
+                {CUSTOS_SEM_REAIS.includes(k)
+                  ? <input style={inp} inputMode="numeric" value={f[k] ?? ""} onChange={(e) => setF({ ...f, [k]: e.target.value.replace(/\D/g, "") })} aria-label={rotulo} />
+                  : <CampoDinheiro style={inp} valor={valorNoCampo(f[k])} aoMudar={(v) => setF((x) => ({ ...x, [k]: v }))} aria-label={rotulo} />}</div>
             ))}
           </div>
           <div style={{ marginTop: 12 }}><button style={btn} disabled={salvando} onClick={salvar}><Save size={14} /> Salvar valores</button></div>

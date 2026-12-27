@@ -14,14 +14,25 @@
    IndexedDB não tem esse teto (o navegador libera uma fatia do disco livre, tipicamente
    centenas de MB), guarda valores grandes sem serializar tudo em uma string só, e
    funciona offline. É o armazenamento certo para este caso.
+
+   Um rascunho automático POR CLIENTE (dez/2026). Havia um só para o aparelho inteiro: ao
+   recarregar a página a tela voltava vazia e, quatro segundos depois, gravava esse vazio por
+   cima da vistoria guardada. Abrir outro cliente fazia o mesmo com a do anterior.
    ========================================================================== */
+
+import { vistoriaVazia } from "./vistoria-regras.js";
 
 const BANCO_NOME = "fn-vistorias";
 const BANCO_VERSAO = 1;
 const LOJA = "rascunhos";
 const PREFIXO_ANTIGO = "fn_laudo:"; // rascunhos do formato localStorage, sem fotos
 
+/* A ligação fica aberta enquanto a página vive. Ela era aberta e fechada a cada gravação, e essa
+   espera perdia o que tinha sido digitado no último instante: recarregando, a página morria antes de
+   o banco responder que estava aberto. */
+let ligacao = null;
 function abrirBanco() {
+  if (ligacao) return Promise.resolve(ligacao);
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
       reject(new Error("Este navegador não guarda rascunhos."));
@@ -32,9 +43,27 @@ function abrirBanco() {
       const db = req.result;
       if (!db.objectStoreNames.contains(LOJA)) db.createObjectStore(LOJA, { keyPath: "chave" });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      const soltar = () => { if (ligacao === db) ligacao = null; };
+      db.onclose = soltar;
+      db.onversionchange = () => { soltar(); db.close(); };
+      ligacao = db;
+      resolve(db);
+    };
     req.onerror = () => reject(req.error || new Error("Não foi possível abrir o armazenamento."));
   });
+}
+
+/* O iPhone derruba a ligação de quem ficou em segundo plano, e o primeiro uso depois disso falha:
+   abre outra e tenta mais uma vez. */
+async function comBanco(usar) {
+  const db = await abrirBanco();
+  try { return await usar(db); } catch {
+    if (ligacao === db) ligacao = null;
+    try { db.close(); } catch { /* já estava fechada */ }
+    return usar(await abrirBanco());
+  }
 }
 
 function transacao(db, modo, executar) {
@@ -43,51 +72,90 @@ function transacao(db, modo, executar) {
     const loja = t.objectStore(LOJA);
     let resultado;
     try { resultado = executar(loja); } catch (e) { reject(e); return; }
-    t.oncomplete = () => resolve(resultado?.result ?? resultado);
+    /* Fecha a gravação na hora, sem esperar a resposta do pedido: é o que a faz valer mesmo com a
+       página já indo embora. */
+    if (modo === "readwrite") t.commit?.();
+    t.oncomplete = () => resolve(resultado?.result);
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new Error("Gravação cancelada pelo navegador."));
   });
 }
 
-export const CHAVE_EM_ANDAMENTO = "em-andamento";
-
-/* Grava (ou regrava) um rascunho. `chave` fixa em CHAVE_EM_ANDAMENTO é o salvamento
-   automático; qualquer outra chave é um rascunho nomeado que o técnico guardou. */
-export async function salvarRascunho({ chave, nome, dados, itens }) {
-  const db = await abrirBanco();
-  try {
-    const registro = {
-      chave,
-      nome: nome || "Sem nome",
-      salvoEm: new Date().toISOString(),
-      dados,
-      // As fotos vão junto: é o motivo de este arquivo existir.
-      itens: (itens || []).map(({ id, ...resto }) => resto),
+/* Lê registro por registro. O getAll() trazia todos de uma vez para a memória, com as fotos:
+   poucas vistorias guardadas já bastavam para derrubar a aba num celular simples. */
+function percorrer(db, visitar) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(LOJA, "readonly");
+    const req = t.objectStore(LOJA).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      visitar(cursor.value);
+      cursor.continue();
     };
-    await transacao(db, "readwrite", (loja) => loja.put(registro));
-    return { ok: true };
-  } finally { db.close(); }
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error("Leitura cancelada pelo navegador."));
+  });
+}
+
+/* O salvamento automático: uma chave por cliente. Quem começa a preencher antes de escolher o
+   cliente ganha uma chave própria a cada vez (chaveSemCliente), para uma não apagar a outra.
+   "em-andamento" sozinho é o rascunho único de antes, que pode ainda estar no aparelho.
+   Qualquer outra chave é um rascunho que o técnico guardou no botão "Salvar". */
+const EM_ANDAMENTO = "em-andamento";
+export const chaveEmAndamento = (clienteId) => `${EM_ANDAMENTO}:${clienteId}`;
+export const chaveSemCliente = () => `${EM_ANDAMENTO}:sem-cliente-${Date.now().toString(36)}`;
+const ehAutomatico = (chave) => String(chave).startsWith(EM_ANDAMENTO);
+
+/* Grava (ou regrava) um rascunho.
+   clienteId: o cadastro de quem é a vistoria. Sem ele, o rascunho reaberto era ligado pelo CPF
+     ao primeiro cadastro que aparecesse — quem tem dois imóveis caía no errado.
+   usuarioId: quem guardou. O celular pode ser de mais de um técnico.
+   fotosEnviadas: as que já chegaram ao servidor (ver fotos-vistoria.js).
+   laudoEm: quando foi enviado o laudo que está sendo corrigido; diz se o rascunho é mais novo. */
+export async function salvarRascunho({ chave, nome, dados, itens, clienteId = null, usuarioId = null, fotosEnviadas = {}, laudoEm = null }) {
+  const registro = {
+    chave,
+    nome: nome || "Sem nome",
+    salvoEm: new Date().toISOString(),
+    clienteId,
+    usuarioId,
+    laudoEm,
+    fotosEnviadas,
+    dados,
+    // As fotos vão junto: é o motivo de este arquivo existir.
+    itens: (itens || []).map(({ id, ...resto }) => resto),
+  };
+  await comBanco((db) => transacao(db, "readwrite", (loja) => loja.put(registro)));
+  return { salvoEm: registro.salvoEm };
 }
 
 export async function listarRascunhos() {
-  const lista = [];
+  let lista = [];
 
   try {
-    const db = await abrirBanco();
-    try {
-      const registros = await transacao(db, "readonly", (loja) => loja.getAll());
-      (registros || []).forEach((r) => {
-        lista.push({
+    lista = await comBanco(async (db) => {
+      const achados = [];
+      await percorrer(db, (r) => {
+        achados.push({
           chave: r.chave,
           nome: r.nome,
           salvoEm: r.salvoEm,
           nItens: (r.itens || []).length,
-          nFotos: (r.itens || []).reduce((s, i) => s + (i.fotos?.length || 0), 0),
+          nFotos: (r.itens || []).reduce((s, i) => s + (i.fotos?.length || 0), 0) + (r.dados?.fotoCliente ? 1 : 0),
           comFotos: true,
-          automatico: r.chave === CHAVE_EM_ANDAMENTO,
+          automatico: ehAutomatico(r.chave),
+          clienteId: r.clienteId || null,
+          usuarioId: r.usuarioId || null,
+          laudoEm: r.laudoEm || null,
+          vazia: vistoriaVazia(r),
+          // Só o que a lista mostra e o que religa um rascunho antigo ao cadastro. Nada de foto.
+          dados: { contratante: { nome: r.dados?.contratante?.nome || "" }, imovel: { empreendimento: r.dados?.imovel?.empreendimento || "", unidade: r.dados?.imovel?.unidade || "" } },
         });
       });
-    } finally { db.close(); }
+      return achados;
+    });
   } catch { /* sem IndexedDB: sobra o formato antigo abaixo */ }
 
   // Rascunhos gravados antes desta mudança continuam abríveis — sem as fotos, como eram.
@@ -100,7 +168,7 @@ export async function listarRascunhos() {
           lista.push({
             chave: k, nome: p.nome, salvoEm: p.salvoEm,
             nItens: (p.itens || []).length, nFotos: 0,
-            comFotos: false, automatico: false, antigo: true,
+            comFotos: false, automatico: false, antigo: true, dados: p.dados || {},
           });
         } catch { /* registro corrompido, ignora */ }
       });
@@ -115,15 +183,38 @@ export async function abrirRascunho(chave) {
     if (!bruto) throw new Error("Rascunho não encontrado.");
     const p = JSON.parse(bruto);
     // O formato antigo nunca guardou foto; devolve a lista vazia para o técnico saber.
-    return { dados: p.dados, itens: (p.itens || []).map((i) => ({ ...i, fotos: [] })), comFotos: false };
+    return {
+      dados: p.dados, itens: (p.itens || []).map((i) => ({ ...i, fotos: [] })), comFotos: false,
+      nome: p.nome, salvoEm: p.salvoEm, clienteId: null, laudoEm: null, fotosEnviadas: {},
+    };
   }
 
-  const db = await abrirBanco();
-  try {
-    const r = await transacao(db, "readonly", (loja) => loja.get(chave));
-    if (!r) throw new Error("Rascunho não encontrado.");
-    return { dados: r.dados, itens: (r.itens || []).map((i) => ({ ...i, fotos: i.fotos || [] })), comFotos: true };
-  } finally { db.close(); }
+  const r = await comBanco((db) => transacao(db, "readonly", (loja) => loja.get(chave)));
+  if (!r) throw new Error("Rascunho não encontrado.");
+  return {
+    dados: r.dados, itens: (r.itens || []).map((i) => ({ ...i, fotos: i.fotos || [] })), comFotos: true,
+    nome: r.nome, salvoEm: r.salvoEm, clienteId: r.clienteId || null, laudoEm: r.laudoEm || null,
+    fotosEnviadas: r.fotosEnviadas || {},
+  };
+}
+
+/* O rascunho automático de um cliente, ou null se não houver (ou se o navegador não guardar nada). */
+export async function rascunhoDoCliente(clienteId) {
+  try { return await abrirRascunho(chaveEmAndamento(clienteId)); } catch { return null; }
+}
+
+/* Laudo aprovado é documento emitido: a cópia que ficou no aparelho não serve para mais nada, e
+   são fotos do imóvel e do cliente ocupando espaço. Nada é apagado por idade: um rascunho velho
+   pode ser a única cópia de uma vistoria que ninguém enviou. */
+export async function descartarAprovados(clienteIds) {
+  const aprovados = new Set(clienteIds.map(chaveEmAndamento));
+  const chaves = await comBanco(async (db) => {
+    const achadas = [];
+    await percorrer(db, (r) => { if (aprovados.has(r.chave)) achadas.push(r.chave); });
+    return achadas;
+  });
+  for (const chave of chaves) await excluirRascunho(chave);
+  return chaves.length;
 }
 
 export async function excluirRascunho(chave) {
@@ -131,9 +222,7 @@ export async function excluirRascunho(chave) {
     try { window.localStorage.removeItem(chave); } catch { /* nada a fazer */ }
     return;
   }
-  const db = await abrirBanco();
-  try { await transacao(db, "readwrite", (loja) => loja.delete(chave)); }
-  finally { db.close(); }
+  await comBanco((db) => transacao(db, "readwrite", (loja) => loja.delete(chave)));
 }
 
 /* Quanto o navegador já deixou a gente usar e quanto ainda cabe. Serve para avisar o

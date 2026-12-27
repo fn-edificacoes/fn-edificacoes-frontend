@@ -8,6 +8,7 @@
    Quem vê o quê é decidido pelo servidor. Aqui as abas só seguem o papel para não mostrar
    botão que daria 403; esconder não protege nada. */
 import React, { useEffect, useState } from "react";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 import {
   Building2, Users, MapPin, ClipboardList, Wallet, History, LayoutGrid, RefreshCcw, Plus, X,
   AlertTriangle, CheckCircle2, ShieldCheck, Save, Search,
@@ -577,7 +578,7 @@ function AbaOs({ token, apiFetch, notify, ehNacional, regionais }) {
     }
   };
   const abrirValor = async (o) => {
-    setValorDe({ os: o, valor: o.valor_tecnico ?? "", sugestao: null });
+    setValorDe({ os: o, valor: o.valor_tecnico == null ? null : Number(o.valor_tecnico), sugestao: null });
     try { const r = await apiFetch(`/api/nacional/os/${o.id}/remuneracao`, { token }); setValorDe((v) => v && ({ ...v, sugestao: r.sugestao })); } catch { /* sugestão é opcional */ }
   };
 
@@ -675,12 +676,13 @@ function AbaOs({ token, apiFetch, notify, ehNacional, regionais }) {
             ? `Sugestão: ${brl(valorDe.sugestao.valor)} (${valorDe.sugestao.regra ? `regra “${valorDe.sugestao.regra.nome}”` : "regra do dia: R$ 100 a 1ª vistoria, R$ 80 as seguintes"}). Deixe vazio para seguir a sugestão.`
             : "Sem regra nem tabela para esta OS. Deixe vazio para não definir."}
           aoConfirmar={async (justificativa) => {
+            if (Number.isNaN(valorDe.valor)) { notify("Confira o valor."); return false; }
             try {
-              await apiFetch(`/api/nacional/os/${valorDe.os.id}/valor-tecnico`, { method: "PATCH", token, body: { valorTecnico: valorDe.valor === "" ? null : Number(valorDe.valor), justificativa } });
+              await apiFetch(`/api/nacional/os/${valorDe.os.id}/valor-tecnico`, { method: "PATCH", token, body: { valorTecnico: valorDe.valor, justificativa } });
               notify("Valor do técnico salvo ✓"); recarregar(); return true;
             } catch (e) { notify(e.message); return false; }
           }}>
-          <Campo label="Valor (R$)"><input type="number" min="0" step="0.01" style={inp} value={valorDe.valor} onChange={(e) => setValorDe({ ...valorDe, valor: e.target.value })} /></Campo>
+          <Campo label="Valor (R$)"><CampoDinheiro style={inp} valor={valorDe.valor} aoMudar={(v) => setValorDe((x) => ({ ...x, valor: v }))} /></Campo>
         </ModalJustificativa>
       )}
     </Caixa>
@@ -828,9 +830,10 @@ function AbaRegionais({ token, apiFetch, notify, usuarios, recarregarEscopo }) {
 /* ---------------- Remuneração (só FN Nacional) ---------------- */
 function AbaRemuneracao({ token, apiFetch, notify, regionais }) {
   const { dados, recarregar } = useApi(apiFetch, token, notify, "/api/nacional/remuneracao");
-  const vazia = { nome: "", modelo: "percentual", percentualTecnico: "", valorFixo: "", servico: "", regionalId: "", nivel: "", origemComercial: "", campanha: "", prioridade: 0 };
+  const vazia = { nome: "", modelo: "percentual", percentualTecnico: "", valorFixo: null, servico: "", regionalId: "", nivel: "", origemComercial: "", campanha: "", prioridade: 0 };
   const [nova, setNova] = useState(vazia);
   const criar = async () => {
+    if (Number.isNaN(nova.valorFixo)) { notify("Confira o valor fixo."); return; }
     const corpo = { ...nova };
     for (const k of Object.keys(corpo)) if (corpo[k] === "") corpo[k] = null;
     try { await apiFetch("/api/nacional/remuneracao", { method: "POST", token, body: corpo }); setNova(vazia); notify("Regra criada ✓"); recarregar(); }
@@ -868,7 +871,7 @@ function AbaRemuneracao({ token, apiFetch, notify, regionais }) {
         <Campo label="Modelo"><select style={inp} value={nova.modelo} onChange={set("modelo")}><option value="percentual">Percentual do valor cobrado</option><option value="fixo">Valor fixo por OS</option></select></Campo>
         {nova.modelo === "percentual"
           ? <Campo label="% para o técnico"><input type="number" min="0" max="100" style={inp} value={nova.percentualTecnico} onChange={set("percentualTecnico")} /></Campo>
-          : <Campo label="Valor fixo (R$)"><input type="number" min="0" step="0.01" style={inp} value={nova.valorFixo} onChange={set("valorFixo")} /></Campo>}
+          : <Campo label="Valor fixo (R$)"><CampoDinheiro style={inp} valor={nova.valorFixo} aoMudar={(v) => setNova((x) => ({ ...x, valorFixo: v }))} /></Campo>}
         <Campo label="Serviço"><input style={inp} value={nova.servico} onChange={set("servico")} placeholder="qualquer" /></Campo>
         <Campo label="Regional"><select style={inp} value={nova.regionalId} onChange={set("regionalId")}><option value="">qualquer</option>{regionais.map((r) => <option key={r.id} value={r.id}>{r.nome}</option>)}</select></Campo>
         <Campo label="Nível"><select style={inp} value={nova.nivel} onChange={set("nivel")}><option value="">qualquer</option>{Object.entries(ROTULO_NIVEL).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></Campo>

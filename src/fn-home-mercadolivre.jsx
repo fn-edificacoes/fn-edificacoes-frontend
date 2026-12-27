@@ -20,6 +20,7 @@
    Arquivo à parte como a Rede Nacional: o App.jsx só o encaixa e entrega o apiFetch. */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import ImportarPlanilhaMercadoLivre from "./fn-home-importar-planilha.jsx";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 import { ShoppingBag, ExternalLink, Plus, Pencil, Trash2, RefreshCcw, Loader2, X, Search, Upload, CalendarCheck, Eye, EyeOff, MousePointerClick, Sparkles, Bookmark, Check, Tag } from "lucide-react";
 
 const AZUL_MEDIO = "#2C75B5";
@@ -869,6 +870,7 @@ export default function AbaProdutosMercadoLivre({ token, apiFetch, notify, redim
   const salvar = async () => {
     if (!form.link.trim()) { notify("Cole o link de afiliado do produto."); return; }
     if (!form.titulo.trim()) { notify("Informe o nome do produto."); return; }
+    if (Number.isNaN(form.preco) || Number.isNaN(form.preco_de)) { notify("Confira o preço."); return; }
     setSalvando(true);
     const corpo = {
       link: form.link.trim(), titulo: form.titulo.trim(), categoria: form.categoria.trim(),
@@ -995,10 +997,10 @@ export default function AbaProdutosMercadoLivre({ token, apiFetch, notify, redim
             <datalist id="categorias-ml">{categorias.map((c) => <option key={c} value={c} />)}</datalist>
           </Campo>
           <Campo label="Preço hoje (R$)" dica="Em branco, a vitrine manda ver o preço no Mercado Livre.">
-            <input style={inp} type="number" min="0" step="0.01" placeholder="199,90" value={form.preco} onChange={(e) => mudar("preco", e.target.value)} />
+            <CampoDinheiro style={inp} placeholder="199,90" valor={form.preco === "" ? null : Number(form.preco)} aoMudar={(v) => mudar("preco", v ?? "")} />
           </Campo>
           <Campo label={'Preço "De" (R$, opcional)'} dica="Só quando o anúncio mostra preço riscado.">
-            <input style={inp} type="number" min="0" step="0.01" placeholder="249,90" value={form.preco_de} onChange={(e) => mudar("preco_de", e.target.value)} />
+            <CampoDinheiro style={inp} placeholder="249,90" valor={form.preco_de === "" ? null : Number(form.preco_de)} aoMudar={(v) => mudar("preco_de", v ?? "")} />
           </Campo>
           {/* O desconto como o anúncio escreve — é o que a vitrine mostra em destaque. "no Pix" faz
               diferença: sem ele, o cliente leria um desconto que o cartão não tem. */}

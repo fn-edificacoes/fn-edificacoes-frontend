@@ -31,6 +31,7 @@ const btnLeve = { ...btn, background: "#fff", color: AZUL_MARINHO, border: `1px 
 const cartao = { background: "#fff", border: `1px solid ${CINZA_BORDA}`, borderRadius: 14, padding: 18, marginBottom: 16 };
 
 const SITUACAO = {
+  data_a_corrigir: { rotulo: "Data a corrigir", cor: VERMELHO, fundo: "#FDECEA" },
   atrasado: { rotulo: "Atrasado", cor: VERMELHO, fundo: "#FDECEA" },
   vence_hoje: { rotulo: "Vence hoje", cor: AMBAR, fundo: "#FFF4E5" },
   vence_amanha: { rotulo: "Vence amanhã", cor: AMBAR, fundo: "#FFF8EC" },
@@ -53,6 +54,7 @@ function fmtData(iso, hoje) {
 const fmtDias = (n) => `${Number(n || 0).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} d`;
 
 function textoPrazo(p) {
+  if (p.situacao === "data_a_corrigir") return p.dataInformada ? `"${p.dataInformada}" não é uma data válida` : "vistoria sem data";
   if (p.situacao === "atrasado") return `${p.diasDeAtraso} dia(s) de atraso`;
   if (p.situacao === "vence_hoje") return "vence hoje";
   if (p.situacao === "vence_amanha") return "vence amanhã";
@@ -194,6 +196,7 @@ export default function AbaLaudosPrazos({ token, apiFetch, notify }) {
   const totais = useMemo(() => ({
     total: pendentes.length,
     atrasados: pendentes.filter((p) => p.situacao === "atrasado").length,
+    semData: pendentes.filter((p) => p.situacao === "data_a_corrigir").length,
     vencendo: pendentes.filter((p) => p.situacao === "vence_hoje" || p.situacao === "vence_amanha").length,
     comTecnico: pendentes.filter((p) => p.comQuem === "tecnico").length,
     comGerencia: pendentes.filter((p) => p.comQuem === "gerencia").length,
@@ -243,6 +246,9 @@ export default function AbaLaudosPrazos({ token, apiFetch, notify }) {
           <Kpi rotulo="Atrasados" valor={totais.atrasados} cor={totais.atrasados ? VERMELHO : VERDE}
             detalhe={totais.atrasados ? `${totais.atrasoGerencia} com mais dias na Gerência` : "nenhum"} ativo={situacao === "atrasado"} onClick={() => alternar("atrasado")} />
           <Kpi rotulo="Vencem hoje/amanhã" valor={totais.vencendo} cor={totais.vencendo ? AMBAR : AZUL_MARINHO} ativo={situacao === "vencendo"} onClick={() => alternar("vencendo")} />
+          {totais.semData > 0 && (
+            <Kpi rotulo="Data a corrigir" valor={totais.semData} cor={VERMELHO} detalhe="acerte no cadastro" ativo={situacao === "data_a_corrigir"} onClick={() => alternar("data_a_corrigir")} />
+          )}
           <Kpi rotulo="Com o técnico" valor={totais.comTecnico} cor={AZUL_MEDIO} detalhe="enviar ou corrigir" ativo={situacao === "tecnico"} onClick={() => alternar("tecnico")} />
           <Kpi rotulo="Com a Gerência" valor={totais.comGerencia} cor="#8a6a1f" detalhe="aguardando análise" ativo={situacao === "gerencia"} onClick={() => alternar("gerencia")} />
         </div>
@@ -345,18 +351,21 @@ export default function AbaLaudosPrazos({ token, apiFetch, notify }) {
                     </td>
                     <td style={{ ...td, whiteSpace: "nowrap" }}>
                       {fmtData(p.dataVistoria, hoje)}{p.horaVistoria ? ` ${p.horaVistoria}` : ""}
-                      <div style={{ fontSize: 11.5, color: "#8593a8" }}>há {p.diasDesdeVistoria} dia(s)</div>
+                      {p.diasDesdeVistoria !== null && <div style={{ fontSize: 11.5, color: "#8593a8" }}>há {p.diasDesdeVistoria} dia(s)</div>}
                     </td>
                     <td style={td}>
                       <div style={{ fontWeight: 600, color: p.comQuem === "gerencia" ? "#8a6a1f" : AZUL_MEDIO }}>{p.etapaLabel}</div>
                       {p.etapa === "aguardando_envio" && p.temRascunho && (
                         <div style={{ fontSize: 11.5, color: "#65758b", display: "flex", alignItems: "center", gap: 3 }}><FileText size={11} /> rascunho salvo no servidor</div>
                       )}
+                      {p.reabertoEm && (
+                        <div style={{ fontSize: 11.5, color: "#65758b" }}>já tinha sido aprovado; reaberto em {new Date(p.reabertoEm).toLocaleDateString("pt-BR")}</div>
+                      )}
                       {p.devolucoes > 0 && <div style={{ fontSize: 11.5, color: "#65758b" }}>{p.devolucoes} devolução(ões)</div>}
                       {p.motivoDevolucao && <div style={{ fontSize: 11.5, color: "#7a5320", maxWidth: 260 }}>Motivo: {p.motivoDevolucao}</div>}
                     </td>
                     <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtData(p.prazoFinal, hoje)}</td>
-                    <td style={td}><BarraDias tecnico={p.diasComTecnico} gerencia={p.diasComGerencia} /></td>
+                    <td style={td}>{p.situacao === "data_a_corrigir" ? "—" : <BarraDias tecnico={p.diasComTecnico} gerencia={p.diasComGerencia} />}</td>
                   </tr>
                 ))}
               </tbody>

@@ -21,6 +21,7 @@
        Conciliação Mercado Pago;
      - CardFnHomeNosIndicadores: o bloco do FN Home em Gerência → Indicadores, no período escolhido lá. */
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 import {
   Wallet, RefreshCcw, ShoppingCart, Package, Users, Receipt, ArrowRightLeft, ShoppingBag,
   Search, Check, Loader2, BarChart3, HandCoins, Store, Info, Plus, Pencil, Trash2, X,
@@ -278,24 +279,24 @@ function CampoMl({ rotulo, dica, children, largo }) {
 /* Lançar ou corrigir uma venda do Mercado Livre, copiada do painel de afiliados. O valor nasce do
    preço do produto vezes a quantidade (ajustável); a comissão em branco o servidor calcula pelo
    percentual do produto, e a tela mostra quanto vai dar. */
+const noCampo = (v) => (v == null || v === "" ? null : Number(v));
 function FormVendaMl({ produtos, inicial, salvando, aoSalvar, aoCancelar }) {
   const [f, setF] = useState(() => {
-    if (inicial) return inicial;
+    if (inicial) return { ...inicial, valor: noCampo(inicial.valor), comissao: noCampo(inicial.comissao) };
     const p = produtos[0];
     return {
       produtoId: p ? p.id : OUTRO_PRODUTO, titulo: "", dia: hojeBr(), quantidade: "1",
-      valor: p?.preco != null ? String(p.preco) : "", comissao: "", situacao: "pendente", observacao: "",
+      valor: noCampo(p?.preco), comissao: null, situacao: "pendente", observacao: "",
     };
   });
   const mudar = (campo, valor) => setF((x) => ({ ...x, [campo]: valor }));
   const produto = produtos.find((p) => p.id === f.produtoId) || null;
-  const valorNum = Number(String(f.valor).replace(",", "."));
-  const sugerida = produto?.comissaoPercentual != null && valorNum > 0
-    ? Math.round(valorNum * produto.comissaoPercentual) / 100 : null;
+  const sugerida = produto?.comissaoPercentual != null && f.valor > 0
+    ? Math.round(f.valor * produto.comissaoPercentual) / 100 : null;
   /* Trocar o produto ou a quantidade refaz o valor só se ele ainda é o do preço de tabela — valor
      digitado (desconto, frete) não é apagado. */
-  const valorDoPreco = (p, qtd) => (p?.preco != null ? String(Math.round(p.preco * (Number(qtd) || 1) * 100) / 100) : "");
-  const valorEhDoPreco = f.valor === "" || f.valor === valorDoPreco(produto, f.quantidade);
+  const valorDoPreco = (p, qtd) => (p?.preco != null ? Math.round(p.preco * (Number(qtd) || 1) * 100) / 100 : null);
+  const valorEhDoPreco = f.valor == null || f.valor === valorDoPreco(produto, f.quantidade);
   const escolherProduto = (id) => setF((x) => {
     const p = produtos.find((q) => q.id === id);
     return { ...x, produtoId: id, valor: valorEhDoPreco ? valorDoPreco(p, x.quantidade) : x.valor };
@@ -304,10 +305,12 @@ function FormVendaMl({ produtos, inicial, salvando, aoSalvar, aoCancelar }) {
   const outro = f.produtoId === OUTRO_PRODUTO;
   const salvar = (e) => {
     e.preventDefault();
+    /* Os campos já ficam vermelhos quando o valor não dá para entender; aqui só não deixa passar. */
+    if (!(f.valor > 0) || Number.isNaN(f.comissao)) return;
     aoSalvar({
       produtoId: outro ? null : f.produtoId, ...(outro ? { titulo: f.titulo.trim() } : {}),
       dia: f.dia, quantidade: Number(f.quantidade) || 1, valor: f.valor,
-      comissao: f.comissao === "" ? null : f.comissao, situacao: f.situacao, observacao: f.observacao,
+      comissao: f.comissao, situacao: f.situacao, observacao: f.observacao,
     });
   };
   return (
@@ -338,12 +341,12 @@ function FormVendaMl({ produtos, inicial, salvando, aoSalvar, aoCancelar }) {
           <input type="number" min="1" max="999" step="1" style={inp} value={f.quantidade} onChange={(e) => mudarQuantidade(e.target.value)} />
         </CampoMl>
         <CampoMl rotulo="Valor da venda (R$)" dica={produto?.preco != null ? `Preço cadastrado: ${brl(produto.preco)}` : null}>
-          <input type="number" min="0" step="0.01" style={inp} value={f.valor} onChange={(e) => mudar("valor", e.target.value)} placeholder="199,90" required />
+          <CampoDinheiro style={inp} valor={f.valor} aoMudar={(v) => mudar("valor", v)} placeholder="199,90" required />
         </CampoMl>
         <CampoMl rotulo="Sua comissão (R$)"
-          dica={sugerida != null && f.comissao === "" ? `Em branco: ${pct(produto.comissaoPercentual)} do valor = ${brl(sugerida)}`
+          dica={sugerida != null && f.comissao == null ? `Em branco: ${pct(produto.comissaoPercentual)} do valor = ${brl(sugerida)}`
             : produto && produto.comissaoPercentual == null ? "Este produto não tem % cadastrado: informe o valor." : null}>
-          <input type="number" min="0" step="0.01" style={inp} value={f.comissao} onChange={(e) => mudar("comissao", e.target.value)}
+          <CampoDinheiro style={inp} valor={f.comissao} aoMudar={(v) => mudar("comissao", v)}
             placeholder={sugerida != null ? String(sugerida).replace(".", ",") : "Ex.: 12,50"} />
         </CampoMl>
         <CampoMl rotulo="Situação no painel" dica="Pendente até a entrega e o prazo de devolução; depois, confirmada.">

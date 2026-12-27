@@ -96,8 +96,12 @@ módulos "de passagem", junto com outra tarefa.
 src/App.jsx                 o app inteiro: telas, componentes e chamadas de API
 src/patologias-ambiente.js  catálogo de patologias por ambiente
 src/patologias-consulta.js  busca no catálogo
-src/rascunho-local.js       vistoria em edição salva no navegador
+src/rascunho-local.js       vistoria em edição guardada no aparelho, uma por cliente, com as fotos
+src/vistoria-regras.js      vistoria em edição: item em branco, qual cópia continua, de quem é o rascunho — sem tela
+src/fotos-vistoria.js       fotos da vistoria: reduz, manda uma por vez e continua de onde parou
 src/financeiro-regras.js    regras do Financeiro (despesas, MEI, exportação) — sem tela
+src/dinheiro.js             lê e escreve valor em reais, e o saldo de um cliente — sem tela; tem gêmeo no servidor
+src/campo-dinheiro.jsx      o campo de dinheiro do sistema inteiro (CampoDinheiro)
 src/controle-financeiro.jsx ARTs de vistoria, folha de pagamento, valores dos custos
 src/empreendimentos-lista.jsx Gerência → Empreendimentos: a lista do "Cadastre-se"
 src/patologia-voz.jsx       patologia por voz: gravar, acompanhar e revisar o item (aba da vistoria)
@@ -214,6 +218,30 @@ fica no painel delas, e a tela diz isso —, o gasto do mês por recurso e por p
 gravação dos técnicos, o limite próprio de cada um (padrão, próprio em min/dia ou min/mês, sem limite) e
 os preços de tabela usados na conta. Tudo num `GET /api/financeiro/ia-creditos` e salvo num `PUT`.
 
+## A vistoria em edição: três cópias, um cliente por vez
+
+Refeito na auditoria de 26/12/2026: recarregar a página apagava a vistoria (a tela voltava vazia e o vazio era
+gravado por cima do rascunho), abrir outro cliente levava os dados do anterior, e laudo com mais de ~25 fotos
+era recusado. Tudo em `AppInterno` (bloco "A vistoria aberta na tela"), com as decisões em `vistoria-regras.js`.
+
+- **Três cópias**: no aparelho (1,5 s depois de cada mudança, uma chave por cliente), no servidor (45 s sem mudança,
+  `PUT /api/vistoria/:id/rascunho`) e o laudo enviado. Ao abrir um cliente continua a mais nova
+  (`rascunhoParaContinuar`); rascunho mais velho que o laudo enviado não volta (`rascunhoSuperado`).
+- **`porNaTela` é o único lugar que troca a vistoria da tela**: dados, itens, cliente e controle das cópias mudam
+  juntos. Nada sai da tela sem estar guardado (`guardarAntesDeSair`). Os dados do imóvel vêm sempre do cadastro que
+  está sendo aberto (`comDadosDoCadastro`), nunca do que estava na tela.
+- **Faixa do cliente** (`FaixaVistoria`): de quem é a vistoria e onde ela está guardada, com "Recomeçar" e "Fechar".
+  No celular, em Laudos, o cabeçalho rola com a página e só a faixa fica (`.topo-equipe` em `estilos`).
+- Preenchido sem cliente: ao escolher um, a tela pergunta se é dele. Rascunho sem o código do cadastro só se religa
+  quando não há dúvida (`cadastroDoRascunho`); nunca pelo CPF sozinho — o mesmo dono pode ter dois imóveis.
+- **Fotos** (`fotos-vistoria.js`): reduzidas ao entrar (1600 px), vão uma por vez para
+  `POST /api/vistoria/:id/fotos` enquanto o técnico preenche, e o laudo leva só `"foto:<código>"`. O que já subiu
+  fica anotado no rascunho: sem sinal na foto 18, o próximo envio continua da 19. O envio tem "Parar".
+- **Item em branco não vai no laudo** (`itemVazio`, com gêmea no servidor). Gravidade não nasce marcada: quem não
+  escolhe vê "Escolha…", e o laudo não é aprovado sem ela.
+- A foto com o cliente pergunta se ele autorizou a divulgação (`dados.autorizaDivulgacao`); sem o "sim", o servidor
+  não a manda para o Marketing.
+
 ## Prazos dos laudos (Gerência)
 
 Pedido da Gerência (10/12/2026): ver todos os laudos pendentes de todos os técnicos, com prazo
@@ -239,6 +267,14 @@ os que ainda não tiveram o WhatsApp aberto, com "📲 Enviar pelo WhatsApp" / "
 de `GET /api/laudos/envio-whatsapp`, já com o telefone do cadastro dono do laudo — o Atendimento não
 recebe os registros de vistoria em `/api/docs`, então o casamento laudo ↔ cadastro é feito no
 servidor. Em Laudos realizados a Gerência continua com **"Reenviar WhatsApp"** nos entregues.
+
+**Aprovar pede confirmação** (dez/2026), com o e-mail para onde o laudo vai. A tela manda a `versao` que a pessoa
+leu: se o técnico reenviou enquanto isso, o servidor devolve 409 e a lista se atualiza. **"Já foi enviado"** aprova
+sem mandar e-mail, para laudo entregue por fora. Devolvido não aprova: espera o técnico reenviar.
+
+**A etapa do laudo na tela sai de `etapaDoLaudo`** (devolvido, com a Gerência, aprovado sem e-mail, entregue).
+"Entregue" só quando o e-mail saiu de verdade; o que falhou aparece em "Aprovados, e-mail não saiu" e em Entrega de
+e-mails, com o erro e o número de tentativas.
 
 O botão é um `<a>` para `wa.me` (`BotaoWhatsappLaudo`): nada de API da Meta, e nada de
 `window.open` depois de `await`, que o navegador barra. O link do laudo é a Área do Cliente
@@ -290,7 +326,8 @@ o técnico", e o cliente passava a ler "Agendado" sem dia nem técnico.
   vistoria na agenda (com `dataVistoria`, `horaVistoria`, `vistoriador`). `DestaqueSituacaoCliente` mostra
   "Cadastro realizado ✓ — aguardando agendamento" com a data pedida (ou "vamos combinar a data") e, depois,
   "Vistoria agendada: dia, hora, técnico". A linha do tempo começa em **Cadastro realizado**. Cancelado
-  aparece como "Cancelado" (antes saía "Agendado").
+  aparece como "Cancelado" (antes saía "Agendado"). **"Laudo disponível"** (dez/2026): aprovado, com o PDF para
+  baixar, mesmo que o e-mail não tenha saído.
 - Contrato: o cliente novo já aparece em Contratos desde a chegada (ver "Clientes aguardando contrato").
 
 ## Revistoria
@@ -312,7 +349,8 @@ cliente e em pastas separadas no Drive.
   atendimento de vistoria. Técnico, data (passada também) e horário; nasce agendada, sem fila de espera e sem
   depender do laudo da original. A rota é só da gerência e recusa repetida na mesma data e horário.
 - Técnico: a sub-aba **Laudo anterior** (`AbaLaudoAnterior`) só existe quando o cadastro
-  aberto é revistoria; é somente leitura, de propósito — nada é copiado para o laudo novo.
+  aberto é revistoria e é somente leitura. Quem traz os itens para o laudo novo é "Usar o laudo anterior", na aba
+  Vistoria. O documento sai com o título "Laudo Técnico de Revistoria" e a data do laudo anterior.
 - **`docDoCliente(cliente, docs)` é como se acha o laudo de um cadastro.** Nunca casar por
   CPF: vistoria e revistoria compartilham o CPF, e o `find` devolvia sempre a primeira,
   fazendo a revistoria nascer com cara de "já vistoriada".
@@ -352,10 +390,19 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
     sem esperar vistoria nem laudo. O resto é **previsto** e não entra no MEI nem no resultado;
   - **pago**: só `cliente.pagamento` (o backend espelha o registro da vistoria para o cadastro);
     `divergente` aponta caso antigo em que só o registro dizia Pago;
-  - **datas**: `dataServico` (competência) e `dataPagamento` (caixa, a que bate com o extrato).
-- Baixa manual no Setor de cobrança (`LinhaCobranca`) pede **data e forma** do pagamento. Pago
-  antigo sem data nasce com o campo vazio — preencher "hoje" inventaria a data. A aba **Antes da
-  vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado.
+  - **recebido, falta e pagou a mais**: `saldoDoCliente` (`dinheiro.js`), da lista de pagamentos;
+  - **datas**: `dataServico` (competência). O caixa conta **cada pagamento no mês em que entrou**
+    (`movimentosDe`), e devolução como saída no mês dela.
+- **"A receber" tem uma conta só**: `contasAReceber` (feito e não quitado, vistoria e ART/TRT, sem cancelado, base
+  antiga nem visita que não aconteceu). Quatro telas mostravam quatro números para a mesma pergunta.
+- **Pagamentos do cliente** (dez/2026): cada pagamento é uma linha (`cliente.pagamentos`; ver o CLAUDE.md do
+  backend). Na `LinhaCobranca`, depois da primeira baixa, `ListaDePagamentos` mostra o que entrou, com o que falta
+  ou passou, e registra outro pagamento, devolução, correção e "Desfazer" (com motivo), mais o histórico de quem
+  mexeu. Toda gravação sai pelo objeto `Pagamentos`, que já atualiza o cadastro na tela — não use `updCliente` para
+  dinheiro. 409 `confirmar` vira pergunta e reenvio.
+- Setor de cobrança: filtros **Pagou a mais** e **Cancelados com valor pago** (dinheiro que pode ter de voltar), com
+  aviso no sino. Pago antigo sem data nasce com o campo vazio — preencher "hoje" inventaria a data. A aba **Antes
+  da vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado.
 - **A sugestão de valor também é a ficha.** `sugestaoDeCobranca(cliente, doc, precoPorChave)` devolve
   o que a ficha usaria sem lançamento — registro da vistoria → preço de tabela (vistoria e revistoria
   pelo preço da vistoria, ART/TRT pelo da documentação) — e a origem, que a linha mostra embaixo do
@@ -418,7 +465,7 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
 - `useCustosOperacionais`: o que `CardReceitaEstimada` usa para custo de técnico e de ART — a
   regra não se repete no front.
 - Financeiro › **Conferência de pagamentos** (`AbaConferenciaPagamentos`, no App.jsx): "Pago" só no
-  registro, pago sem data, realizado sem valor lançado e o que está a receber.
+  registro, pago sem data, pagou a mais ou pagou e cancelou, realizado sem valor lançado e o que está a receber.
 - Financeiro › **Conciliação Mercado Pago** (`AbaConciliacaoMercadoPago`, item `fin-conciliacao`, no
   App.jsx): por mês, o extrato da conta do Mercado Pago (`GET /api/financeiro/conciliacao`) contra os
   cadastros. Primeiro o que pede ação: **entrou sem link** (Pix na chave — o Mercado Pago **não manda
@@ -426,17 +473,17 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   no link), da baixa à mão no **mesmo dia e valor** (qualquer forma, fora quem já tem pagamento do
   Mercado Pago — `clientesComPagamento`), da baixa à mão como "Mercado Pago" de mesmo valor e do valor
   em aberto da ficha, ou busca por nome/CPF; "Vincular" manda só o id do pagamento e o cadastro),
-  **link pago sem baixa** ("Dar baixa"),
-  estornos com cadastro ainda Pago, link pago duas vezes e baixa à mão como "Mercado Pago" sem
-  pagamento. Conferidos ficam recolhidos. **Planilha do mês para o contador**: `receitaDoPeriodo` em
-  caixa (tudo o que entrou, qualquer forma, mais outras receitas recebidas) com tarifa, líquido e
-  número do pagamento do Mercado Pago (`mpPaymentId` de `GET /api/cobrancas`) e linha de total.
+  **link pago sem baixa** ("Dar baixa"), quem pagou a mais, devoluções e baixa à mão como "Mercado Pago" sem
+  pagamento. **"Não é de cliente"** (com motivo) tira da lista o que não é: sem essa saída a pendência nunca
+  zerava. Pendência de outro mês aparece no topo, com atalho. Conferidos ficam recolhidos. **Planilha do mês para o
+  contador**: `receitaDoPeriodo` em caixa, uma linha por pagamento e por devolução (qualquer forma, mais outras
+  receitas recebidas), com tarifa, líquido, número do pagamento do Mercado Pago e linha de total.
 - Despesa com `origem` foi lançada pelo sistema (técnico, ART, tarifa do Mercado Pago): o valor
   não se edita (`ModalDespesa` trava o campo; o servidor recusa).
 
 **Link de pagamento (Setor de cobrança):** `BlocoLinkPagamento`, dentro de `LinhaCobranca`, gera
-o link do Mercado Pago (`POST /api/cobrancas`) e oferece copiar/WhatsApp. O cliente paga pelo
-card "Pagamentos" do `PainelCliente`; a volta do Mercado Pago cai em `?cobranca=<id>`
+o link do Mercado Pago (`POST /api/cobrancas`, sempre no valor que falta), oferece copiar/WhatsApp e cancela
+(`POST /api/cobrancas/:id/cancelar`). O cliente paga pelo card "Pagamentos" do `PainelCliente`; a volta do Mercado Pago cai em `?cobranca=<id>`
 (`PaginaRetornoCobranca`, rota pública). Quem dá baixa é o webhook no backend — a tela só lê.
 
 **Contas de recebimento e comprovante do Pix** (`src/recebimentos.js` no backend). A FN também recebe
@@ -447,11 +494,11 @@ extrato conferir. O sistema não escolhe a conta nem desvia link: os links saem 
 - Estado num lugar só (`recebimentosEstado` + `useRecebimentos`, perto de `useFinanceiro`): contas e a
   lista de comprovantes, carregadas uma vez pelo `AppInterno` (Gerência e Atendimento). Cada linha do
   Setor de cobrança lê dali — buscar em cada linha seriam dezenas de pedidos iguais.
-- `LinhaCobranca`: com Pix, transferência, boleto, cartão ou "Outro", aparece **"Caiu em qual conta"**
-  (`contaRecebimento`); baixa nova por Pix/transferência não salva sem conta. Dinheiro limpa a conta;
+- `CamposPagamento`: com Pix, transferência, boleto, cartão ou "Outro", aparece **"Caiu em qual conta"** (na
+  devolução, "Saiu de qual conta"), uma por pagamento; Pix e transferência não salvam sem conta. Dinheiro limpa;
   "Mercado Pago" (o link) já grava a PJ no servidor. Depois da baixa salva, `BlocoComprovanteRecebimento`
   anexa/abre/remove o comprovante; na conta conferida por comprovante, sem arquivo aparece o aviso.
-- Conciliação Mercado Pago: "Recebido no mês por conta" (pela ficha, data do pagamento), o quadro
+- Conciliação Mercado Pago: "Recebido no mês por conta" (por pagamento, na data de cada um), o quadro
   **"Contas conferidas pelo comprovante"** (fora do bloco do Mercado Pago, aparece mesmo se a consulta
   falhar) com quem está sem comprovante (entra em "Precisa de conferência"), a planilha com as colunas
   **Conta de recebimento** e **Comprovante**, e **Comprovantes do mês (.zip)**, uma pasta por conta.
@@ -823,8 +870,10 @@ O backend guarda as fotos no Drive e devolve uma **URL assinada de uma hora** no
 imagem. Para as telas nada muda: continua sendo uma string no `src`. Duas consequências
 para quem mexe aqui:
 
-- `redimensionar()` devolve a string intacta quando ela não é `data:` — não dá para passar
-  uma imagem de outra origem por um canvas.
+- `redimensionar()` (hoje só comprovante e recibo; foto de vistoria é `Fotos.reduzirFoto`) devolve a
+  string intacta quando ela não é `data:` — não dá para passar uma imagem de outra origem por um canvas.
+- O endereço vence. Rascunho reaberto troca os vencidos pelos do servidor (`Fotos.renovarEnderecos`), e o
+  conteúdo guardado em Laudos realizados é buscado de novo depois de 50 minutos.
 - **A lista de laudos não traz o conteúdo.** `AbaLaudosRealizados` busca
   `/api/laudos/:docId/conteudo` quando alguém abre uma linha. Com o conteúdo na lista, uma
   abertura de tela baixava 62 MB — foi o que consumiu a banda mensal da hospedagem e
@@ -869,4 +918,12 @@ PDF e envia à construtora dias antes da vistoria (ver o CLAUDE.md do backend). 
   3 vezes** quando a falha é passageira (rede, 502/503/504) — a API hiberna sem uso e reinicia
   a cada publicação, e a segunda tentativa quase sempre pega ela de pé. POST/PATCH nunca são
   repetidos: o mesmo clique viraria dois cadastros, laudos ou pedidos.
+- **Todo campo de dinheiro é o `CampoDinheiro`** (`src/campo-dinheiro.jsx`): a pessoa digita como quiser, vê o valor
+  que o sistema entendeu e o que não dá para ler fica vermelho (`NaN` — quem salva recusa). Cada tela lia de um
+  jeito, e "1.500" virava R$ 1,50 numa delas (auditoria de 26/12/2026). Nada de `parseFloat` em valor digitado.
+- **Pergunta e motivo saem por `usePergunta`**, e lista comprida por `useListaLonga` ("Mostrar mais", com o que
+  falta): tabela cortada em 200 ou 300 linhas sem avisar parecia completa.
+- **Acompanhamento** (Gerência): valor, pagamento e data vêm do cadastro, e a situação da
+  vistoria é a do laudo. O "Status" escolhido à mão só existe em pedido de ART/TRT e em registro sem cadastro.
+  Os quadros de vistoria e de ART/TRT contam cadastros (`etapaVistoriaCliente`, `pedidosDeArtPorSituacao`).
 - Não há testes automatizados. A verificação é `npm run build` e abrir a tela no navegador.

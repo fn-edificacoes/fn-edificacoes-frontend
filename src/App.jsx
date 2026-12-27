@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import * as Rascunho from "./rascunho-local.js";
+import * as Fotos from "./fotos-vistoria.js";
+import * as Regras from "./vistoria-regras.js";
 import { listarAmbientes, paraItemDeLaudo, todasParaImportacao } from "./patologias-consulta.js";
 import * as Fin from "./financeiro-regras.js";
+import { arred, lerValor, reais, saldoDoCliente, movimentosDe, recebidoNasLinhas } from "./dinheiro.js";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 import AbaRedeNacional from "./rede-nacional.jsx";
 import AbaEmpreendimentosCadastro from "./empreendimentos-lista.jsx";
 import { Building as IconeEmpreendimento, ShoppingBag } from "lucide-react";
@@ -94,6 +98,9 @@ const TENTATIVAS_GET = 3;
 const ESPERA_ENTRE_TENTATIVAS_MS = [1500, 4000];
 const STATUS_PASSAGEIROS = [502, 503, 504];
 const esperar = (ms) => new Promise((resolver) => setTimeout(resolver, ms));
+/* O resultado, ou undefined se falhar ou demorar demais. Para a consulta que ajuda, mas que não
+   pode prender a tela de quem está sem sinal. */
+const comLimite = (promessa, ms = 12000) => Promise.race([promessa, esperar(ms)]).catch(() => undefined);
 
 /* O apiFetch é uma função solta, fora do React, mas duas coisas que só ele enxerga precisam
    mexer na sessão: o servidor recusar o token (conta desativada, senha trocada em outro
@@ -101,6 +108,10 @@ const esperar = (ms) => new Promise((resolver) => setTimeout(resolver, ms));
    passar callbacks por dez níveis de componente, o App registra as duas aqui na entrada. */
 let aoPerderSessao = null;
 let aoRenovarToken = null;
+/* Token velho -> token novo. As releituras automáticas (de 20 em 20 segundos) guardam o token de
+   quando a tela abriu: depois de trocar a senha, a primeira delas era recusada e derrubava a pessoa
+   para o login, justamente o que o token novo existe para evitar. */
+const tokensTrocados = new Map();
 function ligarSessaoAoApi({ perdeuSessao, renovouToken }) {
   aoPerderSessao = perdeuSessao;
   aoRenovarToken = renovouToken;
@@ -109,6 +120,7 @@ function ligarSessaoAoApi({ perdeuSessao, renovouToken }) {
 async function apiFetch(caminho, { method = "GET", body, token } = {}) {
   const maxTentativas = method === "GET" ? TENTATIVAS_GET : 1;
   let ultimoErro = null;
+  while (tokensTrocados.has(token)) token = tokensTrocados.get(token);
 
   for (let tentativa = 0; tentativa < maxTentativas; tentativa++) {
     if (tentativa > 0) await esperar(ESPERA_ENTRE_TENTATIVAS_MS[tentativa - 1] ?? 4000);
@@ -151,6 +163,7 @@ async function apiFetch(caminho, { method = "GET", body, token } = {}) {
     /* O status vai junto para quem precisa distinguir "o servidor recusou" de "não houve
        resposta" (erro sem status) — a fila sem sinal da patologia por voz só reenvia o segundo. */
     falha.status = resp.status;
+    falha.corpo = dados; // detalhes além da mensagem (ex.: quais fotos o servidor não tem)
     if (!STATUS_PASSAGEIROS.includes(resp.status)) throw falha;
     ultimoErro = falha;
   }
@@ -221,6 +234,12 @@ function mapClienteDaApi(c) {
     /* Em que conta o dinheiro caiu (id de /api/contas-recebimento): a PJ do Mercado Pago ou outra
        que a Gerência cadastrou. Só diz onde conferir — a receita é a mesma em qualquer conta. */
     contaRecebimento: c.conta_recebimento || "",
+    /* Um item por pagamento, com a data, a forma e a conta dele; devolução é negativa. Os campos acima
+       são o resumo destas linhas, feito no servidor. */
+    pagamentos: Array.isArray(c.pagamentos) ? c.pagamentos : [],
+    /* O que o registro da vistoria diz de valor e de data. O Atendimento não recebe esses registros em
+       /api/docs, e sem isto a conta dele saía diferente da conta da Gerência. */
+    valorRegistro: Number(c.valor_registro) || 0, dataRegistro: c.data_registro || "",
     /* O servidor já diz se este cadastro virou laudo. Sem isso, quem não recebe os registros
        de "docs" (o Atendimento) não conseguia distinguir vistoria em campo de vistoria
        entregue — e contava as duas como "Em vistoria". */
@@ -504,6 +523,32 @@ const DADOS_INICIAIS = {
   fotoCliente: null, // foto do vistoriador com o cliente (opcional) — aparece na última página do laudo e na página de acompanhamento do cliente
 };
 
+/* A ficha com todos os grupos, mesmo quando o que foi guardado é de uma versão antiga. */
+const fichaCompleta = (d) => ({
+  ...DADOS_INICIAIS, ...d,
+  ...Object.fromEntries(["contratante", "imovel", "rt", "vistoria", "textos"].map((g) => [g, { ...DADOS_INICIAIS[g], ...d?.[g] }])),
+});
+const nomeDaVistoria = (d) => d?.contratante?.nome?.trim() || d?.imovel?.empreendimento?.trim() || "Sem nome";
+/* "5 itens e 12 fotos": o que faz a pessoa reconhecer o próprio trabalho. */
+function resumoDaVistoria({ dados, itens = [] }) {
+  const preenchidos = itens.filter((i) => !Regras.itemVazio(i));
+  const fotos = preenchidos.reduce((s, i) => s + (i.fotos?.length || 0), 0) + (dados?.fotoCliente ? 1 : 0);
+  return `${preenchidos.length} ${preenchidos.length === 1 ? "item" : "itens"} e ${fotos} ${fotos === 1 ? "foto" : "fotos"}`;
+}
+/* O que o programa sabe das cópias da vistoria aberta (ver "A vistoria aberta na tela").
+   inicio: a versão em que não há nada a guardar (ficha em branco ou laudo como foi enviado);
+   noAparelho e noServidor: a última guardada em cada lugar; enviadas: fotos que o servidor já tem;
+   laudoEm: o envio que está sendo corrigido. */
+const controleDaVistoria = ({ clienteId = null, origem, versao, enviadas = {}, laudoEm = null }) => ({
+  chave: clienteId ? Rascunho.chaveEmAndamento(clienteId) : Rascunho.chaveSemCliente(),
+  inicio: origem === "nova" || origem === "enviado" ? versao : null,
+  noAparelho: origem === "aparelho" ? versao : null,
+  noServidor: origem === "servidor" ? versao : null,
+  enviadas, laudoEm,
+});
+/* Estado do React nunca é alterado por dentro: mesma referência, mesmo conteúdo. */
+const mesmaVersao = (a, b) => !!a && a.dados === b.dados && a.itens === b.itens;
+
 const sevMeta = {
   Baixa: { cor: "#2E7D32", bg: "#E6F4EA", icon: Info },
   Média: { cor: "#B26A00", bg: "#FFF4E0", icon: CircleAlert },
@@ -578,6 +623,7 @@ const STATUS_ATENDIMENTO_INFO = {
   "Cancelamento solicitado": "Recebemos o pedido de cancelamento deste atendimento e ele está sendo concluído pela nossa equipe.",
   "Cancelado": "Este atendimento foi cancelado. Se precisar de uma nova vistoria, fale com a FN pelo WhatsApp.",
   "Vistoria realizada": "Sua vistoria foi realizada com sucesso. Estamos finalizando seu laudo e avisaremos assim que ele for enviado.",
+  "Laudo disponível": "Seu laudo foi aprovado! Você já pode baixá-lo no botão abaixo.",
   "Laudo enviado por e-mail": "Seu laudo foi aprovado e enviado para o e-mail cadastrado. Verifique sua caixa de entrada (e o spam).",
   [STATUS_DOC_PROCESSANDO]: "Recebemos seu cadastro e sua documentação ART/TRT está sendo elaborada pela nossa equipe técnica.",
   [STATUS_DOC_CONCLUIDA]: "Sua documentação está pronta! Confirme seu e-mail no botão abaixo para baixar os dois arquivos: a documentação assinada e a placa de identificação de obra.",
@@ -737,6 +783,12 @@ const ehServicoDocumentacao = (c) => c?.servico === SERVICO_DOCUMENTACAO;
    de obra de 2024. */
 const documentacaoEmAberto = (c) => ehServicoDocumentacao(c) && !ehHistorico(c)
   && ![STATUS_DOC_CONCLUIDA, "Cancelado", "Cancelamento solicitado"].includes(c.status);
+/* Pedidos de ART/TRT por situação. Dois painéis contavam o "Status" do registro da vistoria, que nasce
+   "Recebido" em todo laudo: 15 vistorias viravam 15 ARTs recebidas (auditoria de 26/12/2026). */
+const pedidosDeArtPorSituacao = (clientes) => ({
+  [STATUS_DOC_PROCESSANDO]: clientes.filter(documentacaoEmAberto).length,
+  [STATUS_DOC_CONCLUIDA]: clientes.filter((c) => ehServicoDocumentacao(c) && !ehHistorico(c) && c.status === STATUS_DOC_CONCLUIDA).length,
+});
 /* Revistoria: retorno ao mesmo imóvel, pedido pelo cliente depois do laudo entregue. Não
    aparece em SERVICO_OPCOES porque ninguém escolhe isso no cadastro — ela nasce do botão no
    portal do cliente (POST /api/clientes/revistoria), já com os dados do atendimento antigo.
@@ -858,7 +910,30 @@ async function buscarEnderecoPorCep(cep) {
    refaz sozinho capa, indicadores, gráficos, quadro-resumo, fichas e conclusão. Aqui só
    traduzimos o que o sistema já tem — nada de total, índice ou percentual, que o próprio
    modelo calcula. */
-const SEVERIDADE_PARA_MODELO = { "Baixa": "baixa", "Média": "media", "Alta": "alta" };
+/* Aceita "Média", "media" e "MÉDIA"; o que não for uma das três volta vazio, e a conferência barra a
+   emissão. Antes virava "média" em silêncio. */
+function severidadeParaModelo(texto) {
+  const chave = String(texto || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+  return ["baixa", "media", "alta"].includes(chave) ? chave : "";
+}
+/* "12345678900" -> "123.456.789-00". O que não tem 11 números (CNPJ, mascarado) volta como veio. */
+function formatarCpfDoLaudo(cpf) {
+  const d = String(cpf || "").replace(/\D/g, "");
+  return d.length === 11 ? `${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6, 9)}-${d.slice(9)}` : String(cpf || "");
+}
+/* O nome do documento: a revistoria precisa dizer que é revistoria, e de qual laudo. */
+function tituloDoLaudo({ revistoriaSeq = 0, laudoAnterior = null } = {}) {
+  const n = Number(revistoriaSeq) || 0;
+  if (n <= 0) return { titulo: "Laudo Técnico de Vistoria", subtitulo: "Vistoria de entrega de chaves", referencia: "" };
+  const data = laudoAnterior?.data ? String(laudoAnterior.data).split("-").reverse().join("/") : "";
+  return {
+    titulo: "Laudo Técnico de Revistoria",
+    subtitulo: `${n}ª revistoria do imóvel`,
+    referencia: laudoAnterior?.protocolo
+      ? `${laudoAnterior.protocolo}${data ? `, vistoria de ${data}` : ""}`
+      : data ? `Vistoria de ${data}` : "",
+  };
+}
 
 function formatarDataPorExtenso(iso) {
   if (!iso) return "";
@@ -867,16 +942,13 @@ function formatarDataPorExtenso(iso) {
   return d.toLocaleDateString("pt-BR", { day: "numeric", month: "long", year: "numeric" });
 }
 
-/* Protocolo legível e estável: FN-ano-mêsdia-unidade (ex.: FN-2026-0725-A602). */
-function gerarProtocolo(dados) {
-  const hoje = new Date();
-  const ano = hoje.getFullYear();
-  const mesDia = `${String(hoje.getMonth() + 1).padStart(2, "0")}${String(hoje.getDate()).padStart(2, "0")}`;
-  const unidade = (dados?.imovel?.unidade || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 6);
-  return `FN-${ano}-${mesDia}${unidade ? `-${unidade}` : ""}`;
-}
-
-function montarLaudoModelo(dados = {}, itens = []) {
+/* emissao: { protocolo, data (AAAA-MM-DD), revistoriaSeq, laudoAnterior }, que vem do servidor em
+   /api/laudos/:docId/conteudo. O protocolo é um número em sequência, dado na aprovação: a tela o
+   inventava com o dia e as seis primeiras letras da unidade, e dois apartamentos do mesmo bloco no
+   mesmo dia saíam iguais. Sem ele o laudo ainda não foi emitido. */
+function montarLaudoModelo(dados = {}, itensRecebidos = [], emissao = {}) {
+  // Item aberto e não preenchido não é constatação: contava como problema e piorava o índice.
+  const itens = (itensRecebidos || []).filter((i) => !Regras.itemVazio(i));
   const imovel = dados.imovel || {};
   const vistoria = dados.vistoria || {};
   const contratante = dados.contratante || {};
@@ -884,11 +956,12 @@ function montarLaudoModelo(dados = {}, itens = []) {
   const paraHora = (h) => (h ? h.replace(":", "h") : "");
 
   return {
-    protocolo: gerarProtocolo(dados),
-    dataEmissao: formatarDataPorExtenso(new Date().toISOString().slice(0, 10)),
+    ...tituloDoLaudo(emissao),
+    protocolo: emissao.protocolo || "",
+    dataEmissao: formatarDataPorExtenso(emissao.data),
     local: vistoria.cidade || "",
     proprietario: contratante.nome || "",
-    cpf: contratante.cpf || "",
+    cpf: formatarCpfDoLaudo(contratante.cpf),
     instagram: contratante.instagram || "",
     construtora: imovel.construtora || "",
     empreendimento: imovel.empreendimento || "",
@@ -896,7 +969,7 @@ function montarLaudoModelo(dados = {}, itens = []) {
     unidade: imovel.unidade || "",
     tipologia: imovel.tipologia || "",
     areaPrivativa: imovel.areaPrivativa || "",
-    dataVistoria: vistoria.data ? vistoria.data.split("-").reverse().join("/") : "",
+    dataVistoria: vistoria.data ? String(vistoria.data).split("-").reverse().join("/") : "",
     horaInicio: paraHora(vistoria.inicio),
     horaFim: paraHora(vistoria.termino),
     presentes: vistoria.presentes || "",
@@ -913,7 +986,7 @@ function montarLaudoModelo(dados = {}, itens = []) {
         n: String(i + 1).padStart(2, "0"),
         ambiente: item.local || "",
         categoria: item.categoria || "",
-        severidade: SEVERIDADE_PARA_MODELO[item.severidade] || "media",
+        severidade: severidadeParaModelo(item.severidade),
         status: item.status || "pendente",
         // Sem título preenchido, cai no nome da patologia — o modelo exige a linha.
         titulo: (item.titulo || item.patologia || "").trim(),
@@ -950,7 +1023,7 @@ const FAIXAS_ICC = [
   { min: 50, label: "Requer reparos", cor: "#C25E00", bg: "#FFEDD9" },
   { min: 0, label: "Crítico", cor: "#C62828", bg: "#FCEAEA" },
 ];
-const ROTULO_SEVERIDADE = { alta: "Alta", media: "Média", baixa: "Baixa" };
+const ROTULO_SEVERIDADE = { alta: "Alta", media: "Média", baixa: "Baixa", "": "A definir" };
 const ROTULO_STATUS = { pendente: "Pendente", corrigido: "Corrigido", reincidente: "Reincidente" };
 
 /* Inteiro positivo ou null. "3", 3 e 3.0 valem; 0, -1, 2.5, "3 peças" e vazio não. */
@@ -1097,7 +1170,12 @@ function validarIndicadoresLaudo(laudo, ind = calcularIndicadoresLaudo(laudo)) {
   const checar = (codigo, valor, mensagem) => {
     if (valor !== ind.ocorrencias) erros.push({ codigo, itens: [], mensagem: `${mensagem} (${valor} ≠ ${ind.ocorrencias}).` });
   };
-  checar("soma_severidade", soma(Object.values(ind.porSeveridade)), "A soma por severidade não fecha com o total de ocorrências");
+  /* Item sem gravidade já é um erro com nome próprio, logo abaixo: a soma não fecha por causa dele, e
+     repetir isso com números só confunde quem vai corrigir. */
+  const semSeveridade = itens.filter((i) => ind.porSeveridade[i.severidade] === undefined).map((i) => i.n);
+  if (!semSeveridade.length) {
+    checar("soma_severidade", soma(Object.values(ind.porSeveridade)), "A soma por severidade não fecha com o total de ocorrências");
+  }
   checar("soma_ambiente", soma(ind.porAmbiente.map((a) => a.total)), "A soma por ambiente não fecha com o total de ocorrências");
   checar("soma_sistema", soma(ind.porCategoria.map(([, q]) => q)), "A soma por sistema construtivo não fecha com o total de ocorrências");
   if (ind.registros !== itens.length) {
@@ -1105,10 +1183,9 @@ function validarIndicadoresLaudo(laudo, ind = calcularIndicadoresLaudo(laudo)) {
   }
   checar("soma_situacao", ind.corrigidas + ind.pendentes, "Pendentes + corrigidas não fecham com o total de ocorrências");
   checar("quadro_resumo", total, "O quadro-resumo não fecha com o sumário executivo");
-  const semSeveridade = itens.filter((i) => ind.porSeveridade[i.severidade] === undefined).map((i) => i.n);
-  if (semSeveridade.length) {
-    erros.push({ codigo: "severidade", itens: semSeveridade, mensagem: "Item sem severidade reconhecida (alta, média ou baixa)." });
-  }
+  if (semSeveridade.length) erros.push({ codigo: "severidade", itens: semSeveridade, mensagem: "Falta a severidade do item (alta, média ou baixa)." });
+  const semTexto = itens.filter((i) => !i.titulo && !String(i.descricao || "").trim()).map((i) => i.n);
+  if (semTexto.length) erros.push({ codigo: "sem_texto", itens: semTexto, mensagem: "Item sem o problema e sem descrição." });
   if (ind.registrosSemQuantidade.length) {
     avisos.push({ codigo: "quantidade_nao_informada", itens: ind.registrosSemQuantidade,
       mensagem: "Quantidade de ocorrências não informada — contada como 1. Confira se o item tem mais de uma peça ou ponto afetado." });
@@ -1157,7 +1234,7 @@ function CartaoIndicador({ titulo, valor, apoio, cor }) {
 }
 
 /* ---- Peças do sumário executivo (modelo 2). Mesmas cores e ordem do PDF (laudo-pdf.js). ---- */
-const COR_SEVERIDADE_LAUDO = { alta: "#C62828", media: "#E07B00", baixa: "#2E7D32" };
+const COR_SEVERIDADE_LAUDO = { alta: "#C62828", media: "#E07B00", baixa: "#2E7D32", "": "#65758b" };
 const COR_STATUS_LAUDO = { pendente: "#B26A00", corrigido: "#2E7D32", reincidente: "#C62828" };
 const ORDEM_SEVERIDADE = ["alta", "media", "baixa"];
 
@@ -1314,12 +1391,14 @@ function LaudoModelo({ laudo, assinatura, assinaturaVistoriador, aprovado = true
           </div>
           <div style={{ marginLeft: "auto", textAlign: "right", fontSize: 10.5, color: "#65758b" }}>
             <div>Protocolo</div>
-            <strong style={{ fontFamily: "monospace", fontSize: 12, color: AZUL_MARINHO }}>{laudo.protocolo}</strong>
+            {laudo.protocolo
+              ? <strong style={{ fontFamily: "monospace", fontSize: 12, color: AZUL_MARINHO }}>{laudo.protocolo}</strong>
+              : <span>{aprovado ? "—" : "gerado na aprovação"}</span>}
           </div>
         </div>
 
-        <h1 style={{ fontSize: 26, color: AZUL_MARINHO, margin: "26px 0 4px", letterSpacing: -.5 }}>Laudo Técnico de Vistoria</h1>
-        <div style={{ fontSize: 13, color: "#65758b", marginBottom: 22 }}>Vistoria de entrega de chaves</div>
+        <h1 style={{ fontSize: 26, color: AZUL_MARINHO, margin: "26px 0 4px", letterSpacing: -.5 }}>{laudo.titulo}</h1>
+        <div style={{ fontSize: 13, color: "#65758b", marginBottom: 22 }}>{laudo.subtitulo}</div>
 
         <div style={{ background: CINZA_CLARO, borderRadius: 12, padding: 16, marginBottom: 18 }}>
           <div style={{ fontSize: 20, fontWeight: 800, color: AZUL_MARINHO }}>{laudo.empreendimento || "—"}</div>
@@ -1333,6 +1412,7 @@ function LaudoModelo({ laudo, assinatura, assinaturaVistoriador, aprovado = true
         <Campo k="Tipologia" v={laudo.tipologia} />
         <Campo k="Área privativa" v={laudo.areaPrivativa} />
         <Campo k="Data da vistoria" v={[laudo.dataVistoria, laudo.horaInicio && `das ${laudo.horaInicio}${laudo.horaFim ? ` às ${laudo.horaFim}` : ""}`].filter(Boolean).join(" · ")} />
+        <Campo k="Laudo anterior" v={laudo.referencia} />
         <Campo k="Emissão" v={laudo.dataEmissao} />
 
         <div style={{ marginTop: 26, paddingTop: 14, borderTop: `1px solid ${CINZA_BORDA}`, fontSize: 11.5 }}>
@@ -1542,7 +1622,7 @@ function LaudoModelo({ laudo, assinatura, assinaturaVistoriador, aprovado = true
         </div>
 
         <div style={{ marginTop: 30, fontSize: 10, color: "#8593a8", textAlign: "center" }}>
-          {laudo.local}{laudo.local && laudo.dataEmissao ? ", " : ""}{laudo.dataEmissao} · Protocolo {laudo.protocolo}
+          {[[laudo.local, laudo.dataEmissao].filter(Boolean).join(", "), laudo.protocolo && `Protocolo ${laudo.protocolo}`].filter(Boolean).join(" · ")}
         </div>
       </section>
 
@@ -1769,6 +1849,25 @@ function calcularNotificacoes({ perfil, clientes = [], laudosPendentes = [], ava
         onde: { aba: "qualidade", sub: "cobranca" },
       });
     }
+    /* Dinheiro que voltou: o Mercado Pago devolve sozinho (contestação, estorno pedido no painel) e o
+       cadastro passa a dever de novo. Sem aviso, ninguém ficava sabendo. */
+    const seteDiasAtras = Date.now() - 7 * 86400000;
+    const devolvidos = clientes.filter((c) => (c.pagamentos || []).some((p) => p.origem === "estorno" && new Date(p.pagoEm).getTime() >= seteDiasAtras));
+    if (devolvidos.length) {
+      itens.push({
+        id: "estornos", urgente: true,
+        texto: devolvidos.length === 1 ? "1 pagamento devolvido pelo Mercado Pago nos últimos 7 dias" : `${devolvidos.length} pagamentos devolvidos pelo Mercado Pago nos últimos 7 dias`,
+        onde: { aba: "qualidade", sub: "cobranca" },
+      });
+    }
+    const pagouAMais = clientes.filter((c) => c.status !== "Cancelado" && !ehHistorico(c) && saldoDoCliente(c).aMais > 0);
+    if (pagouAMais.length) {
+      itens.push({
+        id: "pagou-a-mais",
+        texto: `${pagouAMais.length === 1 ? "1 cliente pagou" : `${pagouAMais.length} clientes pagaram`} a mais — confira se é para devolver`,
+        onde: { aba: "qualidade", sub: "cobranca" },
+      });
+    }
   }
 
   // --- Documentação: ART/TRT sem os dois anexos (o Atendimento também organiza as TRTs de reforma) ---
@@ -1941,7 +2040,7 @@ function ModalTrocarSenha({ token, onFechar, notify }) {
     setSalvando(true);
     try {
       const r = await apiFetch("/api/auth/trocar-senha", { method: "POST", token, body: { senhaAtual: atual, senhaNova: nova } });
-      if (r?.token) aoRenovarToken?.(r.token);
+      if (r?.token) { tokensTrocados.set(token, r.token); aoRenovarToken?.(r.token); }
       notify("Senha alterada ✓");
       onFechar();
     } catch (e) { setErro(e.message); }
@@ -2795,7 +2894,14 @@ function AppInterno({ session, onLogout }) {
   const [docs, setDocs] = useState([]);
   const [docsCarregando, setDocsCarregando] = useState(false);
 
-  const notify = (m) => { setToast(m); setTimeout(() => setToast(""), 2200); };
+  /* O recado fica o tempo de ser lido: "Salvo ✓" 2 segundos, o que explica o que fazer até 9.
+     O relógio do recado anterior é cancelado — era ele que apagava o novo antes da hora. */
+  const relogioDoRecado = useRef(null);
+  const notify = (m) => {
+    clearTimeout(relogioDoRecado.current);
+    setToast(m);
+    relogioDoRecado.current = setTimeout(() => setToast(""), Math.min(9000, Math.max(2200, String(m).length * 60)));
+  };
 
   /* ---- Financeiro: despesas e controle fiscal ---- */
   const [novaDespesaAberta, setNovaDespesaAberta] = useState(false);
@@ -2823,12 +2929,20 @@ function AppInterno({ session, onLogout }) {
     try {
       const r = await apiFetch("/api/docs", { method: "POST", token, body: registro });
       setDocs((atual) => [{ ...registro, id: r.id }, ...atual]);
-    } catch (e) { notify(`Não foi possível salvar: ${e.message}`); }
+      return true;
+    } catch (e) { notify(`Não foi possível salvar: ${e.message}`); return false; }
   };
+  /* Devolve se gravou. Recusado pelo servidor, a tela volta a mostrar o que está gravado — antes a
+     mudança recusada continuava na tela, com cara de salva. */
   const updDoc = async (id, patch) => {
+    const antes = docs.find((d) => d.id === id);
     setDocs((atual) => atual.map((d) => (d.id === id ? { ...d, ...patch } : d)));
-    try { await apiFetch(`/api/docs/${id}`, { method: "PATCH", token, body: patch }); }
-    catch (e) { notify(`Não foi possível atualizar: ${e.message}`); }
+    try { await apiFetch(`/api/docs/${id}`, { method: "PATCH", token, body: patch }); return true; }
+    catch (e) {
+      if (antes) setDocs((atual) => atual.map((d) => (d.id === id ? { ...d, ...Object.fromEntries(Object.keys(patch).map((k) => [k, antes[k]])) } : d)));
+      notify(`Não foi possível atualizar: ${e.message}`);
+      return false;
+    }
   };
   const delDoc = async (id) => {
     setDocs((atual) => atual.filter((d) => d.id !== id));
@@ -2875,10 +2989,14 @@ function AppInterno({ session, onLogout }) {
      aviso em qualquer tela), mas quem chama precisa saber: sem o retorno, as telas de edição
      comemoravam "salvo ✓" logo depois de o servidor recusar a alteração — e a lista já
      mostrava o valor novo, porque a atualização local é otimista. */
+  const trocarNoCliente = (id, dados) => setClientes((atual) => atual.map((c) => (c.id === id ? { ...c, ...dados } : c)));
+  useEffect(() => { ligarPagamentos({ token, perfil, aoMudar: trocarNoCliente }); }, [token, perfil]);
   const updCliente = async (id, patch) => {
-    setClientes((atual) => atual.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    trocarNoCliente(id, patch);
     try {
-      await apiFetch(`/api/clientes/${id}`, { method: "PATCH", token, body: patch });
+      const r = await apiFetch(`/api/clientes/${id}`, { method: "PATCH", token, body: patch });
+      /* Mexeu em dinheiro: o servidor refaz a situação e o recebido e devolve o cadastro como ficou. */
+      if (r?.cliente) trocarNoCliente(id, r.cliente);
       return true;
     } catch (e) {
       notify(`Não foi possível atualizar cliente: ${e.message}`);
@@ -3414,19 +3532,26 @@ function AppInterno({ session, onLogout }) {
     setLaudosPendentesCarregando(false);
   };
   useEffect(() => { carregarLaudosPendentes(); }, []);
-  const aprovarLaudo = async (docId) => {
+  /* versao: a que está na tela. Se o técnico reenviou ou alguém corrigiu nesse meio tempo, o servidor
+     recusa — senão a Gerência aprovaria um texto que não leu.
+     jaEntregue: o cliente já recebeu o laudo por fora; aprova e gera o PDF sem mandar e-mail.
+     seFalhar: o que dizer antes do motivo, quando quem chama já fez a parte dele. */
+  const aprovarLaudo = async (docId, { versao, jaEntregue = false, seFalhar = "" } = {}) => {
     try {
-      const r = await apiFetch(`/api/docs/${docId}/aprovar`, { method: "POST", token });
+      const r = await apiFetch(`/api/docs/${docId}/aprovar`, { method: "POST", token, body: { versao, jaEntregue } });
       /* O servidor aprova mesmo quando o e-mail falha (emailEnviado: false) — antes a tela dizia
          "enviado" nos dois casos. Devolve a resposta para a fila oferecer o WhatsApp em seguida. */
-      notify(r.emailEnviado === false
-        ? `Laudo aprovado, mas o e-mail não saiu${r.emailErro ? `: ${r.emailErro}` : ""}`
-        : `Laudo aprovado e enviado para ${r.emailEnviadoPara} ✓`);
+      notify(jaEntregue ? "Laudo marcado como já enviado ✓ Nenhum e-mail foi mandado."
+        : r.emailEnviado === false
+          ? `Laudo aprovado, mas o e-mail não saiu${r.emailErro ? `: ${r.emailErro}` : ""}. O sistema tenta de novo sozinho.`
+          : `Laudo aprovado e enviado para ${r.emailEnviadoPara} ✓`);
       setLaudosPendentes((atual) => atual.filter((p) => p.doc_id !== docId));
       carregarDocs();
+      carregarMeusLaudos({ silencioso: true });
       return r;
     } catch (e) {
-      notify(`Não foi possível aprovar: ${e.message}`);
+      notify(`${seFalhar ? `${seFalhar} Falta aprovar: ` : "Não foi possível aprovar: "}${e.message}`);
+      if (e.status === 409) carregarLaudosPendentes(); // mudou de mãos ou de versão: mostra como está agora
       return false;
     }
   };
@@ -3504,13 +3629,13 @@ function AppInterno({ session, onLogout }) {
     }
   };
   /* Gerência corrige o laudo direto na tela de aprovação, sem devolver pro vistoriador —
-     evita a ida e volta quando o ajuste é pequeno (texto, severidade etc.).
-     PRECISA de uma rota nova no backend: PATCH /api/laudos/:docId/editar, body {dados, itens}. */
+     evita a ida e volta quando o ajuste é pequeno (texto, severidade etc.). Devolve a resposta: é
+     com a versão nova que se aprova em seguida. */
   const editarLaudo = async (docId, patch) => {
     try {
-      await apiFetch(`/api/laudos/${docId}/editar`, { method: "PATCH", token, body: patch });
-      setLaudosPendentes((atual) => atual.map((p) => (p.doc_id === docId ? { ...p, ...patch } : p)));
-      return true;
+      const r = await apiFetch(`/api/laudos/${docId}/editar`, { method: "PATCH", token, body: patch });
+      setLaudosPendentes((atual) => atual.map((p) => (p.doc_id === docId ? { ...p, ...patch, laudo_versao: r.versao } : p)));
+      return r;
     } catch (e) {
       notify(`Não foi possível salvar as correções: ${e.message}`);
       return false;
@@ -3529,14 +3654,19 @@ function AppInterno({ session, onLogout }) {
   /* ---- Laudos que o técnico já realizou, com o retorno do cliente ---- */
   const [meusLaudos, setMeusLaudos] = useState([]);
   const [meusLaudosCarregando, setMeusLaudosCarregando] = useState(false);
-  const carregarMeusLaudos = async () => {
-    if (perfil !== "vistoriador" && perfil !== "gerencia") return;
-    setMeusLaudosCarregando(true);
+  /* Devolve a lista, ou null se não veio: quem abre uma vistoria precisa saber a diferença entre
+     "não há laudo deste cliente" e "não deu para perguntar". */
+  const carregarMeusLaudos = async ({ silencioso = false } = {}) => {
+    if (perfil !== "vistoriador" && perfil !== "gerencia") return null;
+    if (!silencioso) setMeusLaudosCarregando(true);
     try {
       const r = await apiFetch("/api/meus-laudos", { token });
       setMeusLaudos(r.laudos || []);
-    } catch (e) { notify(`Não foi possível carregar seus laudos: ${e.message}`); }
-    setMeusLaudosCarregando(false);
+      return r.laudos || [];
+    } catch (e) {
+      if (!silencioso) notify(`Não foi possível carregar seus laudos: ${e.message}`);
+      return null;
+    } finally { if (!silencioso) setMeusLaudosCarregando(false); }
   };
   useEffect(() => { carregarMeusLaudos(); }, []);
 
@@ -3589,10 +3719,7 @@ function AppInterno({ session, onLogout }) {
       vozItemId: undefined,
       status: it.status === "corrigido" ? "corrigido" : "pendente",
     }));
-    setItens((l) => {
-      const soVazio = l.every((x) => !x.patologia && !x.local && !x.descricao && !(x.fotos || []).length);
-      return [...vindos, ...(soVazio ? [] : l)];
-    });
+    setItens((l) => [...vindos, ...l.filter((x) => !Regras.itemIntocado(x))]);
     notify(`${vindos.length} item(ns) do laudo anterior trazidos ✓ Marque cada um como Corrigido, Pendente ou Reincidente`);
   };
   /* Trocou para um cliente que não é revistoria: a aba some, e ficar nela deixaria a tela
@@ -3661,14 +3788,13 @@ function AppInterno({ session, onLogout }) {
      quando o campo ainda está vazio, para não sobrescrever o que já foi ajustado à mão. */
   useEffect(() => {
     if (!meuPerfilTecnico.qualificacao && !meuPerfilTecnico.registro) return;
-    setDados((d) => ({
-      ...d,
-      rt: {
-        ...d.rt,
-        qualificacao: d.rt.qualificacao || meuPerfilTecnico.qualificacao,
-        registro: d.rt.registro || meuPerfilTecnico.registro,
-      },
-    }));
+    setDados((d) => {
+      /* Só no laudo de quem está logado: a Gerência com o laudo de um técnico aberto poria o
+         registro dela embaixo do nome dele. */
+      if (d.rt.nome && d.rt.nome !== session.usuario.nome) return d;
+      const rt = { ...d.rt, qualificacao: d.rt.qualificacao || meuPerfilTecnico.qualificacao, registro: d.rt.registro || meuPerfilTecnico.registro };
+      return rt.qualificacao === d.rt.qualificacao && rt.registro === d.rt.registro ? d : { ...d, rt };
+    });
   }, [meuPerfilTecnico]);
   const salvarMinhaAssinatura = async (obj) => {
     setMinhaAssinatura(obj);
@@ -3718,58 +3844,225 @@ function AppInterno({ session, onLogout }) {
     carregarUsuarios();
   };
 
-  const preencherComCliente = async (cli, { irParaItens = false, assumirVistoria = false } = {}) => {
-    if (!cli) return;
-    /* Troca de cliente: sem isto, itens/fotoCliente da vistoria anterior continuavam no
-       estado — o laudo do novo cliente nascia com não conformidades e foto de outro imóvel,
-       e a validação de "foto obrigatória" passava porque o campo já estava preenchido (com a
-       foto errada). Se o laudo deste cliente foi devolvido pela gerência para correção, retoma
-       o que foi de fato enviado ao servidor — não o que sobrou na memória do navegador, que
-       pode já ter sido sobrescrito por outra vistoria feita nesse meio tempo. */
-    const trocouDeCliente = clienteAtualId !== null && clienteAtualId !== cli.id;
-    const laudoDoCliente = meusLaudos.find((l) => l.cliente_id === cli.id) || null;
-    if (laudoDoCliente?.laudo_status === "devolvido_correcao") {
-      /* O conteúdo não vem mais junto da lista (ela ficou grande demais para trafegar), então
-         é buscado aqui, na hora de retomar a correção. Se a API ainda for a antiga, ele já
-         veio na lista e é usado direto — nenhuma versão das duas pontas deixa o técnico sem
-         o trabalho dele. */
+  /* ---- A vistoria aberta na tela, e onde ela está guardada ----
+     Refeito na auditoria de 26/12/2026: recarregar a página apagava a vistoria (a tela voltava
+     vazia e o vazio era gravado por cima do rascunho), e abrir outro cliente levava os dados do
+     anterior. Hoje são três cópias:
+     1. no aparelho, uma por cliente, segundos depois de cada mudança (rascunho-local.js);
+     2. no servidor, depois de 45 segundos sem mudança, com as fotos indo uma a uma antes;
+     3. o laudo, quando é enviado.
+     Abrir um cliente recomeça sempre do cadastro DELE e continua da cópia mais nova
+     (vistoria-regras.js). Nada sai da tela sem estar guardado.
+     naTela e copia são refs porque quem guarda são relógios e avisos do navegador, que precisam
+     da versão de agora, e não da que existia quando foram criados. */
+  const naTela = useRef(null);
+  naTela.current = { dados, itens, clienteId: clienteAtualId };
+  const copia = useRef(null);
+  if (!copia.current) copia.current = controleDaVistoria({ origem: "nova", versao: naTela.current });
+  /* O que a faixa do cliente mostra: de onde veio e quando foi guardada em cada lugar. */
+  const [guardada, setGuardada] = useState({ origem: "nova" });
+
+  const temConteudoNovo = () => !Regras.vistoriaVazia(naTela.current) && !mesmaVersao(copia.current.inicio, naTela.current);
+
+  /* Troca a vistoria da tela. É o único lugar que faz isso: dados, itens, cliente e controle das
+     cópias mudam juntos, senão um relógio gravaria os itens de um com a chave do outro. */
+  const porNaTela = ({ clienteId = null, dados: ficha, itens: lista = [], origem = "nova", enviadas = {}, laudoEm = null, salvoEm = null }) => {
+    const versao = {
+      clienteId, dados: ficha,
+      itens: lista.length ? lista.map((i) => ({ ...i, id: idCounter++, fotos: i.fotos || [] })) : [novoItem()],
+    };
+    naTela.current = versao;
+    copia.current = controleDaVistoria({ clienteId, origem, versao, enviadas, laudoEm });
+    setDados(versao.dados);
+    setItens(versao.itens);
+    setClienteAtualId(clienteId);
+    setGuardada({ origem, aparelho: origem === "aparelho" ? salvoEm : null, servidor: origem === "servidor" ? salvoEm : null });
+  };
+
+  /* Uma gravação por vez, e sempre da versão mais recente. Devolve false se o aparelho recusou
+     (sem espaço, navegação anônima): a faixa avisa, em vez de o técnico descobrir depois. */
+  const filaDoAparelho = useRef(Promise.resolve(true));
+  const guardarNoAparelho = () => {
+    filaDoAparelho.current = filaDoAparelho.current.then(async () => {
+      const agora = naTela.current;
+      const c = copia.current;
+      if (!temConteudoNovo() || mesmaVersao(c.noAparelho, agora)) return true;
       try {
-        const conteudo = laudoDoCliente.itens
-          ? laudoDoCliente
-          : await apiFetch(`/api/laudos/${laudoDoCliente.doc_id}/conteudo`, { token });
-        setDados(conteudo.dados);
-        setItens((conteudo.itens || []).map((i) => ({ ...i, id: idCounter++, fotos: i.fotos || [] })));
+        const { salvoEm } = await Rascunho.salvarRascunho({
+          chave: c.chave, nome: nomeDaVistoria(agora.dados), dados: agora.dados, itens: agora.itens,
+          clienteId: agora.clienteId, usuarioId: session.usuario.id, fotosEnviadas: c.enviadas, laudoEm: c.laudoEm,
+        });
+        c.noAparelho = agora;
+        if (copia.current === c) setGuardada((g) => ({ ...g, aparelho: salvoEm, falhou: false }));
+        return true;
       } catch {
-        notify("Não consegui trazer o laudo devolvido do servidor. Atualize a página e tente de novo.");
+        if (copia.current === c) setGuardada((g) => ({ ...g, falhou: true }));
+        return false;
       }
-    } else if (trocouDeCliente) {
-      setItens([novoItem()]);
-      /* Tipologia e ambientes vistoriados iam pro laudo do cliente novo com o valor do
-         cliente anterior — nenhum outro ponto os reseta, e os dois entram no laudo final
-         e no cálculo do ICC (montarLaudoModelo, calcularIndicadoresLaudo). */
-      setDados((d) => ({
-        ...d,
-        fotoCliente: null,
-        imovel: { ...d.imovel, tipologia: "" },
-        vistoria: { ...d.vistoria, ambientesVistoriados: "" },
-      }));
-    }
-    setDados((d) => ({
-      ...d,
-      /* O Instagram vem junto do cadastro para sair na página final do laudo, ao lado da
-         foto com o cliente — é o perfil que a equipe marca ao publicar essa foto. */
-      contratante: { ...d.contratante, nome: cli.nome || d.contratante.nome, cpf: cli.cpf || d.contratante.cpf, instagram: cli.instagram || d.contratante.instagram || "" },
-      imovel: { ...d.imovel, construtora: cli.construtora || d.imovel.construtora, empreendimento: cli.empreendimento || d.imovel.empreendimento, unidade: cli.blocoTorre || d.imovel.unidade, endereco: cli.endereco || d.imovel.endereco, areaPrivativa: cli.areaPrivativa || d.imovel.areaPrivativa },
-      vistoria: {
-        ...d.vistoria,
-        data: cli.dataDesejada || d.vistoria.data,
-        inicio: cli.horarioDesejado || d.vistoria.inicio,
-        termino: cli.horarioDesejado ? somarHora(cli.horarioDesejado, 1) : d.vistoria.termino,
-      },
-    }));
-    setClienteAtualId(cli.id);
-    // "Iniciar vistoria" (agenda do técnico) marca o cliente como em campo; abrir o cadastro
-    // por outros caminhos só marca como atendido, sem mexer na etapa do fluxo.
+    });
+    return filaDoAparelho.current;
+  };
+
+  const enviarFotoDe = (clienteId) => async (imagem) =>
+    (await apiFetch(`/api/vistoria/${clienteId}/fotos`, { method: "POST", token, body: { imagem } })).id;
+
+  /* A cópia que não mora no celular: resolve aparelho perdido, quebrado ou trocado no meio do dia
+     (a vistoria de 03/08 não chegou ao servidor e não tinha cópia em lugar nenhum). Falhar é normal
+     dentro de um apartamento sem sinal, e é silencioso: a do aparelho continua sendo a primeira. */
+  const guardandoNoServidor = useRef(null);
+  const guardarNoServidor = () => {
+    if (guardandoNoServidor.current) return guardandoNoServidor.current;
+    const agora = naTela.current;
+    const c = copia.current;
+    if (!agora.clienteId || Regras.vistoriaVazia(agora)) return Promise.resolve(false);
+    if (mesmaVersao(c.inicio, agora) || mesmaVersao(c.noServidor, agora)) return Promise.resolve(true);
+    guardandoNoServidor.current = (async () => {
+      try {
+        await Fotos.enviarComFotos({
+          dados: agora.dados, itens: agora.itens, enviadas: c.enviadas, enviarFoto: enviarFotoDe(agora.clienteId),
+          enviarLaudo: (laudo) => apiFetch(`/api/vistoria/${agora.clienteId}/rascunho`, { method: "PUT", token, body: laudo }),
+        });
+        c.noServidor = agora;
+        if (copia.current === c) setGuardada((g) => ({ ...g, servidor: new Date().toISOString() }));
+        return true;
+      } catch { return false; } finally { guardandoNoServidor.current = null; }
+    })();
+    return guardandoNoServidor.current;
+  };
+
+  /* Antes de tirar uma vistoria da tela. Sem lugar para guardar, ela fica onde está. */
+  const guardarAntesDeSair = async () => {
+    if ((await guardarNoAparelho()) || (await guardarNoServidor())) return true;
+    notify("Não consegui guardar a vistoria que está na tela: o aparelho está sem espaço e o servidor não respondeu. Libere espaço no celular (ou ache um ponto com sinal) antes de abrir outra.");
+    return false;
+  };
+  /* Foto ainda abrindo ou laudo sendo enviado: trocar de vistoria agora poria a foto no cliente
+     errado, ou interromperia o envio. */
+  const fotosAbrindo = useRef(0);
+  const envio = useRef(null);
+  const ocupado = () => {
+    if (envio.current) notify("Espere o envio do laudo terminar.");
+    else if (fotosAbrindo.current > 0) notify("Espere as fotos terminarem de abrir e toque de novo.");
+    else return false;
+    return true;
+  };
+
+  /* Quem assina: o técnico, sempre ele mesmo. A Gerência, quando a vistoria passa a ser dela; no
+     laudo ou rascunho de um técnico continua o nome dele. */
+  const responsavelTecnico = (guardado, souEu) => (!souEu && guardado?.nome ? guardado : {
+    nome: session.usuario.nome || "",
+    qualificacao: meuPerfilTecnico.qualificacao || (guardado?.nome === session.usuario.nome && guardado?.qualificacao) || "",
+    registro: meuPerfilTecnico.registro || (guardado?.nome === session.usuario.nome && guardado?.registro) || "",
+  });
+
+  const [abrindoVistoria, setAbrindoVistoria] = useState(""); // nome de quem está sendo aberto
+  const [vistoriaSemDono, setVistoriaSemDono] = useState(null); // { cli, opcoes }: o que está na tela é deste cliente?
+  const abertura = useRef(0); // só o último toque vale: a resposta de um anterior é descartada
+
+  /* O botão de iniciar fica lá embaixo, na agenda, e a vistoria abria rolada até o fim dela. No
+     celular o cabeçalho rola junto: para logo abaixo dele, com a faixa do cliente à vista. */
+  const irParaOComeco = () => {
+    const faixa = document.querySelector(".faixa-vistoria");
+    const conteudo = document.querySelector("main");
+    if (!conteudo) return;
+    const soltos = faixa && getComputedStyle(faixa).position === "sticky";
+    window.scrollTo(0, soltos ? conteudo.getBoundingClientRect().top + window.scrollY - faixa.offsetHeight : 0);
+  };
+
+  /* Abre a vistoria de um cadastro.
+     irParaItens: vai para a aba Vistoria. assumirVistoria: a Gerência puxou o cadastro para si.
+     retomada: a página recarregou; volta para onde estava, sem mexer no cadastro.
+     semRascunho: recomeçar. usarATela: a resposta sobre o que estava na tela sem cliente. */
+  const preencherComCliente = async (cli, { irParaItens = false, assumirVistoria = false, retomada = false, semRascunho = false, usarATela = null } = {}) => {
+    if (!cli || ocupado()) return;
+    const irParaATela = () => {
+      if (!irParaItens) return;
+      setAbaTop("laudos"); setAba("itens");
+      if (!retomada) setTimeout(irParaOComeco, 0);
+    };
+    const antes = naTela.current;
+    /* Já é o que está aberto, com trabalho em andamento: só volta para a tela. */
+    if (antes.clienteId === cli.id && temConteudoNovo() && !semRascunho) { irParaATela(); return; }
+    if (!(await guardarAntesDeSair())) return;
+
+    const vez = ++abertura.current;
+    const passou = () => vez !== abertura.current;
+    setAbrindoVistoria(cli.nome || "cliente");
+    try {
+      const semRede = navigator.onLine === false;
+      const [lista, respostaServidor, doAparelho] = await Promise.all([
+        semRede ? null : comLimite(carregarMeusLaudos({ silencioso: true })),
+        semRede || semRascunho ? null : comLimite(apiFetch(`/api/vistoria/${cli.id}/rascunho`, { token })),
+        semRascunho ? null : Rascunho.rascunhoDoCliente(cli.id),
+      ]);
+      if (passou()) return;
+      const laudo = (lista || meusLaudos).find((l) => l.cliente_id === cli.id) || null;
+      if (Regras.laudoAprovado(laudo?.laudo_status)) {
+        if (!retomada) notify(avisoLaudoAprovado(cli.nome));
+        return;
+      }
+      const doServidor = respostaServidor?.rascunho || null;
+      const soConsulta = perfil === "vistoriador" && !!laudo && !laudo.editavelPeloTecnico;
+      const rascunho = soConsulta ? null : Regras.rascunhoParaContinuar({ local: doAparelho, servidor: doServidor, laudo });
+      /* O conteúdo do laudo não vem na lista (ficou grande demais para trafegar): busca aqui. */
+      const enviado = laudo && !semRede ? await comLimite(apiFetch(`/api/laudos/${laudo.doc_id}/conteudo`, { token })) : null;
+      if (passou()) return;
+      /* Existe laudo e ele não veio: abrir em branco faria o técnico refazer, e o envio passaria
+         por cima do que já tinha sido mandado. */
+      if (!rascunho && !enviado && (laudo || (!lista && cli.temLaudo))) {
+        notify(`Não consegui trazer o laudo de ${cli.nome} do servidor. Confira a internet e abra de novo — a tela ficou como estava.`);
+        return;
+      }
+      /* Preenchido sem cliente escolhido: só quem preencheu sabe de quem é. */
+      const semDono = !antes.clienteId && !Regras.vistoriaVazia(antes);
+      if (semDono && !rascunho && !enviado && usarATela === null) {
+        setVistoriaSemDono({ cli, opcoes: { irParaItens, assumirVistoria } });
+        return;
+      }
+      const aproveitar = semDono && !rascunho && !enviado && usarATela;
+      const base = rascunho ? Fotos.renovarEnderecos(rascunho, enviado, doServidor) : enviado || (aproveitar ? antes : {});
+      const origem = rascunho ? rascunho.origem : enviado ? "enviado" : aproveitar ? "tela" : "nova";
+      const chaveSemDono = aproveitar ? copia.current.chave : null;
+      /* A do servidor é mais nova (outro aparelho): a deste não se perde, vira cópia em "Abrir". */
+      if (origem === "servidor") await copiarParaAbrir(doAparelho, "cópia deste aparelho");
+      if (passou()) return;
+
+      const ficha = fichaCompleta(base.dados);
+      porNaTela({
+        clienteId: cli.id, itens: base.itens, origem, salvoEm: rascunho?.salvoEm,
+        enviadas: rascunho?.fotosEnviadas, laudoEm: laudo?.laudo_criado_em || null,
+        dados: Regras.comDadosDoCadastro(
+          { ...ficha, rt: responsavelTecnico(ficha.rt, perfil === "vistoriador" || (assumirVistoria && !laudo)) },
+          { ...cli, termino: somarHora(cli.horarioDesejado, 1) },
+          { laudoManda: !!laudo },
+        ),
+      });
+      if (chaveSemDono && (await guardarNoAparelho())) Rascunho.excluirRascunho(chaveSemDono).catch(() => {});
+      listarRascunhos();
+      irParaATela();
+      setAbrindoVistoria(""); // o resto não precisa segurar a tela
+      const assumiu = retomada ? false : await anotarNoCadastro(cli, { irParaItens, assumirVistoria, jaTemLaudo: !!laudo });
+      const guardado = semDono && !aproveitar ? " O que estava na tela sem cliente ficou guardado em \"Abrir\"." : "";
+      notify((origem === "aparelho" || origem === "servidor" ? `Continuando de onde parou: ${resumoDaVistoria(base)} ✓`
+        : soConsulta ? "Laudo aberto só para consulta: ele está com a gerência."
+        : laudo?.laudo_status === "devolvido_correcao" ? "Laudo devolvido, aberto para corrigir ✓"
+        : enviado ? "Laudo já enviado, aberto para corrigir ✓"
+        /* Revistoria: o técnico precisa saber, na hora que abre, que existe um laudo anterior —
+           senão ele começa do zero sem conferir o que já tinha sido apontado. */
+        : cli.revistoriaDe ? "Revistoria ✓ Use \"Usar o laudo anterior\" para partir dos itens já apontados"
+        : assumiu ? "Vistoria assumida por você ✓ Dados do cliente aplicados ao laudo"
+        : "Dados do cliente aplicados ao laudo ✓") + guardado);
+    } finally { if (!passou()) setAbrindoVistoria(""); }
+  };
+
+  const avisoLaudoAprovado = (nome) => (perfil === "gerencia"
+    ? `O laudo de ${nome} já foi aprovado e está fechado. Para corrigir, devolva-o em "Laudos realizados".`
+    : `O laudo de ${nome} já foi aprovado e está fechado. Se precisar corrigir, peça à Gerência que o devolva.`);
+
+  /* "Iniciar vistoria" (agenda do técnico) marca o cliente como em campo; abrir o cadastro por
+     outros caminhos só marca como atendido, sem mexer na etapa do fluxo. Devolve se a Gerência
+     assumiu a vistoria. */
+  const anotarNoCadastro = async (cli, { irParaItens, assumirVistoria, jaTemLaudo }) => {
     const patch = {};
     if (!cli.atendido) patch.atendido = true;
     if (irParaItens && cli.status === "Vistoria agendada") patch.status = "Em vistoria";
@@ -3778,25 +4071,66 @@ function AppInterno({ session, onLogout }) {
        entrava em "Minha agenda", o rascunho do servidor e o laudo anterior da revistoria
        continuavam presos ao técnico antigo, e o gerente ficava com a tela de vistoria
        preenchida sem caminho de volta ao cliente. Só a Gerência faz isso: o backend não
-       deixa o técnico trocar o responsável de um cadastro (PATCH /api/clientes/:id). */
-    if (assumirVistoria && perfil === "gerencia" && !ehServicoDocumentacao(cli)) {
+       deixa o técnico trocar o responsável de um cadastro (PATCH /api/clientes/:id).
+       Com laudo já feito o responsável não muda: foi o técnico quem vistoriou, e é pelo
+       cadastro que ele recebe — a Gerência corrigir o texto não tira a vistoria dele. */
+    if (assumirVistoria && perfil === "gerencia" && !ehServicoDocumentacao(cli) && !jaTemLaudo && !cli.temLaudo) {
       if (String(cli.vistoriadorId || "") !== String(session.usuario.id)) patch.vistoriadorId = session.usuario.id;
       if (irParaItens && ["Em análise", "Agendamento aprovado", "Vistoria agendada"].includes(cli.status)) patch.status = "Em vistoria";
     }
-    if (Object.keys(patch).length > 0) {
-      await updCliente(cli.id, patch);
-      /* A agenda vem do servidor filtrada por vistoriador_id: sem recarregar, a vistoria
-         recém-assumida só apareceria na volta seguinte do intervalo de 20s. */
-      if (patch.vistoriadorId) carregarAgendaVistoriador({ silencioso: true });
-    }
-    if (irParaItens) { setAbaTop("laudos"); setAba("itens"); }
-    /* Revistoria: o técnico precisa saber, na hora que abre, que existe um laudo anterior —
-       senão ele começa do zero sem conferir o que já tinha sido apontado. */
-    notify(cli.revistoriaDe
-      ? "Revistoria ✓ Use \"Usar o laudo anterior\" para partir dos itens já apontados"
-      : patch.vistoriadorId
-        ? "Vistoria assumida por você ✓ Dados do cliente aplicados ao laudo"
-        : "Dados do cliente aplicados ao laudo ✓");
+    if (Object.keys(patch).length === 0) return false;
+    const gravou = await updCliente(cli.id, patch);
+    /* A agenda vem do servidor filtrada por vistoriador_id: sem recarregar, a vistoria
+       recém-assumida só apareceria na volta seguinte do intervalo de 20s. */
+    if (gravou && patch.vistoriadorId) carregarAgendaVistoriador({ silencioso: true });
+    return gravou && !!patch.vistoriadorId;
+  };
+
+  /* Volta para a vistoria que estava aberta quando a página recarregou. No celular isso acontece
+     sozinho: abrir a câmera pode fazer o navegador descartar a aba. Vale só para esta aba
+     (sessionStorage), e só volta para a tela da vistoria quem estava nela. */
+  const lembrete = `fn_vistoria_aberta:${session.usuario.id}`;
+  const conferiuLembrete = useRef(false);
+  useEffect(() => {
+    if (conferiuLembrete.current || !clientes.length) return;
+    conferiuLembrete.current = true;
+    try {
+      const { clienteId, naVistoria } = JSON.parse(sessionStorage.getItem(lembrete) || "{}");
+      const cli = clientes.find((c) => c.id === clienteId);
+      if (cli && !naTela.current.clienteId && Regras.vistoriaVazia(naTela.current)) preencherComCliente(cli, { irParaItens: !!naVistoria, retomada: true });
+    } catch { /* sem sessionStorage: a vistoria continua na lista das começadas */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clientes]);
+  useEffect(() => {
+    try {
+      if (clienteAtualId) sessionStorage.setItem(lembrete, JSON.stringify({ clienteId: clienteAtualId, naVistoria: abaTop === "laudos" && aba !== "agenda" }));
+      else if (conferiuLembrete.current) sessionStorage.removeItem(lembrete);
+    } catch { /* idem */ }
+  }, [clienteAtualId, abaTop, aba, lembrete]);
+
+  /* Tira a vistoria da tela, já guardada. */
+  const fecharVistoria = async () => {
+    if (ocupado() || !(await guardarAntesDeSair())) return;
+    guardarNoServidor(); // leva a última versão; não precisa esperar
+    porNaTela({ dados: { ...DADOS_INICIAIS, rt: responsavelTecnico(null, true) } });
+    listarRascunhos();
+    setAba("agenda");
+  };
+
+  /* Largar o que foi preenchido e recomeçar (ou voltar ao laudo como foi enviado). O que havia vira
+     uma cópia em "Abrir": quem toca aqui por engano não perde a vistoria. */
+  const [confirmandoRecomeco, setConfirmandoRecomeco] = useState(false);
+  const recomecarVistoria = async () => {
+    setConfirmandoRecomeco(false);
+    if (ocupado()) return;
+    const { clienteId, dados: ficha, itens: lista } = naTela.current;
+    try { await copiarParaAbrir({ dados: ficha, itens: lista, clienteId, fotosEnviadas: copia.current.enviadas, laudoEm: copia.current.laudoEm }, "antes de recomeçar"); }
+    catch { notify("Não consegui guardar uma cópia do que está na tela, então não recomecei. Libere espaço no celular e tente de novo."); return; }
+    await guardandoNoServidor.current;
+    await Rascunho.excluirRascunho(Rascunho.chaveEmAndamento(clienteId)).catch(() => {});
+    apiFetch(`/api/vistoria/${clienteId}/rascunho`, { method: "DELETE", token }).catch(() => {});
+    copia.current.noAparelho = naTela.current; // já está na cópia: não regravar no caminho
+    preencherComCliente(clientes.find((c) => c.id === clienteId) || { id: clienteId, nome: ficha.contratante?.nome, atendido: true }, { semRascunho: true, retomada: true });
   };
 
   /* ---- Finalizar vistoria: vistoriador envia o laudo (dados + itens) para a gerência
@@ -3806,9 +4140,38 @@ function AppInterno({ session, onLogout }) {
   /* Editor pontual de "dados" — usado pelos campos do imóvel/vistoria que ficaram na
      tela da vistoria depois que a aba "Dados do laudo" saiu. */
   const setD = (grupo, campo, val) => setDados((d) => ({ ...d, [grupo]: { ...d[grupo], [campo]: val } }));
-  const setFotoCliente = (foto) => setDados((d) => ({ ...d, fotoCliente: foto }));
-  const enviarParaGerencia = async ({ ignorarPendentesVoz = false } = {}) => {
-    if (!clienteAtualId) { notify("Selecione um cliente cadastrado em \"Dados do laudo\" antes de enviar."); return; }
+  const setFotoCliente = (foto) => setDados((d) => ({ ...d, fotoCliente: foto, ...(foto ? {} : { autorizaDivulgacao: null }) }));
+
+  /* O que falta perguntar antes de enviar; null quando dá para mandar direto. */
+  const perguntaAntesDeEnviar = (prontos, erros) => {
+    const nome = dados.contratante.nome || "este cliente";
+    const semItem = "Nenhum problema foi registrado: o laudo vai dizer que o imóvel não tem não conformidades aparentes.";
+    /* Na Gerência este botão manda o laudo para o cliente, e não havia nada entre o toque e o e-mail. */
+    if (perfil === "gerencia") {
+      return {
+        titulo: "Finalizar e aprovar?", rotulo: "Finalizar e aprovar", cor: "#2E7D32",
+        mensagem: `${prontos.length ? `O laudo de ${nome}, com ${resumoDaVistoria({ dados, itens: prontos })}, fica pronto agora.` : semItem} `
+          + `O PDF vai para o e-mail do cliente${clienteEmEdicao?.email ? ` (${clienteEmEdicao.email})` : ""}. Para mudar alguma coisa depois, será preciso devolver o laudo.`,
+      };
+    }
+    if (!prontos.length) return { titulo: "Enviar sem nenhum item?", rotulo: "Enviar assim mesmo", cor: "#B26A00", mensagem: semItem };
+    if (erros.length) {
+      return { titulo: "Falta completar o laudo", rotulo: "Enviar assim mesmo", cor: "#B26A00",
+        mensagem: `${Regras.textoDosErros(erros)} A gerência não consegue aprovar assim. Quer enviar mesmo assim?` };
+    }
+    return null;
+  };
+
+  const [confirmacaoDeEnvio, setConfirmacaoDeEnvio] = useState(null);
+  const [andamento, setAndamento] = useState(null); // { texto, podeParar }
+  const enviarParaGerencia = async ({ ignorarPendentesVoz = false, confirmado = false } = {}) => {
+    if (ocupado()) return;
+    if (!clienteAtualId) {
+      notify(perfil === "gerencia"
+        ? "Escolha o cliente antes de enviar: use \"Puxar cliente\" ou abra a vistoria em \"Minha agenda\"."
+        : "Escolha o cliente antes de enviar: abra a vistoria em \"Minha agenda\".");
+      return;
+    }
     /* Na revistoria a foto com o cliente não é exigida: a visita é um retorno, muitas vezes
        com o imóvel já ocupado e sem ninguém para posar — cobrar a foto ali só travaria o
        laudo. A obrigatoriedade continua valendo na vistoria de entrega. */
@@ -3822,68 +4185,115 @@ function AppInterno({ session, onLogout }) {
       setAvisoVozAberto(true);
       return;
     }
+    /* Item aberto e não preenchido contava como problema do imóvel. Sai da tela também, para o
+       número dos itens ser o mesmo do laudo. */
+    const prontos = itens.filter((i) => !Regras.itemVazio(i));
+    if (prontos.length !== itens.length) setItens(prontos.length ? prontos : [novoItem()]);
+    const { erros } = validarIndicadoresLaudo(montarLaudoModelo(dados, prontos));
+    if (perfil === "gerencia" && erros.length) {
+      notify(`O laudo ainda não pode ser emitido. ${Regras.textoDosErros(erros)}`);
+      return;
+    }
+    const pergunta = confirmado ? null : perguntaAntesDeEnviar(prontos, erros);
+    if (pergunta) { setConfirmacaoDeEnvio(pergunta); return; }
+
+    const clienteId = clienteAtualId;
+    const este = { parado: false };
+    envio.current = este;
+    const parou = () => { if (este.parado) throw new Error("parado"); };
     setEnviandoParaGerencia(true);
+    setAndamento({ texto: "Preparando o envio…", podeParar: true });
     try {
-      const itensComprimidos = await Promise.all(itens.map(async (item) => ({
-        ...item,
-        fotos: await Promise.all(item.fotos.map((f) => redimensionar(f))),
-      })));
-      const dadosComprimidos = { ...dados, fotoCliente: dados.fotoCliente ? await redimensionar(dados.fotoCliente) : null };
-      const r = await apiFetch("/api/vistoria/finalizar", {
-        method: "POST", token,
-        body: { clienteId: clienteAtualId, dados: dadosComprimidos, itens: itensComprimidos },
+      await guardarNoAparelho(); // se o celular apagar no meio, nada se perde
+      /* Uma cópia atrasada chegaria ao servidor depois do laudo, e pareceria mais nova que ele. */
+      await guardandoNoServidor.current;
+      const mandando = Fotos.enviarComFotos({
+        dados, itens: prontos, enviadas: copia.current.enviadas, enviarFoto: enviarFotoDe(clienteId),
+        aoAvancar: ({ feitas, total }) => {
+          parou();
+          setAndamento({ texto: `Enviando foto ${Math.min(feitas + 1, total)} de ${total}…`, podeParar: true });
+        },
+        enviarLaudo: (laudo) => {
+          parou();
+          setAndamento({ texto: "Enviando o laudo…", podeParar: false });
+          return apiFetch("/api/vistoria/finalizar", { method: "POST", token, body: { clienteId, ...laudo } });
+        },
       });
-      /* Laudo da própria Gerência não espera aprovação: quem aprovaria é quem acabou de
-         fazer a vistoria, e o laudo ficava parado na fila esperando o próprio autor. Aqui
-         ele já segue o caminho completo — PDF, e-mail ao cliente e arquivo no Drive.
-         Se a aprovação falhar (cliente sem e-mail cadastrado, por exemplo), o laudo fica
-         salvo na fila de pendentes, que é o comportamento de sempre, e o aviso diz isso. */
+      /* "Parar" larga na hora, sem esperar a foto que está no meio do caminho: com sinal ruim
+         ela pode levar minutos. O laudo só segue se ninguém parou. */
+      const r = await Promise.race([mandando, new Promise((_, nao) => { este.parar = () => { este.parado = true; nao(new Error("parado")); }; })]);
+      /* O laudo chegou inteiro: o que está na tela é o que foi enviado, e a cópia do aparelho
+         perdeu a razão de existir (a do servidor ele mesmo apaga). */
+      copia.current.inicio = naTela.current;
+      await Rascunho.excluirRascunho(Rascunho.chaveEmAndamento(clienteId)).catch(() => {});
+      let aprovado = null;
       if (perfil === "gerencia" && r.docId) {
-        const aprovado = await aprovarLaudo(r.docId);
-        if (!aprovado) notify("Laudo salvo, mas a aprovação não passou — ele está em \"Laudos pendentes\".");
+        /* Laudo da própria Gerência não espera aprovação: quem aprovaria é quem acabou de
+           fazer a vistoria, e o laudo ficava parado na fila esperando o próprio autor. Aqui
+           ele já segue o caminho completo — PDF, e-mail ao cliente e arquivo no Drive.
+           Se a aprovação falhar (cliente sem e-mail cadastrado, por exemplo), o laudo fica
+           salvo na fila de pendentes, que é o comportamento de sempre, e o aviso diz isso. */
+        setAndamento({ texto: "Aprovando e gerando o PDF…", podeParar: false });
+        aprovado = await aprovarLaudo(r.docId, { versao: r.versao, seFalhar: "O laudo foi salvo e está em \"Laudos aguardando aprovação\"." });
       } else {
         notify("Laudo enviado para a gerência ✓");
       }
-      /* O laudo chegou inteiro: a cópia de socorro perdeu a razão de existir. */
-      apiFetch(`/api/vistoria/${clienteAtualId}/rascunho`, { method: "DELETE", token }).catch(() => {});
-      setRascunhoServidorEm(null);
-      /* A trava agora vem do servidor: recarregar a lista é o que a aplica na tela. */
-      await carregarMeusLaudos();
+      /* A trava vem do servidor: recarregar a lista é o que a aplica na tela. */
+      const lista = await carregarMeusLaudos({ silencioso: true });
+      if (aprovado) {
+        porNaTela({ dados: { ...DADOS_INICIAIS, rt: responsavelTecnico(null, true) } });
+        setAba("realizados");
+      } else {
+        const laudoEm = lista?.find((l) => l.cliente_id === clienteId)?.laudo_criado_em;
+        if (laudoEm) copia.current.laudoEm = laudoEm;
+        setGuardada({ origem: "enviado" });
+      }
       carregarDocs();
+      carregarAgendaVistoriador({ silencioso: true });
+      carregarLaudosPendentes();
+      listarRascunhos();
     } catch (e) {
-      notify(perfil === "gerencia"
-        ? `Não foi possível finalizar o laudo: ${e.message}`
-        : `Não foi possível enviar para a gerência: ${e.message}`);
+      /* 409: o laudo mudou de mãos enquanto isto estava na tela. A lista nova aplica a trava. */
+      if (e.status === 409) carregarMeusLaudos({ silencioso: true });
+      notify(este.parado
+        ? "Envio parado. As fotos que já foram não se perdem: toque em enviar de novo quando o sinal melhorar."
+        : `Não foi possível ${perfil === "gerencia" ? "finalizar o laudo" : "enviar para a gerência"}. ${e.message}${e.status ? "" : " A vistoria está guardada neste aparelho."}`);
+    } finally {
+      envio.current = null;
+      setEnviandoParaGerencia(false);
+      setAndamento(null);
     }
-    setEnviandoParaGerencia(false);
   };
   /* O técnico não destrava mais o próprio laudo — quem reabre a edição é a gerência, ao
      devolver para correção (POST /api/laudos/:docId/devolver). O modal virou explicação. */
   const fecharAvisoBloqueio = () => setConfirmandoDesbloqueio(false);
 
-  /* ---- Rascunhos de laudo em andamento: guardados neste navegador ----
+  /* ---- Rascunhos guardados neste aparelho (rascunho-local.js) ----
      Isto usava `window.storage`, que NÃO existe em navegador nenhum — era uma API do
      ambiente de protótipo onde o sistema nasceu. Como o código avisava "Rascunho salvo"
      antes de conferir se havia onde salvar, o técnico recebia confirmação de um salvamento
-     que nunca acontecia: fechou a aba, perdeu a vistoria inteira.
-     Agora usa localStorage, que é o armazenamento padrão do navegador, e a mensagem de
-     sucesso só aparece depois de gravar de fato. */
-  /* O rascunho agora mora no IndexedDB (ver rascunho-local.js): guarda as fotos junto,
-     que era o que se perdia quando o celular descartava a aba em segundo plano. */
+     que nunca acontecia: fechou a aba, perdeu a vistoria inteira. A mensagem de sucesso só
+     aparece depois de gravar de fato. */
   const listarRascunhos = async () => {
-    try { setRascunhos(await Rascunho.listarRascunhos()); }
+    /* O automático que ficou em branco não é rascunho de ninguém: só confundiria a lista. */
+    try { setRascunhos((await Rascunho.listarRascunhos()).filter((r) => !(r.automatico && r.vazia))); }
     catch { setRascunhos([]); }
   };
   useEffect(() => { listarRascunhos(); }, []);
 
-  const nomeDoRascunho = () =>
-    dados.contratante.nome?.trim() || dados.imovel.empreendimento?.trim() || "Sem nome";
+  /* Uma cópia à parte, que o salvamento automático não toca. */
+  const copiarParaAbrir = async (vistoria, motivo) => {
+    if (!vistoria || Regras.vistoriaVazia(vistoria)) return;
+    await Rascunho.salvarRascunho({
+      ...vistoria, chave: `copia-${Date.now()}`, usuarioId: session.usuario.id,
+      nome: `${nomeDaVistoria(vistoria.dados)}${motivo ? ` (${motivo})` : ""}`,
+    });
+  };
 
   const salvarRascunho = async () => {
+    if (Regras.vistoriaVazia(naTela.current)) { notify("Ainda não há o que salvar: nenhum item preenchido e nenhuma foto."); return; }
     try {
-      await Rascunho.salvarRascunho({
-        chave: `manual-${Date.now()}`, nome: nomeDoRascunho(), dados, itens,
-      });
+      await copiarParaAbrir({ dados, itens, clienteId: clienteAtualId, fotosEnviadas: copia.current.enviadas, laudoEm: copia.current.laudoEm });
       const espaco = await Rascunho.espacoDisponivel();
       const aviso = espaco && espaco.totalMB - espaco.usadoMB < 60
         ? " — atenção: o celular está com pouco espaço."
@@ -3897,101 +4307,107 @@ function AppInterno({ session, onLogout }) {
     }
   };
 
-  /* ---- A cópia que não mora no celular ----
-     O IndexedDB resolveu a aba descartada, mas não resolve celular perdido, quebrado ou
-     trocado no meio do dia — e resolve menos ainda o caso que de fato aconteceu: a vistoria
-     de 03/08 que nunca chegou ao servidor e não tinha cópia em lugar nenhum.
-     Sobe a cada 45 segundos de silêncio (e não a cada 4, como a cópia local: aqui vão as
-     fotos pela rede, muitas vezes de dentro de um apartamento sem sinal). Falhar é normal e
-     silencioso — a cópia local continua sendo a primeira linha. */
-  const rascunhoNoServidor = useRef({ enviando: false, ultimo: "" });
-  const [rascunhoServidorEm, setRascunhoServidorEm] = useState(null);
+  /* Salvamento automático no aparelho: um segundo e meio depois da última mudança, e no máximo 10
+     depois da primeira — quem digita sem parar também precisa ter o que recuperar. */
+  const mudouEm = useRef(0);
   useEffect(() => {
-    if (!clienteAtualId) return;
-    if (itens.length === 0 && !dados.contratante?.nome) return;
-    const t = setTimeout(async () => {
-      if (rascunhoNoServidor.current.enviando) return;
-      const assinatura = `${clienteAtualId}|${itens.length}|${JSON.stringify(dados).length}`;
-      rascunhoNoServidor.current.enviando = true;
-      try {
-        await apiFetch(`/api/vistoria/${clienteAtualId}/rascunho`, { method: "PUT", token, body: { dados, itens } });
-        rascunhoNoServidor.current.ultimo = assinatura;
-        setRascunhoServidorEm(new Date().toISOString());
-      } catch { /* sem rede, ou rota antiga: a cópia local já guardou */ }
-      rascunhoNoServidor.current.enviando = false;
-    }, 45000);
+    if (!temConteudoNovo() || mesmaVersao(copia.current.noAparelho, naTela.current)) { mudouEm.current = 0; return; }
+    if (!mudouEm.current) mudouEm.current = Date.now();
+    const espera = Math.max(0, Math.min(1500, mudouEm.current + 10000 - Date.now()));
+    const t = setTimeout(() => { mudouEm.current = 0; guardarNoAparelho(); }, espera);
     return () => clearTimeout(t);
-  }, [dados, itens, clienteAtualId]);
-
-  /* Ao abrir um cadastro com a tela ainda em branco, oferece o que estiver guardado no
-     servidor. Não sobrescreve nada sozinho: quem decide é o técnico. */
-  const [rascunhoDoServidor, setRascunhoDoServidor] = useState(null);
-  useEffect(() => {
-    setRascunhoDoServidor(null);
-    if (!clienteAtualId) return;
-    if (itens.length > 0) return;
-    let cancelado = false;
-    (async () => {
-      try {
-        const r = await apiFetch(`/api/vistoria/${clienteAtualId}/rascunho`, { token });
-        if (!cancelado && r.rascunho && (r.rascunho.itens || []).length > 0) setRascunhoDoServidor(r.rascunho);
-      } catch { /* rota antiga ou sem rascunho: segue sem oferecer nada */ }
-    })();
-    return () => { cancelado = true; };
-  }, [clienteAtualId]);
-
-  const recuperarDoServidor = () => {
-    if (!rascunhoDoServidor) return;
-    setDados(rascunhoDoServidor.dados);
-    setItens((rascunhoDoServidor.itens || []).map((i) => ({ ...i, id: idCounter++, fotos: i.fotos || [] })));
-    setRascunhoDoServidor(null);
-    notify("Rascunho recuperado do servidor ✓");
-  };
-
-  /* Salvamento automático: o técnico não precisa lembrar de apertar "Salvar". Grava
-     alguns segundos depois da última alteração, sempre na mesma chave, para não encher
-     o aparelho com uma cópia por toque. */
-  const salvandoAuto = useRef(false);
-  useEffect(() => {
-    if (itens.length === 0 && !dados.contratante?.nome) return;
-    const t = setTimeout(async () => {
-      if (salvandoAuto.current) return;
-      salvandoAuto.current = true;
-      try {
-        await Rascunho.salvarRascunho({
-          chave: Rascunho.CHAVE_EM_ANDAMENTO,
-          nome: `${nomeDoRascunho()} (automático)`, dados, itens,
-        });
-      } catch { /* sem espaço ou navegador restrito: o salvamento manual avisa */ }
-      salvandoAuto.current = false;
-    }, 4000);
-    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dados, itens]);
+  /* E na hora em que o sistema sai da frente: abrir a câmera, atender o telefone ou bloquear a tela
+     pode ser a última coisa que esta página faz. */
+  useEffect(() => {
+    const saindo = () => { if (document.visibilityState === "hidden") guardarNoAparelho(); };
+    const voltouOSinal = () => { guardarNoServidor(); };
+    document.addEventListener("visibilitychange", saindo);
+    window.addEventListener("pagehide", guardarNoAparelho);
+    window.addEventListener("online", voltouOSinal);
+    return () => {
+      document.removeEventListener("visibilitychange", saindo);
+      window.removeEventListener("pagehide", guardarNoAparelho);
+      window.removeEventListener("online", voltouOSinal);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  /* As fotos vão na frente, uma por vez, enquanto o técnico segue preenchendo: na hora de enviar o
+     laudo só falta o texto. */
+  useEffect(() => {
+    if (!clienteAtualId || laudoBloqueado) return;
+    const t = setTimeout(() => {
+      if (envio.current) return;
+      const agora = naTela.current;
+      Fotos.trocarFotosPorCodigos({ dados: agora.dados, itens: agora.itens, enviadas: copia.current.enviadas, enviarFoto: enviarFotoDe(agora.clienteId) })
+        .catch(() => { /* sem sinal: tenta de novo na próxima mudança, na cópia do servidor e no envio */ });
+    }, 3000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dados.fotoCliente, itens, clienteAtualId, laudoBloqueado]);
+  /* E a vistoria inteira, depois de 45 segundos sem mudança ou de 3 minutos sem parar. */
+  const semCopiaDesde = useRef(0);
+  useEffect(() => {
+    if (!clienteAtualId || laudoBloqueado || !temConteudoNovo() || mesmaVersao(copia.current.noServidor, naTela.current)) { semCopiaDesde.current = 0; return; }
+    if (!semCopiaDesde.current) semCopiaDesde.current = Date.now();
+    const espera = Math.max(0, Math.min(45000, semCopiaDesde.current + 180000 - Date.now()));
+    const t = setTimeout(() => { semCopiaDesde.current = 0; if (!envio.current) guardarNoServidor(); }, espera);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dados, itens, clienteAtualId, laudoBloqueado]);
 
-  const carregar = async (chave) => {
+  /* Laudo aprovado não precisa mais da cópia deste aparelho (fotos do imóvel e do cliente). */
+  useEffect(() => {
+    const aprovados = meusLaudos.filter((l) => l.cliente_id && Regras.laudoAprovado(l.laudo_status)).map((l) => l.cliente_id);
+    if (aprovados.length) Rascunho.descartarAprovados(aprovados).then((n) => { if (n) listarRascunhos(); }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meusLaudos]);
+
+  /* De quem é um rascunho da lista. O código do cadastro responde; rascunho antigo, sem código, só
+     se religa quando não há dúvida (ver cadastroDoRascunho). */
+  const clienteDoRascunho = (r) => (r.clienteId
+    ? clientesAtivos.find((c) => c.id === r.clienteId)
+    : Regras.cadastroDoRascunho(r.dados, clientesAtivos.filter((c) => !ehServicoDocumentacao(c)))) || null;
+
+  /* Abre um rascunho da lista. O automático de um cliente segue o caminho normal de abrir o cliente,
+     que compara com o servidor; os outros vão direto para a tela. */
+  const carregar = async (r) => {
+    if (ocupado()) return;
+    const cli = clienteDoRascunho(r);
+    setShowLoad(false);
+    if (r.clienteId && cli && r.chave === Rascunho.chaveEmAndamento(cli.id)) { preencherComCliente(cli, { irParaItens: true }); return; }
     try {
-      const r = await Rascunho.abrirRascunho(chave);
-      setDados(r.dados);
-      setItens((r.itens || []).map((i) => ({ ...i, id: idCounter++, fotos: i.fotos || [] })));
-      setShowLoad(false);
-      /* O rascunho traz dados/itens de volta, mas não o vínculo com o cadastro do cliente —
-         sem reconectar isso, "Enviar para gerência" ou barra pedindo pra selecionar um
-         cliente, ou (se já tivesse outro cliente aberto antes de abrir o rascunho) prendia
-         esse laudo recuperado no cadastro errado. Reconecta pelo CPF; sem CPF batendo,
-         zera o cliente selecionado em vez de manter o de antes — pra nunca enviar errado. */
-      const cpfDoRascunho = (r.dados?.contratante?.cpf || "").replace(/\D/g, "");
-      const cliCorrespondente = cpfDoRascunho
-        ? clientesAtivos.find((c) => (c.cpf || "").replace(/\D/g, "") === cpfDoRascunho)
-        : null;
-      setClienteAtualId(cliCorrespondente ? cliCorrespondente.id : null);
-      notify(cliCorrespondente
-        ? (r.comFotos ? "Rascunho carregado com as fotos ✓" : "Rascunho antigo carregado — refaça o envio das fotos")
-        : "Rascunho carregado, mas não achei o cadastro pelo CPF — selecione o cliente certo em \"Dados do laudo\" antes de enviar para a gerência.");
+      const guardado = await Rascunho.abrirRascunho(r.chave);
+      if (!(await guardarAntesDeSair())) return;
+      const clienteId = cli?.id || guardado.clienteId || null;
+      const laudo = (clienteId && meusLaudos.find((l) => l.cliente_id === clienteId)) || null;
+      if (Regras.laudoAprovado(laudo?.laudo_status)) { notify(avisoLaudoAprovado(nomeDaVistoria(guardado.dados))); return; }
+      /* O automático deste cliente vai dar lugar ao que está sendo aberto: fica uma cópia dele. */
+      const doCliente = clienteId ? await Rascunho.rascunhoDoCliente(clienteId) : null;
+      const mesmoRascunho = !!clienteId && r.chave === Rascunho.chaveEmAndamento(clienteId);
+      if (!mesmoRascunho) await copiarParaAbrir(doCliente, "antes de abrir outro");
+      const ficha = fichaCompleta(guardado.dados);
+      porNaTela({
+        clienteId, itens: guardado.itens, origem: mesmoRascunho ? "aparelho" : "tela", salvoEm: guardado.salvoEm,
+        enviadas: guardado.fotosEnviadas, laudoEm: laudo?.laudo_criado_em || guardado.laudoEm,
+        dados: cli ? Regras.comDadosDoCadastro(ficha, { ...cli, termino: somarHora(cli.horarioDesejado, 1) }, { laudoManda: !!laudo }) : ficha,
+      });
+      /* Automático antigo, ou preenchido sem cliente: agora mora na chave nova. */
+      if (r.automatico && !mesmoRascunho && (await guardarNoAparelho())) await Rascunho.excluirRascunho(r.chave).catch(() => {});
+      setAbaTop("laudos"); setAba("itens");
+      listarRascunhos();
+      notify(!guardado.comFotos ? "Rascunho antigo carregado, mas ele não guardava fotos — anexe de novo."
+        : clienteId ? "Rascunho carregado com as fotos ✓"
+        : "Rascunho carregado, mas não sei de qual cadastro ele é. Abra o cliente certo em \"Minha agenda\" e confirme que a vistoria é dele.");
     } catch { notify("Falha ao carregar o rascunho."); }
   };
 
+  const [rascunhoParaExcluir, setRascunhoParaExcluir] = useState(null);
   const excluirRascunho = async (chave) => {
-    try { await Rascunho.excluirRascunho(chave); listarRascunhos(); } catch {}
+    setRascunhoParaExcluir(null);
+    try { await Rascunho.excluirRascunho(chave); } catch { notify("Não foi possível excluir o rascunho."); }
+    listarRascunhos();
   };
 
   /* ---- helpers de estado ---- */
@@ -4024,47 +4440,64 @@ function AppInterno({ session, onLogout }) {
       ...(eraAutoPreenchido ? { titulo: b.label } : {}),
     });
   };
-  /* Selecionar várias fotos de uma vez precisa acrescentar TODAS.
-     Antes, cada foto que terminava de carregar montava a lista nova a partir da lista antiga
-     (a que existia quando o técnico clicou), porque `itens` vinha congelado da renderização.
-     Como as fotos carregam em paralelo, uma sobrescrevia a outra: escolher 3 salvava 1 — e o
-     técnico só descobria conferindo foto a foto, com o laudo já fechado.
-     Agora: lê todas primeiro, depois acrescenta de uma vez usando a forma funcional do
-     setItens, que sempre enxerga a lista atual. */
+  /* Lê as fotos escolhidas, uma por vez, já no tamanho do laudo (ver fotos-vistoria.js): abrir dez
+     de uma vez derruba a aba em celular simples. A que não abre é avisada — virava um quadro vazio,
+     e o técnico só descobria no PDF. */
+  const abrirFotos = async (arquivos, aoAbrir, { cabem = Infinity } = {}) => {
+    const falhas = [];
+    let abertas = 0;
+    fotosAbrindo.current += 1;
+    try {
+      for (const arquivo of arquivos) {
+        if (abertas >= cabem) break;
+        try { aoAbrir(await Fotos.reduzirFoto(arquivo)); abertas += 1; } catch (e) { falhas.push(e.message); }
+      }
+    } finally { fotosAbrindo.current -= 1; }
+    const sobraram = arquivos.length - abertas - falhas.length;
+    const avisos = [
+      falhas.length && (falhas.length === 1 ? falhas[0] : `${falhas.length} fotos não abriram. ${falhas[0]}`),
+      sobraram && `${sobraram === 1 ? "Uma foto ficou" : `${sobraram} fotos ficaram`} de fora: cada item aceita no máximo ${MAX_FOTOS_ITEM}.`,
+    ].filter(Boolean);
+    if (avisos.length) notify(avisos.join(" "));
+    return abertas;
+  };
+
+  /* Cada foto entra pela forma funcional do setItens, que sempre enxerga a lista atual. Montando a
+     lista a partir da que existia no clique, escolher 3 fotos salvava 1. */
   const MAX_FOTOS_ITEM = 4;
   const addFotos = async (id, fileList) => {
+    const escolhidas = Array.from(fileList || []); // o campo é limpo em seguida; a lista precisa ser nossa
     const item = itens.find((i) => i.id === id);
-    if (!item) return;
+    if (!item || !escolhidas.length) return;
     const espaco = MAX_FOTOS_ITEM - item.fotos.length;
     if (espaco <= 0) { notify(`Cada item aceita no máximo ${MAX_FOTOS_ITEM} fotos.`); return; }
-
-    const escolhidas = Array.from(fileList);
-    if (escolhidas.length > espaco) notify(`Cabem mais ${espaco} foto(s) neste item — as demais não foram anexadas.`);
-
-    const lidas = await Promise.all(
-      escolhidas.slice(0, espaco).map((f) => new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.onerror = () => { notify(`Não foi possível carregar a foto "${f.name}". Tente novamente.`); resolve(null); };
-        reader.readAsDataURL(f);
-      }))
-    );
-    const validas = lidas.filter(Boolean);
-    if (validas.length === 0) return;
-    setItens((lista) => lista.map((i) =>
-      i.id === id ? { ...i, fotos: [...i.fotos, ...validas].slice(0, MAX_FOTOS_ITEM) } : i
-    ));
+    await abrirFotos(escolhidas, (foto) => setItens((lista) => lista.map((i) =>
+      (i.id === id && i.fotos.length < MAX_FOTOS_ITEM ? { ...i, fotos: [...i.fotos, foto] } : i))), { cabem: espaco });
   };
-  const removerFoto = (id, idx) => {
-    const item = itens.find((i) => i.id === id);
-    updItem(id, { fotos: item.fotos.filter((_, k) => k !== idx) });
-  };
+  const removerFoto = (id, idx) => setItens((lista) => lista.map((i) =>
+    (i.id === id ? { ...i, fotos: i.fotos.filter((_, k) => k !== idx) } : i)));
 
   const contagem = { Baixa: 0, Média: 0, Alta: 0 };
-  itens.forEach((i) => { if (i.tipo) contagem[i.severidade]++; });
-  const totalItens = itens.filter((i) => i.tipo).length;
+  const itensPreenchidos = itens.filter((i) => !Regras.itemVazio(i));
+  itensPreenchidos.forEach((i) => { if (contagem[i.severidade] !== undefined) contagem[i.severidade] += 1; });
+  const totalItens = itensPreenchidos.length;
 
   const imprimir = () => window.print();
+
+  const vistoriaNaTela = abaTop === "laudos" && !!clienteAtualId && ["itens", "elaboracao", "laudo-anterior", "laudo"].includes(aba);
+  /* O mesmo botão no topo e no fim da lista de itens. O vistoriador envia para aprovação; a Gerência,
+     que também vistoria, não teria a quem enviar — para ela finaliza e aprova de uma vez. */
+  const botaoEnviarLaudo = fazVistoria({ role: perfil }) && (
+    <button className="btn-solid" style={{ background: AZUL_MARINHO }} onClick={() => enviarParaGerencia()} disabled={enviandoParaGerencia || laudoBloqueado} title={laudoBloqueado ? "Este laudo está com a gerência — peça a devolução para corrigir" : ""}>
+      {enviandoParaGerencia ? <Loader2 size={15} className="spin" /> : laudoBloqueado ? <Lock size={15} /> : <Send size={15} />}{" "}
+      {laudoBloqueado ? "Laudo enviado"
+        : perfil === "gerencia" ? "Finalizar e aprovar"
+        /* Já enviado e ainda editável: o botão diz que é reenvio, senão parece
+           que o primeiro envio não aconteceu. */
+        : laudoEnviadoAindaEditavel ? "Reenviar para gerência"
+        : "Enviar para gerência"}
+    </button>
+  );
 
   return (
     <div style={{ fontFamily: "'Inter', system-ui, sans-serif", color: "#1a2330", background: CINZA_CLARO, minHeight: "100vh", ...(perfil === "gerencia" && !telaEstreita ? { paddingLeft: LARGURA_MENU_LATERAL_GERENCIA } : {}) }}>
@@ -4129,7 +4562,9 @@ function AppInterno({ session, onLogout }) {
       )}
 
       {/* ---------------- Barra superior ---------------- */}
-      <header className="no-print" style={{ background: AZUL_MARINHO, color: "#fff", position: "sticky", top: 0, zIndex: 20 }}>
+      {/* topo-equipe (em estilos) acompanha a rolagem; no celular, em Laudos, só a faixa do cliente fica. */}
+      <div className={`no-print topo-equipe${abaTop === "laudos" ? " em-laudos" : ""}`}>
+      <header style={{ background: AZUL_MARINHO, color: "#fff" }}>
         <div style={{ maxWidth: 1080, margin: "0 auto", padding: "12px 18px", display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             {/* Abre a gaveta do menu lateral — só existe na tela estreita, onde o menu some
@@ -4181,19 +4616,7 @@ function AppInterno({ session, onLogout }) {
               {perfil === "gerencia" && (
                 <button className="btn-solid" onClick={() => { setAba("laudo"); setTimeout(imprimir, 300); }}><Printer size={15} /> Gerar PDF</button>
               )}
-              {/* O vistoriador envia para aprovação; a Gerência, que também vistoria, não
-                  teria a quem enviar — o mesmo botão finaliza e aprova de uma vez. */}
-              {fazVistoria({ role: perfil }) && (
-                <button className="btn-solid" style={{ background: AZUL_MARINHO }} onClick={enviarParaGerencia} disabled={enviandoParaGerencia || laudoBloqueado} title={laudoBloqueado ? "Este laudo está com a gerência — peça a devolução para corrigir" : ""}>
-                  {enviandoParaGerencia ? <Loader2 size={15} className="spin" /> : laudoBloqueado ? <Lock size={15} /> : <Send size={15} />}{" "}
-                  {laudoBloqueado ? "Laudo enviado"
-                    : perfil === "gerencia" ? "Finalizar e aprovar"
-                    /* Já enviado e ainda editável: o botão diz que é reenvio, senão parece
-                       que o primeiro envio não aconteceu. */
-                    : laudoEnviadoAindaEditavel ? "Reenviar para gerência"
-                    : "Enviar para gerência"}
-                </button>
-              )}
+              {botaoEnviarLaudo}
             </>
           )}
           {/* Este atalho grava um registro em branco, sem CPF — que não casa com cadastro nenhum e
@@ -4247,7 +4670,7 @@ function AppInterno({ session, onLogout }) {
 
         {/* Sub-navegação (somente dentro do módulo Laudos) */}
         {abaTop === "laudos" && (
-          <nav style={{ maxWidth: 1080, margin: "0 auto", padding: "0 18px", display: "flex", gap: 4, background: "rgba(0,0,0,.12)", overflowX: "auto" }}>
+          <nav style={{ maxWidth: 1080, margin: "0 auto", padding: "0 18px", display: "flex", gap: laudoAnterior ? 0 : 4, background: "rgba(0,0,0,.12)", overflowX: "auto" }}>
             {[...(fazVistoria({ role: perfil }) ? [["agenda", "Minha agenda", CalendarDays]] : []),
               ["itens", `Vistoria (${totalItens})`, Camera],
               /* Para quem fotografa tudo em campo e só monta o laudo depois: anexa as fotos
@@ -4260,7 +4683,8 @@ function AppInterno({ session, onLogout }) {
               ...(perfil === "vistoriador" || perfil === "gerencia" ? [["realizados", "Laudos realizados", ClipboardCheck]] : []),
               ...(perfil === "vistoriador" ? [["banco-patologias", "Banco de patologias", AlertTriangle]] : [])]
               .map(([k, label, Icon]) => (
-                <button key={k} onClick={() => setAba(k)} className="tab" style={{ borderBottomColor: aba === k ? AZUL_MEDIO : "transparent", color: aba === k ? "#fff" : "rgba(255,255,255,.6)", fontSize: 13, whiteSpace: "nowrap", flexShrink: 0 }}>
+                /* Na revistoria são sete abas: mais juntas, cabem no computador sem barra de rolagem. */
+                <button key={k} onClick={() => setAba(k)} className="tab" style={{ borderBottomColor: aba === k ? AZUL_MEDIO : "transparent", color: aba === k ? "#fff" : "rgba(255,255,255,.6)", fontSize: 13, whiteSpace: "nowrap", flexShrink: 0, ...(laudoAnterior ? { paddingLeft: 11, paddingRight: 11 } : {}) }}>
                   <Icon size={15} /> {label}
                 </button>
               ))}
@@ -4281,39 +4705,31 @@ function AppInterno({ session, onLogout }) {
           </nav>
         )}
       </header>
+      {vistoriaNaTela && (
+        <FaixaVistoria dados={dados} guardada={guardada} revistoria={ehRevistoria(clienteEmEdicao) ? clienteEmEdicao?.revistoriaSeq || 1 : 0}
+          onRecomecar={["aparelho", "servidor"].includes(guardada.origem) ? () => setConfirmandoRecomeco(true) : null}
+          onFechar={fecharVistoria} />
+      )}
+      </div>
 
       <main style={{ maxWidth: 1080, margin: "0 auto", padding: "22px 18px 80px" }}>
-        {abaTop === "laudos" && <NotificacoesClientes clientes={clientesAtivos} preencherComCliente={preencherComCliente} usuarioAtualId={session.usuario.id} style={{ marginBottom: 18 }} />}
+        {/* Com uma vistoria na tela as listas de outros clientes saem de cima dela (continuam em "Minha
+            agenda"): empurravam os itens para o fim da página, e um toque nelas trocava de cliente. */}
+        {abaTop === "laudos" && !vistoriaNaTela && <NotificacoesClientes clientes={clientesAtivos} preencherComCliente={preencherComCliente} usuarioAtualId={session.usuario.id} style={{ marginBottom: 18 }} />}
+        {/* Vistoria que ficou pela metade neste aparelho: sempre na agenda; nas abas de preencher, só
+            enquanto não há nada na tela. */}
+        {abaTop === "laudos" && (aba === "agenda" || ((aba === "itens" || aba === "elaboracao") && !clienteAtualId && Regras.vistoriaVazia({ dados, itens }))) && (
+          <VistoriasComecadas rascunhos={rascunhos} laudos={meusLaudos} clienteDoRascunho={clienteDoRascunho} usuarioId={session.usuario.id}
+            onContinuar={carregar} style={{ marginBottom: 18 }} />
+        )}
         {/* Fica nas duas telas de onde se começa uma vistoria (a agenda e a própria vistoria);
             no laudo final e nos laudos realizados só atrapalharia. */}
-        {abaTop === "laudos" && (aba === "itens" || aba === "agenda" || aba === "elaboracao") && fazVistoria({ role: perfil }) && (
+        {abaTop === "laudos" && !vistoriaNaTela && (aba === "itens" || aba === "agenda" || aba === "elaboracao") && fazVistoria({ role: perfil }) && (
           <CardPuxarCliente clientes={clientesAtivos} usuarios={usuarios} usuarioAtualId={session.usuario.id}
             ehGerencia={perfil === "gerencia"} preencherComCliente={preencherComCliente} style={{ marginBottom: 18 }} />
         )}
 
-        {/* A vistoria que existe no servidor e não existe nesta tela. Aparece só quando o
-            editor está vazio — recuperar nunca passa por cima de trabalho em andamento. */}
-        {abaTop === "laudos" && aba === "itens" && rascunhoDoServidor && (
-          <div style={{ background: "#FFF4E5", border: "1px solid #F0C48A", borderRadius: 10, padding: "12px 14px", marginBottom: 16 }}>
-            <div style={{ fontWeight: 700, color: "#B26A00", fontSize: 14, marginBottom: 4 }}>
-              Existe uma vistoria começada para este cliente
-            </div>
-            <div style={{ fontSize: 13, color: "#7a5320", marginBottom: 10 }}>
-              {(rascunhoDoServidor.itens || []).length} item(ns), guardados no servidor em{" "}
-              {fmtDataHora(rascunhoDoServidor.atualizadoEm)}. Recuperar traz tudo de volta, inclusive as fotos.
-            </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn-solid" style={{ width: "auto", padding: "7px 12px" }} onClick={recuperarDoServidor}>
-                <Undo2 size={14} /> Recuperar
-              </button>
-              <button className="btn-ghost" style={{ width: "auto", padding: "7px 12px" }} onClick={() => setRascunhoDoServidor(null)}>
-                Começar do zero
-              </button>
-            </div>
-          </div>
-        )}
-
-        {abaTop === "laudos" && aba === "itens" && laudoAnterior && !jaImportouLaudoAnterior && !rascunhoDoServidor && !laudoBloqueado
+        {abaTop === "laudos" && aba === "itens" && laudoAnterior && !jaImportouLaudoAnterior && !laudoBloqueado
           && (laudoAnterior.itens || []).length > 0 && (
           <div style={{ background: "#F1EAFB", border: "1px solid #D9C6F3", borderRadius: 10, padding: "12px 14px", marginBottom: 16 }}>
             <div style={{ fontWeight: 700, color: "#6E36BE", fontSize: 14, marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }}>
@@ -4332,24 +4748,33 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "laudos" && aba === "itens" && (
           <AbaItens itens={itens} setItens={setItens} updItem={updItem} escolherPatologia={escolherPatologia}
             addFotos={addFotos} removerFoto={removerFoto} contagem={contagem} dados={dados} setD={setD}
-            fotoCliente={dados.fotoCliente} setFotoCliente={setFotoCliente} notify={notify} setAba={setAba}
+            fotoCliente={dados.fotoCliente} setFotoCliente={setFotoCliente} abrirFotos={abrirFotos} notify={notify}
+            setAutorizaDivulgacao={(v) => setDados((d) => ({ ...d, autorizaDivulgacao: v }))}
             fotoClienteObrigatoria={!ehRevistoria(clienteEmEdicao)}
             bloqueado={laudoBloqueado} onPedirDesbloqueio={() => setConfirmandoDesbloqueio(true)}
             enviadoAindaEditavel={laudoEnviadoAindaEditavel}
             statusLaudo={laudoNoServidor?.laudoStatusLabel} devolvido={laudoDevolvido}
             motivoDevolucao={laudoNoServidor?.motivo_devolucao} patologiasBanco={patologiasBanco}
             minhaAssinatura={minhaAssinatura} salvarMinhaAssinatura={salvarMinhaAssinatura} removerMinhaAssinatura={removerMinhaAssinatura}
-            token={token} clienteId={clienteAtualId} voz={voz} />
+            token={token} clienteId={clienteAtualId} voz={voz} botaoEnviar={botaoEnviarLaudo} />
         )}
         {abaTop === "laudos" && aba === "elaboracao" && (
           <AbaElaboracaoLaudo itens={itens} setItens={setItens} updItem={updItem} escolherPatologia={escolherPatologia}
             patologiasBanco={patologiasBanco} cliente={clienteEmEdicao} dados={dados} notify={notify} setAba={setAba}
-            bloqueado={laudoBloqueado} />
+            abrirFotos={abrirFotos} bloqueado={laudoBloqueado} />
         )}
         {abaTop === "laudos" && aba === "laudo-anterior" && (
           <AbaLaudoAnterior laudo={laudoAnterior} carregando={laudoAnteriorCarregando} cliente={clienteEmEdicao} assinatura={assinatura} />
         )}
-        {abaTop === "laudos" && aba === "laudo" && <LaudoModelo laudo={montarLaudoModelo(dados, itens)} assinatura={assinatura} assinaturaVistoriador={minhaAssinatura} aprovado={perfil === "gerencia"} verificacao />}
+        {/* Prévia do que está na tela: sempre marcada como preliminar. O laudo oficial, com protocolo,
+            nasce na aprovação e fica em "Laudos realizados". */}
+        {abaTop === "laudos" && aba === "laudo" && (
+          <LaudoModelo assinatura={assinatura} assinaturaVistoriador={minhaAssinatura} aprovado={false} verificacao
+            laudo={montarLaudoModelo(dados, itens, {
+              revistoriaSeq: clienteEmEdicao?.revistoriaSeq,
+              laudoAnterior: laudoAnterior ? { data: laudoAnterior.dados?.vistoria?.data } : null,
+            })} />
+        )}
         {abaTop === "laudos" && aba === "realizados" && (
           <AbaLaudosRealizados laudos={meusLaudos} carregando={meusLaudosCarregando}
             recarregar={carregarMeusLaudos} assinatura={assinatura} ehGerencia={perfil === "gerencia"}
@@ -4380,7 +4805,7 @@ function AppInterno({ session, onLogout }) {
         {abaTop === "qualidade" && (
           <AbaQualidade sub={abaQualidade} setSub={setAbaQualidade} token={token} avaliacoes={avaliacoes} carregando={avaliacoesCarregando} docs={docs} docsCarregando={docsCarregando} aprovarAvaliacao={aprovarAvaliacao}
             solicitarExclusaoAvaliacao={solicitarExclusaoAvaliacao} manterAvaliacao={manterAvaliacao} excluirAvaliacao={excluirAvaliacao}
-            clientes={clientesAtivos} clientesCarregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} preencherComCliente={preencherComCliente}
+            clientes={clientesAtivos} todosClientes={clientes} clientesCarregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} preencherComCliente={preencherComCliente}
             agendarAgoraId={agendarAgoraId} setAgendarAgoraId={setAgendarAgoraId}
             precos={precos}
             podeAgir={perfil === "atendimento" || perfil === "gerencia"} ehGerencia={perfil === "gerencia"} />
@@ -4462,7 +4887,7 @@ function AppInterno({ session, onLogout }) {
               <button className="icon-btn" onClick={() => setShowLoad(false)}><X size={16} /></button>
             </div>
             {rascunhos.length === 0 && <p style={{ color: "#65758b", fontSize: 14 }}>Nenhum rascunho salvo ainda.</p>}
-            {rascunhos.map((r) => <RascunhoLinha key={r.chave} r={r} onLoad={carregar} onDel={excluirRascunho} />)}
+            {rascunhos.map((r) => <RascunhoLinha key={r.chave} r={r} onLoad={carregar} onDel={setRascunhoParaExcluir} />)}
             <p style={{ fontSize: 12, color: "#8593a8", marginTop: 12 }}>
               As fotos ficam salvas no rascunho, no próprio aparelho. O rascunho automático é
               gravado sozinho enquanto você trabalha, mesmo sem internet.
@@ -4488,12 +4913,104 @@ function AppInterno({ session, onLogout }) {
           + "Deste ponto em diante ele é responsabilidade dela — ou já virou documento emitido, com PDF arquivado e "
           + "e-mail enviado ao cliente. Se algo precisa ser corrigido agora, peça à gerência que devolva o laudo para "
           + "correção: a edição reabre e o motivo fica registrado no histórico."}
-        onConfirm={fecharAvisoBloqueio} onCancel={fecharAvisoBloqueio} />
+        onConfirm={fecharAvisoBloqueio} onCancel={fecharAvisoBloqueio} rotuloConfirmar="Entendi" corConfirmar={AZUL_MARINHO} semCancelar />
+      <ConfirmModal aberto={!!rascunhoParaExcluir} titulo="Excluir o rascunho?"
+        mensagem={rascunhoParaExcluir ? `"${rascunhoParaExcluir.nome || "Rascunho"}", com ${rascunhoParaExcluir.nItens} item(ns) e ${rascunhoParaExcluir.nFotos} foto(s), sai deste aparelho. Se a vistoria não foi enviada, esta pode ser a única cópia.` : ""}
+        onConfirm={() => excluirRascunho(rascunhoParaExcluir.chave)} onCancel={() => setRascunhoParaExcluir(null)} />
+      <ConfirmModal aberto={confirmandoRecomeco} titulo={laudoNoServidor ? "Voltar ao laudo como foi enviado?" : "Começar do zero?"}
+        mensagem={`${laudoNoServidor ? "As mudanças que você fez depois do envio saem da tela" : "O que está na tela sai do laudo"}. Fica uma cópia em "Abrir", com o nome "${nomeDaVistoria(dados)} (antes de recomeçar)".`}
+        onConfirm={recomecarVistoria} onCancel={() => setConfirmandoRecomeco(false)}
+        rotuloConfirmar={laudoNoServidor ? "Voltar ao enviado" : "Começar do zero"} corConfirmar="#B26A00" />
+      <ConfirmModal aberto={!!vistoriaSemDono} titulo={`O que está na tela é de ${vistoriaSemDono?.cli.nome || "este cliente"}?`}
+        mensagem={`Há uma vistoria preenchida sem cliente escolhido (${resumoDaVistoria({ dados, itens })}). Se for de outra pessoa, ela fica guardada em "Abrir" e a tela começa em branco.`}
+        onConfirm={() => { const { cli, opcoes } = vistoriaSemDono; setVistoriaSemDono(null); preencherComCliente(cli, { ...opcoes, usarATela: true }); }}
+        onCancel={() => { const { cli, opcoes } = vistoriaSemDono; setVistoriaSemDono(null); preencherComCliente(cli, { ...opcoes, usarATela: false }); }}
+        onFechar={() => setVistoriaSemDono(null)} rotuloConfirmar="Sim, é desta vistoria" rotuloCancelar="Não, começar em branco" corConfirmar={AZUL_MARINHO} />
+      <ConfirmModal aberto={!!confirmacaoDeEnvio} titulo={confirmacaoDeEnvio?.titulo} mensagem={confirmacaoDeEnvio?.mensagem}
+        rotuloConfirmar={confirmacaoDeEnvio?.rotulo} corConfirmar={confirmacaoDeEnvio?.cor}
+        onConfirm={() => { setConfirmacaoDeEnvio(null); enviarParaGerencia({ ignorarPendentesVoz: true, confirmado: true }); }}
+        onCancel={() => setConfirmacaoDeEnvio(null)} />
+      {/* Enquanto abre ou envia, a tela de trás não recebe toque: o que fosse digitado cairia na
+          vistoria errada ou ficaria fora do envio. Sempre com uma saída, porque sem sinal demora. */}
+      {abrindoVistoria && (
+        <TelaDeEspera texto={`Abrindo a vistoria de ${abrindoVistoria}…`} rotuloSair="Cancelar"
+          onSair={() => { abertura.current += 1; setAbrindoVistoria(""); }} />
+      )}
+      {andamento && (
+        <TelaDeEspera texto={andamento.texto} apoio="Deixe o sistema aberto até terminar." rotuloSair="Parar"
+          onSair={andamento.podeParar ? () => envio.current?.parar?.() : null} />
+      )}
     </div>
   );
 }
 
-function RascunhoLinha({ r, onLoad, onDel }) {
+/* "14:32" se foi hoje; com o dia se não foi. */
+function horaDaCopia(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return "";
+  const hora = d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? hora : `${d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} ${hora}`;
+}
+
+/* De quem é a vistoria aberta e onde ela está guardada. Não rola com a página: quem faz dois
+   apartamentos no mesmo andar precisa ver em qual está, em qualquer altura da tela. */
+function FaixaVistoria({ dados, guardada, revistoria = 0, onRecomecar, onFechar }) {
+  const imovel = [dados.imovel?.empreendimento, dados.imovel?.unidade].filter(Boolean).join(" · ");
+  const copias = [guardada.aparelho && `neste aparelho ${horaDaCopia(guardada.aparelho)}`, guardada.servidor && `no servidor ${horaDaCopia(guardada.servidor)}`].filter(Boolean);
+  const situacao = guardada.falhou ? "Este aparelho não está guardando a vistoria: libere espaço no celular"
+    : copias.length ? `Guardada ${copias.join(" e ")}`
+    : guardada.origem === "enviado" ? "Como foi enviada à gerência" : "";
+  const botao = { background: "transparent", border: "1px solid rgba(255,255,255,.35)", color: "#fff", borderRadius: 7, padding: "4px 9px", fontSize: 12, cursor: "pointer", fontFamily: "inherit", flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 5 };
+  return (
+    <div className="faixa-vistoria" style={{ background: guardada.falhou ? "#8f2020" : AZUL_MEDIO, color: "#fff" }}>
+      <div style={{ maxWidth: 1080, margin: "0 auto", padding: "6px 18px", display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+        <div style={{ flex: 1, minWidth: 0, lineHeight: 1.35 }}>
+          <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            <strong>{dados.contratante?.nome || "Cliente"}</strong>{imovel && ` · ${imovel}`}{revistoria > 0 && ` · ${rotuloRevistoria(revistoria)}`}
+          </div>
+          {situacao && <div role="status" style={{ fontSize: 11, opacity: .9 }}>{situacao}</div>}
+        </div>
+        {onRecomecar && <button style={botao} onClick={onRecomecar}><Undo2 size={12} /> Recomeçar</button>}
+        <button style={botao} onClick={onFechar} title="Guardar e sair desta vistoria"><X size={12} /> Fechar</button>
+      </div>
+    </div>
+  );
+}
+
+function TelaDeEspera({ texto, apoio, rotuloSair, onSair }) {
+  return (
+    <div className="no-print" style={{ ...overlay, zIndex: 55 }} role="status" aria-live="polite">
+      <div style={{ ...modal, maxWidth: 340, textAlign: "center" }}>
+        <Loader2 size={26} className="spin" color={AZUL_MEDIO} />
+        <div style={{ fontSize: 15, fontWeight: 600, margin: "10px 0 4px" }}>{texto}</div>
+        {apoio && <div style={{ fontSize: 12.5, color: "#65758b" }}>{apoio}</div>}
+        {onSair && <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO, margin: "14px auto 0" }} onClick={onSair}>{rotuloSair}</button>}
+      </div>
+    </div>
+  );
+}
+
+/* O que ficou pela metade neste aparelho. Antes a única pista era o botão "Abrir", com nomes sem o
+   imóvel, e o técnico refazia a vistoria achando que ela tinha sumido. Fica de fora o que já foi
+   enviado depois de guardado e o que é de outra pessoa que usa o mesmo celular. */
+function VistoriasComecadas({ rascunhos, laudos, clienteDoRascunho, usuarioId, onContinuar, style }) {
+  const abertas = rascunhos.filter((r) => {
+    if (!r.automatico || r.vazia || (r.usuarioId && r.usuarioId !== usuarioId)) return false;
+    const id = r.clienteId || clienteDoRascunho(r)?.id;
+    const laudo = id ? laudos.find((l) => l.cliente_id === id) : null;
+    return !Regras.laudoAprovado(laudo?.laudo_status) && !Regras.rascunhoSuperado(r, laudo);
+  });
+  if (!abertas.length) return null;
+  return (
+    <div style={style}>
+      <Card icon={History} titulo={abertas.length === 1 ? "Vistoria começada neste aparelho" : `Vistorias começadas neste aparelho (${abertas.length})`}>
+        {abertas.map((r) => <RascunhoLinha key={r.chave} r={r} onLoad={onContinuar} rotulo="Continuar" />)}
+      </Card>
+    </div>
+  );
+}
+
+function RascunhoLinha({ r, onLoad, onDel, rotulo = "Abrir" }) {
   const d = r.salvoEm ? new Date(r.salvoEm) : null;
   const quando = d && !Number.isNaN(d.getTime())
     ? d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
@@ -4505,13 +5022,15 @@ function RascunhoLinha({ r, onLoad, onDel }) {
       <span style={{ flex: 1, fontSize: 14, minWidth: 0, overflowWrap: "anywhere" }}>
         {r.nome || "Rascunho"}
         {quando && <span style={{ color: "#8593a8", fontSize: 12 }}> · {quando}</span>}
+        {/* O imóvel, porque o mesmo cliente pode ter dois. */}
         <span style={{ display: "block", fontSize: 11.5, color: "#8593a8" }}>
+          {[r.dados?.imovel?.empreendimento, r.dados?.imovel?.unidade, r.automatico && "guardado sozinho"].filter(Boolean).map((x) => `${x} · `)}
           {r.nItens} item(ns)
           {r.comFotos ? ` · ${r.nFotos} foto(s)` : " · sem fotos (rascunho antigo)"}
         </span>
       </span>
-      <button className="btn-mini" onClick={() => onLoad(r.chave)}>Abrir</button>
-      <button className="icon-btn" onClick={() => onDel(r.chave)}><Trash2 size={14} color="#c62828" /></button>
+      <button className="btn-mini" onClick={() => onLoad(r)}>{rotulo}</button>
+      {onDel && <button className="icon-btn" title="Excluir o rascunho" aria-label="Excluir o rascunho" onClick={() => onDel(r)}><Trash2 size={14} color="#c62828" /></button>}
     </div>
   );
 }
@@ -4564,7 +5083,7 @@ function NotificacoesClientes({ clientes, preencherComCliente, usuarioAtualId, s
      continua aparecendo — esse é de quem chegar primeiro. Para puxar de propósito o cliente
      de outro técnico existe o card "Puxar cliente para a vistoria". */
   const pendentes = clientes
-    .filter((c) => !c.atendido && !ehServicoDocumentacao(c)
+    .filter((c) => !c.atendido && !c.temLaudo && !ehServicoDocumentacao(c)
       && ["Vistoria agendada", "Em vistoria"].includes(c.status)
       && (!c.vistoriadorId || !usuarioAtualId || String(c.vistoriadorId) === String(usuarioAtualId)))
     .sort((a, b) => `${a.dataDesejada}${a.horarioDesejado}`.localeCompare(`${b.dataDesejada}${b.horarioDesejado}`));
@@ -5559,8 +6078,7 @@ function CardIndicadoresQualidade({ clientes = [], docs = [], avaliacoes = [], f
   const porEtapa = {};
   clientes.forEach((c) => { const et = etapaVistoriaCliente(c, docs); if (et) porEtapa[et] = (porEtapa[et] || 0) + 1; });
 
-  const porStatusProducao = {};
-  docs.forEach((d) => { porStatusProducao[d.statusProducao] = (porStatusProducao[d.statusProducao] || 0) + 1; });
+  const pedidosDeArt = pedidosDeArtPorSituacao(clientes);
 
   const totalAvaliacoes = avaliacoes.length;
   const media = totalAvaliacoes ? (avaliacoes.reduce((s, a) => s + a.nota, 0) / totalAvaliacoes) : 0;
@@ -5605,12 +6123,12 @@ function CardIndicadoresQualidade({ clientes = [], docs = [], avaliacoes = [], f
             registros em "docs", que esse perfil não recebe — apareciam sempre zerados. */}
         {mostrarArt && (
         <div>
-          <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 8 }}>ART/TRT Documentações por status</div>
+          <div style={{ fontSize: 13, fontWeight: 700, color: AZUL_MARINHO, marginBottom: 8 }}>Pedidos de ART/TRT de reforma</div>
           <div style={{ display: "grid", gap: 6 }}>
-            {STATUS_PRODUCAO_OPCOES.map((s) => (
+            {Object.entries(pedidosDeArt).map(([s, n]) => (
               <div key={s} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <Selo valor={s} />
-                <strong style={{ fontSize: 13 }}>{porStatusProducao[s] || 0}</strong>
+                <strong style={{ fontSize: 13 }}>{n}</strong>
               </div>
             ))}
           </div>
@@ -5633,7 +6151,7 @@ function CardIndicadoresQualidade({ clientes = [], docs = [], avaliacoes = [], f
   );
 }
 
-function AbaQualidade({ sub = "fila", setSub, token, clientes, clientesCarregando, updCliente, usuarios, notify, preencherComCliente, avaliacoes, carregando, docs, docsCarregando, aprovarAvaliacao, solicitarExclusaoAvaliacao, manterAvaliacao, excluirAvaliacao, agendarAgoraId, setAgendarAgoraId, podeAgir = false, ehGerencia = false, precos = [] }) {
+function AbaQualidade({ sub = "fila", setSub, token, clientes, todosClientes = clientes, clientesCarregando, updCliente, usuarios, notify, preencherComCliente, avaliacoes, carregando, docs, docsCarregando, aprovarAvaliacao, solicitarExclusaoAvaliacao, manterAvaliacao, excluirAvaliacao, agendarAgoraId, setAgendarAgoraId, podeAgir = false, ehGerencia = false, precos = [] }) {
   const [diaParaAbrir, setDiaParaAbrir] = useState(null); // data (ISO) que o calendário deve abrir já selecionada
   // Etapa escolhida nos indicadores — filtra a lista da sub-aba aberta. Fica aqui (e não em
   // cada sub-aba) pra que o filtro continue valendo ao trocar de sub-aba.
@@ -5649,7 +6167,7 @@ function AbaQualidade({ sub = "fila", setSub, token, clientes, clientesCarregand
       <CardIndicadoresQualidade clientes={clientes} docs={docs} avaliacoes={avaliacoes}
         filtroEtapa={filtroEtapa} aoTrocarEtapa={setFiltroEtapa} />
       {sub === "vistoria" && <AbaQualidadeVistoria clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente} usuarios={usuarios} notify={notify} podeAgir={podeAgir} abrirAutomaticoId={agendarAgoraId} aoAbrirAutomatico={() => setAgendarAgoraId(null)} aoConfirmar={aoConfirmarVistoria} filtroEtapa={filtroEtapa} />}
-      {sub === "cobranca" && <AbaQualidadeCobranca clientes={clientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente}
+      {sub === "cobranca" && <AbaQualidadeCobranca clientes={clientes} todosClientes={todosClientes} docs={docs} carregando={clientesCarregando} updCliente={updCliente}
         usuarios={usuarios} precos={precos} notify={notify} podeAgir={podeAgir} token={token} />}
       {sub === "acompanhamento" && <AbaQualidadeAcompanhamento clientes={clientes} clientesCarregando={clientesCarregando}
         docs={docs} avaliacoes={avaliacoes} filtroEtapa={filtroEtapa} />}
@@ -5704,105 +6222,312 @@ function indexarPrecos(precos = []) {
   return mapa;
 }
 
+/* ---------- Pagamentos de um cadastro (src/pagamentos.js no backend) ----------
+   Cada pagamento é uma linha, com a data, a forma e a conta dela. Antes o cadastro guardava um valor e
+   uma data só: o pagamento em duas partes ia inteiro para o último mês, corrigir o preço mudava o
+   dinheiro recebido e voltar para "Pendente" apagava a data. Quem registra, corrige ou desfaz passa por
+   aqui; o servidor devolve o cadastro como ficou e a lista de clientes troca na hora (aoMudar, ligado
+   pelo AppInterno), sem a tela precisar adivinhar o saldo. */
+const pagamentosEstado = { token: null, perfil: "", aoMudar: () => {} };
+const ligarPagamentos = (ligacao) => { Object.assign(pagamentosEstado, ligacao); };
+async function mexerNoPagamento(clienteId, rota, method, body) {
+  const r = await apiFetch(rota, { method, token: pagamentosEstado.token, body });
+  if (r.cliente) pagamentosEstado.aoMudar(clienteId, r.cliente);
+  return r;
+}
+const Pagamentos = {
+  registrar: (clienteId, corpo) => mexerNoPagamento(clienteId, `/api/clientes/${clienteId}/pagamentos`, "POST", corpo),
+  devolver: (clienteId, corpo) => mexerNoPagamento(clienteId, `/api/clientes/${clienteId}/devolucoes`, "POST", corpo),
+  corrigir: (clienteId, id, corpo) => mexerNoPagamento(clienteId, `/api/pagamentos/${id}`, "PATCH", corpo),
+  desfazer: (clienteId, id, motivo) => mexerNoPagamento(clienteId, `/api/pagamentos/${id}/desfazer`, "POST", { motivo }),
+  historico: async (clienteId) => (await apiFetch(`/api/clientes/${clienteId}/pagamentos`, { token: pagamentosEstado.token })).historico || [],
+};
+/* O que cada origem quer dizer para quem lê a lista. As digitadas pela equipe não precisam de rótulo. */
+const ORIGEM_PAGAMENTO = {
+  link: "pago pelo link", conciliacao: "Pix conferido no Mercado Pago",
+  devolucao: "devolvido ao cliente", estorno: "devolvido pelo Mercado Pago",
+};
+/* Só Pix e transferência caem numa conta que alguém precisa dizer qual é (a mesma regra do servidor). */
+const FORMAS_COM_CONTA = ["Pix", "Transferência"];
+
+/* Valor, data, forma e conta: os mesmos campos para lançar, registrar outro, corrigir e anotar uma
+   devolução. "dados" é { valor, pagoEm, forma, conta }. Dinheiro em espécie não cai em conta; "Mercado
+   Pago" quem grava é o link, e só aparece aqui em baixa antiga. */
+function CamposPagamento({ dados, mudar, rotuloValor = "", rotuloData = "Data do pagamento", devolucao = false }) {
+  const rec = useRecebimentos();
+  const pedeConta = dados.forma !== "Dinheiro" && dados.forma !== "Mercado Pago" && rec.contas.length > 0;
+  const formas = FORMAS_RECEBIMENTO.includes(dados.forma) ? FORMAS_RECEBIMENTO : [dados.forma, ...FORMAS_RECEBIMENTO];
+  return (
+    <>
+      {rotuloValor && (
+        <div style={{ ...cell(), width: 140 }}>
+          <label style={lab}>{rotuloValor}</label>
+          <CampoDinheiro style={inp} valor={dados.valor} aoMudar={(valor) => mudar({ valor })} aria-label={rotuloValor} />
+        </div>
+      )}
+      <div style={{ ...cell(), minWidth: 140 }}>
+        <label style={lab}>{rotuloData}</label>
+        <input style={inp} type="date" value={dados.pagoEm} max={hojeLocal()} onChange={(e) => mudar({ pagoEm: e.target.value })} aria-label={rotuloData} />
+      </div>
+      <div style={{ ...cell(), minWidth: 140 }}>
+        <label style={lab}>Forma</label>
+        <select style={inp} value={dados.forma} onChange={(e) => mudar({ forma: e.target.value })} aria-label="Forma do pagamento">
+          {formas.map((o) => <option key={o} value={o}>{o || "— escolha —"}</option>)}
+        </select>
+      </div>
+      {pedeConta && (
+        <div style={{ ...cell(), minWidth: 190 }}>
+          <label style={lab}>{devolucao ? "Saiu de qual conta" : "Caiu em qual conta"}</label>
+          <select style={{ ...inp, ...(!dados.conta && FORMAS_COM_CONTA.includes(dados.forma) ? { border: "1px solid #f0c987" } : {}) }}
+            value={dados.conta} onChange={(e) => mudar({ conta: e.target.value })} aria-label={devolucao ? "Conta de onde o dinheiro saiu" : "Conta em que o dinheiro caiu"}>
+            <option value="">— escolha —</option>
+            {rec.contas.filter((c) => c.ativa || c.id === dados.conta).map((c) => <option key={c.id} value={c.id}>{c.nome}{c.ativa ? "" : " (desativada)"}</option>)}
+          </select>
+        </div>
+      )}
+    </>
+  );
+}
+/* O que falta preencher, em palavras, ou "" quando está certo. "antes" é a linha que se está corrigindo:
+   baixa antiga sem data, forma ou conta não obriga ninguém a inventar o que não se sabe. */
+function faltaNoPagamento(dados, antes = null, devolucao = false) {
+  if (dados.valor == null) return "Informe o valor.";
+  if (!(dados.valor > 0)) return "Confira o valor.";
+  if (!dados.pagoEm && !(antes && !antes.pagoEm)) return `Informe a data em que o dinheiro ${devolucao ? "voltou para o cliente" : "entrou"}.`;
+  if (dados.pagoEm && !/^\d{4}-\d{2}-\d{2}$/.test(dados.pagoEm)) return "Confira a data.";
+  if (dados.pagoEm > hojeLocal()) return "A data não pode ser no futuro.";
+  if (!dados.forma && !(antes && !antes.forma)) return "Escolha a forma do pagamento.";
+  if (FORMAS_COM_CONTA.includes(dados.forma) && !dados.conta && recebimentosEstado.contas.length
+    && !(antes && !antes.conta)) return devolucao ? "Escolha de qual conta o dinheiro saiu." : "Escolha em qual conta o dinheiro caiu.";
+  return "";
+}
+const corpoDoPagamento = (dados) => ({
+  valor: dados.valor, pagoEm: dados.pagoEm || null, formaPagamento: dados.forma || null,
+  contaRecebimento: dados.forma === "Dinheiro" ? null : dados.conta || null,
+});
+/* O servidor recusa com codigo "confirmar" o que pode ser engano (pagamento igual a outro, mais do que
+   falta). A tela mostra a frase dele, e só manda de novo com o sim. Devolve a resposta, ou null. */
+async function mandarComConfirmacao(mandar, corpo, { perguntar, notify, titulo = "Confira antes de registrar", confirmar = "Sim, registrar" }) {
+  try { return await mandar(corpo); }
+  catch (e) {
+    if (e.corpo?.codigo !== "confirmar") { notify(e.message); return null; }
+    if (!(await perguntar({ titulo, mensagem: e.message, confirmar }))) return null;
+    try { return await mandar({ ...corpo, confirmado: true }); }
+    catch (e2) { notify(e2.message); return null; }
+  }
+}
+
+const PAGAMENTO_NOVO = () => ({ valor: null, pagoEm: hojeLocal(), forma: "Pix", conta: "" });
+
+/* A lista do que já entrou de um cliente, com o que falta, o que passou e o que dá para fazer. */
+function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, perguntar, cobrancas = [] }) {
+  const rec = useRecebimentos();
+  const linhas = cliente.pagamentos || [];
+  const [form, setForm] = useState(null); // { tipo: "outro" | "devolver" | id da linha, dados, antes }
+  const [gravando, setGravando] = useState(false);
+  const [historico, setHistorico] = useState(null);
+  const mudar = (parte) => setForm((f) => ({ ...f, dados: { ...f.dados, ...parte } }));
+  const devolver = cancelado ? saldo.recebido : saldo.aMais;
+  const ehDevolucao = (x) => x.tipo === "devolver" || x.antes?.valor < 0;
+  const veioDoMp = linhas.some((p) => p.valor > 0 && ["link", "conciliacao"].includes(p.origem));
+
+  const gravar = async () => {
+    const { tipo, dados, antes } = form;
+    const falta = faltaNoPagamento(dados, antes, ehDevolucao(form));
+    if (falta) { notify(falta); return; }
+    setGravando(true);
+    const mandar = tipo === "outro" ? (c) => Pagamentos.registrar(cliente.id, c)
+      : tipo === "devolver" ? (c) => Pagamentos.devolver(cliente.id, c)
+      : (c) => Pagamentos.corrigir(cliente.id, tipo, c);
+    const r = await mandarComConfirmacao(mandar, corpoDoPagamento(dados), { perguntar, notify });
+    setGravando(false);
+    if (!r) return;
+    setForm(null);
+    setHistorico(null);
+    notify(tipo === "outro" ? "Pagamento registrado ✓" : tipo === "devolver" ? "Devolução registrada ✓" : "Pagamento corrigido ✓");
+  };
+  const desfazer = async (p) => {
+    const motivo = await perguntar({
+      titulo: p.valor < 0 ? "Desfazer esta devolução?" : "Desfazer este pagamento?",
+      mensagem: `${fmtReal(Math.abs(p.valor))}${p.pagoEm ? ` de ${fmtData(diaLocalDe(p.pagoEm))}` : ""} deixa de contar. O registro continua no histórico, com o seu nome e o motivo.`,
+      confirmar: "Desfazer", cor: "#C62828", pedirMotivo: "Por que está desfazendo? (ex.: cliente errado, lançado duas vezes)",
+    });
+    if (!motivo) return;
+    try { await Pagamentos.desfazer(cliente.id, p.id, motivo); setHistorico(null); notify("Desfeito ✓"); }
+    catch (e) { notify(e.message); }
+  };
+  const verHistorico = async () => {
+    if (historico) { setHistorico(null); return; }
+    setHistorico("carregando");
+    try { setHistorico(await Pagamentos.historico(cliente.id)); }
+    catch (e) { setHistorico(null); notify(e.message); }
+  };
+
+  const formulario = (rotuloValor, rotuloData, rotuloBotao) => (
+    <div style={{ background: CINZA_CLARO, borderRadius: 8, padding: "10px 12px", display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+      <CamposPagamento dados={form.dados} mudar={mudar} rotuloValor={rotuloValor} rotuloData={rotuloData} devolucao={ehDevolucao(form)} />
+      <button className="btn-solid" style={{ width: "auto", padding: "9px 14px" }} onClick={gravar} disabled={gravando}>
+        {gravando ? <Loader2 size={14} className="spin" /> : <Save size={14} />} {rotuloBotao}
+      </button>
+      <button className="btn-mini" style={{ background: "#fff", color: "#4a5a70", border: `1px solid ${CINZA_BORDA}`, padding: "9px 12px" }} onClick={() => setForm(null)} disabled={gravando}>Cancelar</button>
+    </div>
+  );
+
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      {linhas.map((p) => {
+        const devolucao = p.valor < 0;
+        const link = p.cobrancaId ? cobrancas.find((b) => b.id === p.cobrancaId) : null;
+        const aMao = ["manual", "antigo", "devolucao"].includes(p.origem);
+        const podeDesfazer = aMao || (p.origem === "conciliacao" && pagamentosEstado.perfil === "gerencia");
+        if (form?.tipo === p.id) return <div key={p.id}>{formulario("Valor (R$)", devolucao ? "Data da devolução" : "Data do pagamento", "Salvar correção")}</div>;
+        return (
+          <div key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13, background: devolucao ? "#FDECEC" : "#F1F8F4", borderRadius: 8, padding: "7px 11px" }}>
+            <strong style={{ color: devolucao ? "#A12020" : "#1B7F4B", whiteSpace: "nowrap" }}>{fmtReal(p.valor)}</strong>
+            <span style={{ flex: 1, minWidth: 180, color: "#4a5a70" }}>
+              {[
+                p.pagoEm ? `em ${fmtData(diaLocalDe(p.pagoEm))}` : null,
+                p.origem === "link" && link?.formaPagamento ? FORMA_PAGAMENTO_MP[link.formaPagamento] || p.forma : p.forma,
+                p.conta && p.forma !== "Mercado Pago" ? rec.nomeDaConta(p.conta) : null,
+                ORIGEM_PAGAMENTO[p.origem],
+              ].filter(Boolean).join(" · ")}
+              {!p.pagoEm && <span style={{ color: "#B26A00", fontWeight: 700 }}>{p.forma ? " · " : ""}sem data{podeAgir ? " — corrija para informar o dia" : ""}</span>}
+            </span>
+            {podeAgir && (
+              <span style={{ display: "inline-flex", gap: 6 }}>
+                {aMao && (
+                  <button className="btn-mini" style={{ background: "#fff", color: AZUL_MARINHO, border: `1px solid ${CINZA_BORDA}` }}
+                    onClick={() => setForm({ tipo: p.id, antes: p, dados: { valor: Math.abs(p.valor), pagoEm: diaLocalDe(p.pagoEm), forma: p.forma || "", conta: p.conta || "" } })}>
+                    <Edit3 size={11} /> Corrigir
+                  </button>
+                )}
+                {podeDesfazer && (
+                  <button className="btn-mini" style={{ background: "#fff", color: "#C62828", border: "1px solid #f3b9b9" }} onClick={() => desfazer(p)}>
+                    <Undo2 size={11} /> Desfazer
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+        );
+      })}
+      {linhas.length === 0 && cliente.valorCobrado != null && (
+        <div style={{ fontSize: 13, color: "#1B7F4B" }}>{cliente.valorCobrado === 0 ? "Cortesia — nada a receber." : "Pago."}</div>
+      )}
+      {linhas.length === 0 && cliente.valorCobrado == null && (
+        <div style={{ fontSize: 13, color: "#1B7F4B" }}>
+          Pago{cliente.pagoEm ? ` em ${fmtData(diaLocalDe(cliente.pagoEm))}` : ""}, sem o valor registrado. {podeAgir ? "Preencha o valor cobrado para o Financeiro contar." : ""}
+        </div>
+      )}
+
+      {form?.tipo === "outro" && formulario("Quanto entrou (R$)", "Data do pagamento", "Registrar")}
+      {form?.tipo === "devolver" && formulario("Quanto devolveu (R$)", "Data da devolução", "Registrar devolução")}
+
+      {!form && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13 }}>
+          {!cancelado && saldo.falta > 0 && (
+            <>
+              <span style={{ color: "#B26A00", fontWeight: 700 }}>Falta {fmtReal(saldo.falta)}</span>
+              {podeAgir && (
+                <button className="btn-mini" onClick={() => setForm({ tipo: "outro", dados: { ...PAGAMENTO_NOVO(), valor: saldo.falta } })}>
+                  <Plus size={12} /> Registrar outro pagamento
+                </button>
+              )}
+            </>
+          )}
+          {devolver > 0 && (
+            <span style={{ display: "inline-flex", gap: 10, alignItems: "center", flexWrap: "wrap", background: "#FFF4E0", color: "#8a5300", borderRadius: 8, padding: "7px 11px" }}>
+              <span>
+                {cancelado
+                  ? <>Atendimento cancelado com <strong>{fmtReal(devolver)}</strong> recebidos. Se o dinheiro voltou para o cliente, registre aqui; se ficou combinado que não volta, não precisa fazer nada.</>
+                  : <>Pagou <strong>{fmtReal(devolver)}</strong> a mais — devolva ao cliente.</>}
+                {veioDoMp && " Devolvido pelo painel do Mercado Pago, o sistema anota sozinho."}
+              </span>
+              {podeAgir && (
+                <button className="btn-mini" onClick={() => setForm({ tipo: "devolver", dados: { ...PAGAMENTO_NOVO(), valor: devolver } })}>Já devolvi</button>
+              )}
+            </span>
+          )}
+          <button className="btn-mini" style={{ background: "#fff", color: AZUL_MEDIO, border: `1px solid ${CINZA_BORDA}` }} onClick={verHistorico}>
+            {historico === "carregando" ? <Loader2 size={11} className="spin" /> : <Clock size={11} />} {Array.isArray(historico) ? "Fechar histórico" : "Histórico"}
+          </button>
+        </div>
+      )}
+      {Array.isArray(historico) && (
+        <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: "#4a5a70", display: "grid", gap: 3 }}>
+          {historico.length === 0 && <li>Nada registrado ainda — o histórico começou em dezembro de 2026.</li>}
+          {historico.map((h, i) => (
+            <li key={i}>
+              {fmtDataHora(h.quando)} · <strong>{h.acao}</strong>
+              {h.antes && h.depois ? `: ${h.antes} → ${h.depois}` : h.antes || h.depois ? `: ${h.antes || h.depois}` : ""}
+              {h.motivo ? ` (${h.motivo})` : ""} · {h.quem || "sistema"}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /* "compacto": sem o cabeçalho do cliente, para morar dentro de um card que já o mostra (o da
    Documentação ART/TRT). */
-function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, podeAgir, onSalvar, cobranca = null, gerarLink, compacto = false }) {
+function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, podeAgir, onSalvar, cobrancas = [], gerarLink, cancelarLink, compacto = false }) {
+  const { notify } = onSalvar;
+  const [perguntar, pergunta] = usePergunta();
   const lancado = cliente.valorCobrado != null;
-  const textoSugerido = sugerido > 0 ? String(sugerido) : "";
-  const [valor, setValor] = useState(lancado ? String(cliente.valorCobrado) : textoSugerido);
-  /* A sugestão pode chegar depois da linha: a tabela de preços e os registros carregam em
-     paralelo com os cadastros. Enquanto ninguém mexeu no campo, ele acompanha a sugestão. */
-  const [mexeuNoValor, setMexeuNoValor] = useState(false);
-  useEffect(() => {
-    if (!lancado && !mexeuNoValor) setValor(textoSugerido);
-  }, [textoSugerido, lancado]);
-  const [pagamento, setPagamento] = useState(cliente.pagamento || "Pendente");
-  const [recebido, setRecebido] = useState(cliente.valorRecebido != null ? String(cliente.valorRecebido) : "");
-  /* Quando e como o dinheiro entrou. É o que faz o "Recebido" do Financeiro cair no mês certo e
-     bater com o extrato — antes a baixa manual guardava só "Pago", sem data nenhuma. */
-  /* Pagamento antigo, já quitado sem data: o campo nasce vazio. Preencher "hoje" aqui gravaria
-     uma data inventada no primeiro Salvar — e o dinheiro cairia no caixa do mês errado. */
-  const pagoEmInicial = diaLocalDe(cliente.pagoEm) || ((cliente.pagamento || "Pendente") !== "Pendente" ? "" : hojeLocal());
-  const [pagoEm, setPagoEm] = useState(pagoEmInicial);
-  const [forma, setForma] = useState(cliente.formaPagamento || "Pix");
-  /* Em que conta o dinheiro caiu. Pix e transferência pedem a conta: a PJ do Mercado Pago é
-     conferida sozinha pela conciliação; a conta secundária, pelo comprovante anexado aqui. */
-  const recebimentos = useRecebimentos();
-  const [conta, setConta] = useState(cliente.contaRecebimento || "");
-  const [anexando, setAnexando] = useState(false);
-  const [salvando, setSalvando] = useState(false);
-  /* O pagamento pelo link muda o cadastro por fora (webhook do Mercado Pago). Sem isto, a
-     linha continuava mostrando "Pendente" no seletor até alguém recarregar a página. */
-  useEffect(() => {
-    setPagamento(cliente.pagamento || "Pendente");
-    setRecebido(cliente.valorRecebido != null ? String(cliente.valorRecebido) : "");
-    setPagoEm(pagoEmInicial);
-    setForma(cliente.formaPagamento || "Pix");
-    setConta(cliente.contaRecebimento || "");
-  }, [cliente.pagamento, cliente.valorRecebido, cliente.pagoEm, cliente.formaPagamento, cliente.contaRecebimento]);
+  const situacao = cliente.pagamento || "Pendente";
+  const cancelado = STATUS_FORA_DO_FINANCEIRO.includes(cliente.status);
+  const saldo = saldoDoCliente(cliente);
+  /* Nada entrou ainda: valor e pagamento se lançam juntos, num clique. Depois do primeiro dinheiro, o
+     valor cobrado e a lista de pagamentos são coisas separadas — mudar o preço não muda o que entrou. */
+  const nadaEntrou = situacao === "Pendente" && !(cliente.pagamentos || []).length;
 
-  const entrouDinheiro = pagamento !== "Pendente";
-  /* Dinheiro em espécie não cai em conta; "Mercado Pago" é o link, que já grava a conta PJ. */
-  const pedeConta = entrouDinheiro && forma !== "Dinheiro" && forma !== "Mercado Pago" && recebimentos.contas.length > 0;
-  const contasDaLinha = recebimentos.contas.filter((c) => c.ativa || c.id === conta);
-  const mudou = String(valor) !== (lancado ? String(cliente.valorCobrado) : textoSugerido)
-    || pagamento !== (cliente.pagamento || "Pendente")
-    || String(recebido) !== (cliente.valorRecebido != null ? String(cliente.valorRecebido) : "")
-    || (entrouDinheiro && (pagoEm !== pagoEmInicial || forma !== (cliente.formaPagamento || "Pix")))
-    || (pedeConta && conta !== (cliente.contaRecebimento || ""));
-  /* Ainda não lançado, o botão fica aceso mesmo sem mexer em nada: confirmar a sugestão como ela
-     veio é justamente o trabalho. Antes ele só acendia depois de alguma alteração, e quem queria
-     lançar os R$ 250 sugeridos precisava apagar e redigitar o mesmo número. */
-  const podeSalvar = !lancado || mudou;
+  /* O campo nasce com o que o Financeiro já conta e acompanha o cadastro: a sugestão que chega depois
+     (preços e registros carregam em paralelo) e o valor que outra pessoa mudou. Antes a linha aberta
+     ficava com o número antigo, e salvar gravava esse por cima. Enquanto alguém digita, o que está no
+     campo fica, e a linha avisa se o cadastro mudou no meio. */
+  const valorDoCadastro = lancado ? cliente.valorCobrado : sugerido > 0 ? sugerido : null;
+  const [valor, setValor] = useState(valorDoCadastro);
+  const [mexeu, setMexeu] = useState(false);
+  const aoComecar = useRef(valorDoCadastro);
+  useEffect(() => { if (!mexeu) { setValor(valorDoCadastro); aoComecar.current = valorDoCadastro; } }, [valorDoCadastro, mexeu]);
+  const mudouPorFora = mexeu && lancado && aoComecar.current !== valorDoCadastro && valor !== valorDoCadastro;
+
+  const [pagamento, setPagamento] = useState("Pendente");
+  const [dados, setDados] = useState(PAGAMENTO_NOVO);
+  const [salvando, setSalvando] = useState(false);
+  /* O pagamento pelo link muda o cadastro por fora: o que estava sendo preenchido aqui perde o sentido. */
+  useEffect(() => { setPagamento("Pendente"); setDados(PAGAMENTO_NOVO()); }, [nadaEntrou]);
+
+  const valorMudou = mexeu && !Object.is(valor, valorDoCadastro);
+  /* Ainda não lançado, o botão fica aceso mesmo sem mexer em nada: confirmar a sugestão como ela veio é
+     justamente o trabalho. */
+  const podeSalvar = !lancado || valorMudou || (nadaEntrou && pagamento !== "Pendente");
 
   const salvar = async () => {
-    /* Campo em branco não é R$ 0: Number("") dá 0, e um "Pago" escolhido sem valor gravava o
-       serviço como cortesia. Cortesia de verdade se lança digitando 0. */
-    if (String(valor).trim() === "") { onSalvar.notify("Informe o valor cobrado. Se foi cortesia, lance 0."); return; }
-    const numero = Number(String(valor).replace(",", "."));
-    if (!Number.isFinite(numero) || numero < 0) { onSalvar.notify("Informe um valor válido."); return; }
-    /* "Pago" quita o que foi cobrado — guardar um recebido diferente do cobrado num pagamento
-       quitado só criaria dois números para a mesma coisa. Em "Pendente" nada entrou ainda. */
-    const recebidoNum = pagamento === "Pago" ? numero
-      : pagamento === "Parcial" ? Number(String(recebido).replace(",", ".")) || 0
-      : 0;
-    if (pagamento === "Parcial" && recebidoNum > numero) { onSalvar.notify("O valor recebido não pode passar do cobrado."); return; }
-    /* Data obrigatória ao dar baixa agora. Quem já estava pago sem data (baixa antiga) pode
-       salvar outra coisa sem inventar o dia — a data fica para a Conferência de pagamentos. */
-    const jaPagoSemData = !pagoEm && (cliente.pagamento || "Pendente") === pagamento && !cliente.pagoEm;
-    if (entrouDinheiro && !jaPagoSemData && !/^\d{4}-\d{2}-\d{2}$/.test(pagoEm)) { onSalvar.notify("Informe a data em que o pagamento entrou."); return; }
-    if (entrouDinheiro && pagoEm > hojeLocal()) { onSalvar.notify("A data do pagamento não pode ser no futuro."); return; }
-    /* Baixa nova por Pix ou transferência pede a conta: sem ela, o contador não sabe em que extrato
-       procurar. Baixa antiga sem conta continua salvando outras mudanças. */
-    const baixaNova = (cliente.pagamento || "Pendente") === "Pendente";
-    if (pedeConta && !conta && baixaNova && (forma === "Pix" || forma === "Transferência")) {
-      onSalvar.notify("Escolha em qual conta o dinheiro caiu.");
-      return;
+    /* Campo em branco não é R$ 0. Cortesia de verdade se lança digitando 0. */
+    if (valor == null) { notify("Informe o valor cobrado. Se foi cortesia, lance 0."); return; }
+    if (Number.isNaN(valor)) { notify("Confira o valor cobrado."); return; }
+    let ok;
+    /* Cortesia (0) não tem pagamento a registrar: o servidor já a dá como quitada. */
+    if (nadaEntrou && pagamento !== "Pendente" && valor > 0) {
+      const p = { ...dados, valor: pagamento === "Pago" ? valor : dados.valor };
+      const falta = pagamento === "Parcial" && p.valor == null ? "Informe quanto já entrou." : faltaNoPagamento(p);
+      if (falta) { notify(falta); return; }
+      setSalvando(true);
+      ok = await mandarComConfirmacao((c) => Pagamentos.registrar(cliente.id, c), { ...corpoDoPagamento(p), valorCobrado: valor }, { perguntar, notify });
+      if (ok) notify("Cobrança lançada ✓ — já entrou no Financeiro");
+    } else {
+      setSalvando(true);
+      ok = await onSalvar.salvar(cliente.id, { valorCobrado: valor });
     }
-    setSalvando(true);
-    /* "Mercado Pago" quem grava é o link; se a linha já veio assim, a forma não é reenviada. */
-    const formaParaGravar = forma === "Mercado Pago" ? undefined : forma;
-    await onSalvar.salvar(cliente.id, {
-      valorCobrado: numero, valorRecebido: recebidoNum, pagamento,
-      ...(entrouDinheiro
-        ? {
-          ...(pagoEm ? { pagoEm } : {}), ...(formaParaGravar ? { formaPagamento: formaParaGravar } : {}),
-          ...(pedeConta ? { contaRecebimento: conta || null } : forma === "Dinheiro" ? { contaRecebimento: null } : {}),
-        }
-        : { pagoEm: null, formaPagamento: null, contaRecebimento: null }),
-    });
-    /* Em "Pago" o recebido é gravado igual ao cobrado; sem espelhar aqui, o campo local
-       continuaria vazio e o botão Salvar ficaria aceso como se houvesse mudança pendente. */
-    setRecebido(String(recebidoNum));
-    setValor(String(numero));
-    /* "Pendente" faz o servidor limpar data e forma; o campo local acompanha. */
-    if (!entrouDinheiro) setPagoEm(hojeLocal());
     setSalvando(false);
+    if (ok) setMexeu(false);
   };
 
   /* Base antiga sem valor não é pendência de ninguém (já foi recebida): o selo diz o que ela é,
      em cinza, em vez do laranja de "Falta lançar" que marca o trabalho do dia. */
-  const seloFaltaLancar = !lancado && (ehHistorico(cliente) ? (
+  const seloFaltaLancar = !lancado && !cancelado && (ehHistorico(cliente) ? (
     <span style={{ background: CINZA_CLARO, color: "#65758b", borderRadius: 20, padding: "3px 10px", fontSize: 11.5, fontWeight: 700, whiteSpace: "nowrap" }}
       title="Cadastro da base antiga importada, sem valor lançado. Lance quando souber o valor.">
       Base antiga · sem valor
@@ -5815,13 +6540,15 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
   /* Data com ano fora de 2020–2100 é digitação pela metade (já apareceu 0001-01-01): mostrar
      "01/01/0001" parecia defeito do sistema. A mesma regra do servidor (dataDesejadaValida). */
   const dataValida = !cliente.dataDesejada || dataDesejadaValida(cliente.dataDesejada);
+  const linkAberto = cobrancas.find((b) => b.status === "aberta") || null;
 
   return (
     <div style={compacto ? { display: "grid", gap: 10 } : { border: `1px solid ${CINZA_BORDA}`, borderRadius: 10, padding: 12, display: "grid", gap: 10 }}>
+      {pergunta}
       {compacto ? (
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <strong style={{ fontSize: 13, color: AZUL_MARINHO }}>Cobrança</strong>
-          <Selo valor={cliente.pagamento || "Pendente"} />
+          <Selo valor={situacao} />
           {seloFaltaLancar}
         </div>
       ) : (
@@ -5830,7 +6557,8 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <strong style={{ fontSize: 14 }}>{cliente.nome}</strong>
             {ehRevistoria(cliente) && <SeloRevistoria seq={cliente.revistoriaSeq || 1} />}
-            <Selo valor={cliente.pagamento || "Pendente"} />
+            {cancelado && <Selo valor={cliente.status} />}
+            <Selo valor={situacao} />
           </div>
           <div style={{ fontSize: 12.5, color: "#65758b" }}>
             {cliente.empreendimento || "(sem empreendimento)"}{cliente.blocoTorre ? ` · ${cliente.blocoTorre}` : ""}
@@ -5848,83 +6576,57 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
       </div>
       )}
 
+      {!cancelado && (
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <div style={{ ...cell(), minWidth: 150 }}>
+        <div style={{ ...cell(), width: 150 }}>
           <label style={lab}>Valor cobrado (R$)</label>
-          <input style={inp} type="number" min="0" step="0.01" value={valor} disabled={!podeAgir}
-            onChange={(e) => { setMexeuNoValor(true); setValor(e.target.value); }} placeholder={textoSugerido || "0,00"} />
-          {/* De onde vem o número: é o mesmo que o Financeiro está contando enquanto ninguém lança. */}
-          {sugerido > 0 && (
-            <span style={{ fontSize: 11.5, color: "#8593a8" }}>
-              {origemSugestao === "registro" ? "Registro da vistoria" : "Tabela do empreendimento"}: {fmtReal(sugerido)}
-            </span>
-          )}
-          {!(sugerido > 0) && !lancado && (
-            <span style={{ fontSize: 11.5, color: "#B26A00" }}>Sem preço na tabela — digite o valor combinado</span>
-          )}
+          <CampoDinheiro style={inp} valor={valor} disabled={!podeAgir} aria-label="Valor cobrado"
+            aoMudar={(v) => { setMexeu(true); setValor(v); }} />
         </div>
-        <div style={{ ...cell(), minWidth: 130 }}>
-          <label style={lab}>Pagamento</label>
-          <select style={inp} value={pagamento} disabled={!podeAgir} onChange={(e) => setPagamento(e.target.value)}>
-            {PAGAMENTO_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
-          </select>
-        </div>
-        {pagamento === "Parcial" && (
-          <div style={{ ...cell(), minWidth: 150 }}>
-            <label style={lab}>Já recebido (R$)</label>
-            <input style={inp} type="number" min="0" step="0.01" value={recebido} disabled={!podeAgir}
-              onChange={(e) => setRecebido(e.target.value)} placeholder="0,00" />
-          </div>
-        )}
-        {entrouDinheiro && (
-          <div style={{ ...cell(), minWidth: 140 }}>
-            <label style={lab}>Data do pagamento</label>
-            <input style={inp} type="date" value={pagoEm} max={hojeLocal()} disabled={!podeAgir}
-              onChange={(e) => setPagoEm(e.target.value)} />
-          </div>
-        )}
-        {entrouDinheiro && (
-          <div style={{ ...cell(), minWidth: 140 }}>
-            <label style={lab}>Forma</label>
-            <select style={inp} value={forma} disabled={!podeAgir || forma === "Mercado Pago"} onChange={(e) => setForma(e.target.value)}>
-              {(forma === "Mercado Pago" ? ["Mercado Pago"] : FORMAS_RECEBIMENTO).map((o) => <option key={o} value={o}>{o}</option>)}
+        {nadaEntrou && (
+          <div style={{ ...cell(), minWidth: 170 }}>
+            <label style={lab}>Pagamento</label>
+            <select style={inp} value={pagamento} disabled={!podeAgir} onChange={(e) => setPagamento(e.target.value)} aria-label="Pagamento">
+              <option value="Pendente">Pendente — não pagou</option>
+              <option value="Pago">Pago — tudo</option>
+              <option value="Parcial">Parcial — uma parte</option>
             </select>
           </div>
         )}
-        {pedeConta && (
-          <div style={{ ...cell(), minWidth: 190 }}>
-            <label style={lab}>Caiu em qual conta</label>
-            <select style={{ ...inp, ...(!conta ? { border: "1px solid #f0c987" } : {}) }} value={conta} disabled={!podeAgir} onChange={(e) => setConta(e.target.value)}>
-              <option value="">— escolha —</option>
-              {contasDaLinha.map((c) => <option key={c.id} value={c.id}>{c.nome}{c.ativa ? "" : " (desativada)"}</option>)}
-            </select>
-          </div>
+        {nadaEntrou && pagamento !== "Pendente" && valor !== 0 && (
+          <CamposPagamento dados={dados} mudar={(parte) => setDados((d) => ({ ...d, ...parte }))} rotuloValor={pagamento === "Parcial" ? "Quanto já entrou (R$)" : ""} />
         )}
-        {podeAgir && (
+        {podeAgir && (nadaEntrou || !lancado || valorMudou) && (
           <button className="btn-solid" style={{ width: "auto", padding: "9px 14px" }}
             onClick={salvar} disabled={salvando || !podeSalvar}
             title={lancado ? undefined : "Lança o valor e a situação do pagamento — o Financeiro conta na hora"}>
-            {salvando ? <Loader2 size={14} className="spin" /> : <Save size={14} />} {lancado ? "Salvar" : "Lançar"}
+            {salvando ? <Loader2 size={14} className="spin" /> : <Save size={14} />} {!lancado ? "Lançar" : nadaEntrou ? "Salvar" : "Salvar o novo valor"}
           </button>
         )}
       </div>
-
-      {(cliente.pagamento === "Pago" || cliente.pagamento === "Parcial") && recebimentos.carregado
-        && cliente.formaPagamento !== "Mercado Pago" && cliente.formaPagamento !== "Dinheiro" && (
-        <BlocoComprovanteRecebimento cliente={cliente} podeAgir={podeAgir} notify={onSalvar.notify} />
       )}
-
-      {podeAgir && gerarLink && lancado && (
-        <BlocoLinkPagamento cliente={cliente} cobranca={cobranca} gerarLink={gerarLink} notify={onSalvar.notify} />
-      )}
-
-      {(cliente.pagamento === "Pago" || cliente.pagamento === "Parcial") && cliente.pagoEm && (
-        <div style={{ fontSize: 12, color: "#1B7F4B" }}>
-          {cliente.pagamento === "Pago" ? "Pago" : "Último pagamento"} em {fmtData(diaLocalDe(cliente.pagoEm))}
-          {cliente.formaPagamento ? ` · ${cliente.formaPagamento}` : ""}
-          {cliente.valorRecebido != null ? ` · ${fmtReal(cliente.valorRecebido)}` : ""}
+      {/* De onde vem o número: é o mesmo que o Financeiro está contando enquanto ninguém lança. */}
+      {!cancelado && (mudouPorFora || sugerido > 0 || !lancado) && (
+        <div style={{ fontSize: 11.5, color: "#8593a8", marginTop: -4 }}>
+          {mudouPorFora ? (
+            <span style={{ color: "#B26A00", fontWeight: 700 }}>
+              O valor no cadastro mudou para {fmtReal(valorDoCadastro)} enquanto você digitava.{" "}
+              <button className="btn-mini" onClick={() => setMexeu(false)}>Usar o do cadastro</button>
+            </span>
+          ) : sugerido > 0 ? `${origemSugestao === "registro" ? "Registro da vistoria" : "Tabela do empreendimento"}: ${fmtReal(sugerido)}`
+            : <span style={{ color: "#B26A00" }}>Sem preço na tabela — digite o valor combinado</span>}
         </div>
       )}
+
+      {!nadaEntrou && (
+        <ListaDePagamentos cliente={cliente} saldo={saldo} cancelado={cancelado} podeAgir={podeAgir} notify={notify} perguntar={perguntar} cobrancas={cobrancas} />
+      )}
+      {!nadaEntrou && <BlocoComprovanteRecebimento cliente={cliente} podeAgir={podeAgir} notify={notify} perguntar={perguntar} />}
+
+      {podeAgir && gerarLink && lancado && !cancelado && saldo.falta > 0 && (
+        <BlocoLinkPagamento cliente={cliente} saldo={saldo} cobranca={linkAberto} gerarLink={gerarLink} cancelarLink={cancelarLink} notify={notify} perguntar={perguntar} />
+      )}
+
       {cliente.cobrancaEm && (
         <div style={{ fontSize: 11.5, color: "#8593a8" }}>
           Último lançamento em {fmtDataHora(cliente.cobrancaEm)}
@@ -5937,25 +6639,42 @@ function LinhaCobranca({ cliente, sugerido, origemSugestao = null, tecnico, pode
 /* Comprovante do Pix de um cadastro já baixado. É a conferência das contas que o sistema não lê
    sozinho (a conta secundária): o arquivo vai para o Drive, na pasta do mês e da conta em que o
    dinheiro caiu, e a Conciliação aponta quem ficou sem. Na conta PJ do Mercado Pago ele é opcional
-   — a conciliação já confere pelo próprio Mercado Pago. */
-function BlocoComprovanteRecebimento({ cliente, podeAgir, notify }) {
+   — a conciliação já confere pelo próprio Mercado Pago. Dinheiro e link não têm comprovante a pedir. */
+function pagamentosPorComprovante(cliente, contas) {
+  const daConta = (p) => contas.find((c) => c.id === p.conta);
+  return (cliente.pagamentos || []).filter((p) => p.valor > 0 && daConta(p)?.conferencia === "comprovante");
+}
+function BlocoComprovanteRecebimento({ cliente, podeAgir, notify, perguntar }) {
   const rec = useRecebimentos();
   const [enviando, setEnviando] = useState(false);
   const lista = rec.comprovantesDe(cliente.id);
-  const conta = rec.contas.find((c) => c.id === cliente.contaRecebimento);
-  const precisa = conta?.conferencia === "comprovante";
+  const linhas = cliente.pagamentos || [];
+  const cabe = linhas.length ? linhas.some((p) => p.valor > 0 && !["Mercado Pago", "Dinheiro"].includes(p.forma))
+    : cliente.valorCobrado !== 0 && !["Mercado Pago", "Dinheiro"].includes(cliente.formaPagamento);
+  if (!rec.carregado || (!cabe && !lista.length)) return null;
+  const pedem = pagamentosPorComprovante(cliente, rec.contas);
+  const faltam = pedem.length - lista.length;
   const anexar = async (arquivos) => {
     setEnviando(true);
     for (const arquivo of arquivos) {
-      try { await rec.anexar(cliente.id, arquivo); notify("Comprovante anexado ✓"); }
-      catch (e) { notify(`Não foi possível anexar ${arquivo.name || "o comprovante"}: ${e.message}`); }
+      const r = await mandarComConfirmacao((opcoes) => rec.anexar(cliente.id, arquivo, opcoes), {}, {
+        perguntar, notify: (m) => notify(`Não foi possível anexar ${arquivo.name || "o comprovante"}: ${m}`),
+        titulo: "Este comprovante já foi usado", confirmar: "Anexar mesmo assim",
+      });
+      if (r) notify("Comprovante anexado ✓");
     }
     setEnviando(false);
   };
+  const remover = async (a) => {
+    if (!(await perguntar({ titulo: "Remover este comprovante?", mensagem: "Ele sai da lista deste cliente. Fica anotado no histórico quem removeu e quando.", confirmar: "Remover", cor: "#C62828" }))) return;
+    try { await rec.remover(a.id); notify("Comprovante removido"); } catch (e) { notify(e.message); }
+  };
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
-      <span style={{ color: lista.length ? "#1B7F4B" : precisa ? "#B26A00" : "#65758b", fontWeight: 600 }}>
-        {lista.length ? `Comprovante (${lista.length}):` : precisa ? `Sem comprovante — anexe o Pix para a conferência da conta "${conta.nome}".` : "Comprovante do Pix:"}
+      <span style={{ color: faltam > 0 ? "#B26A00" : lista.length ? "#1B7F4B" : "#65758b", fontWeight: 600 }}>
+        {faltam > 0 && !lista.length ? `Sem comprovante — anexe o Pix para a conferência da conta "${rec.nomeDaConta(pedem[0].conta)}".`
+          : faltam > 0 ? `Comprovante (${lista.length} de ${pedem.length} pagamentos):`
+          : lista.length ? `Comprovante (${lista.length}):` : "Comprovante do Pix:"}
       </span>
       {lista.map((a) => (
         <span key={a.id} style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
@@ -5963,8 +6682,7 @@ function BlocoComprovanteRecebimento({ cliente, podeAgir, notify }) {
             <Paperclip size={11} /> {String(a.nomeArquivo || "comprovante").slice(0, 28)}
           </button>
           {podeAgir && (
-            <button className="btn-mini" title="Remover comprovante" style={{ background: "#fff", color: "#C62828", border: "1px solid #f3b9b9" }}
-              onClick={() => { if (window.confirm("Remover este comprovante?")) rec.remover(a.id).catch((e) => notify(e.message)); }}>
+            <button className="btn-mini" title="Remover comprovante" aria-label="Remover comprovante" style={{ background: "#fff", color: "#C62828", border: "1px solid #f3b9b9" }} onClick={() => remover(a)}>
               <Trash2 size={11} />
             </button>
           )}
@@ -5981,37 +6699,34 @@ function BlocoComprovanteRecebimento({ cliente, podeAgir, notify }) {
   );
 }
 
-/* Link de pagamento (Pix ou cartão, pelo Mercado Pago) de um serviço já lançado.
-   Quando o cliente paga, o webhook marca o cadastro como "Pago" com a data e o valor que o
-   Mercado Pago informou — ninguém precisa voltar aqui para dar baixa. */
+/* Link de pagamento (Pix ou cartão, pelo Mercado Pago) do que ainda falta. Quando o cliente paga, o
+   aviso do Mercado Pago registra o pagamento com a data e o valor dele — ninguém precisa voltar aqui
+   para dar baixa. O que já entrou pelo link aparece na lista de pagamentos, e não mais num selo daqui:
+   o selo continuava verde depois de alguém voltar o cadastro para "Pendente". */
 const FORMA_PAGAMENTO_MP = { bank_transfer: "Pix", account_money: "saldo Mercado Pago", credit_card: "cartão de crédito", debit_card: "cartão de débito", ticket: "boleto" };
-function BlocoLinkPagamento({ cliente, cobranca, gerarLink, notify }) {
+function BlocoLinkPagamento({ cliente, saldo, cobranca, gerarLink, cancelarLink, notify, perguntar }) {
   const [gerando, setGerando] = useState(false);
-  if (cobranca?.status === "paga") {
-    return (
-      <div style={{ background: "#E6F4EC", color: "#1B7F4B", borderRadius: 8, padding: "8px 12px", fontSize: 13 }}>
-        ✓ Pago pelo link — {fmtReal(cobranca.valorPago ?? cobranca.valor)}
-        {cobranca.formaPagamento ? ` via ${FORMA_PAGAMENTO_MP[cobranca.formaPagamento] || cobranca.formaPagamento}` : ""}
-        {cobranca.pagoEm ? ` em ${fmtDataHora(cobranca.pagoEm)}` : ""}
-      </div>
-    );
-  }
-  if (cliente.pagamento === "Pago") return null;
   const gerar = async () => { setGerando(true); await gerarLink(cliente.id); setGerando(false); };
   const telefone = String(cliente.telefone || "").replace(/\D/g, "");
   const foneWhats = telefone.length >= 12 ? telefone : telefone.length >= 10 ? `55${telefone}` : "";
   const primeiroNome = String(cliente.nome || "").trim().split(/\s+/)[0] || "";
-  const mensagem = cobranca ? `Olá${primeiroNome ? `, ${primeiroNome}` : ""}! Aqui é da FN Edificações. Segue o link para pagamento da ${String(cobranca.descricao || "vistoria").split(" — ")[0].toLowerCase()} (${fmtReal(cobranca.valor)}), por Pix ou cartão:\n${cobranca.link}\n\nAssim que o pagamento cair, ele aparece como pago no seu portal. Obrigado!` : "";
+  const mensagem = cobranca ? `Olá${primeiroNome ? `, ${primeiroNome}` : ""}! Aqui é da FN Edificações. Segue o link para pagamento ${saldo.recebido > 0 ? "do restante " : ""}da ${String(cobranca.descricao || "vistoria").split(" — ")[0].toLowerCase()} (${fmtReal(cobranca.valor)}), por Pix ou cartão:\n${cobranca.link}\n\nAssim que o pagamento cair, ele aparece como pago no seu portal. Obrigado!` : "";
   const copiar = async () => {
     try { await navigator.clipboard.writeText(cobranca.link); notify("Link copiado ✓"); }
     catch { notify("Não foi possível copiar — selecione o link e copie à mão."); }
+  };
+  const cancelar = async () => {
+    if (!(await perguntar({ titulo: "Cancelar este link?", mensagem: `${cliente.nome} não consegue mais pagar por ele. Você pode gerar outro quando quiser.`, confirmar: "Cancelar o link", cor: "#C62828" }))) return;
+    setGerando(true);
+    await cancelarLink(cobranca.id);
+    setGerando(false);
   };
   return (
     <div style={{ background: "#F6F9FD", border: `1px dashed ${AZUL_MEDIO}`, borderRadius: 8, padding: "10px 12px", display: "grid", gap: 8 }}>
       {!cobranca ? (
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span style={{ fontSize: 12.5, color: "#4a5a70", flex: 1, minWidth: 200 }}>
-            Mande um link de pagamento (Pix ou cartão). Quando o cliente pagar, o serviço fica <strong>Pago</strong> sozinho, com a data certa.
+            Mande um link de pagamento de <strong>{fmtReal(saldo.falta)}</strong> (Pix ou cartão). Quando o cliente pagar, o serviço fica <strong>Pago</strong> sozinho, com a data certa.
           </span>
           <button className="btn-solid" onClick={gerar} disabled={gerando}>
             {gerando ? <Loader2 size={14} className="spin" /> : <DollarSign size={14} />} Gerar link de pagamento
@@ -6031,6 +6746,11 @@ function BlocoLinkPagamento({ cliente, cobranca, gerarLink, notify }) {
             )}
             <a className="btn-mini" style={{ textDecoration: "none", background: "#fff", color: AZUL_MEDIO, border: `1px solid ${AZUL_MEDIO}` }}
               target="_blank" rel="noreferrer" href={cobranca.link}>Abrir</a>
+            {cancelarLink && (
+              <button className="btn-mini" style={{ background: "#fff", color: "#C62828", border: "1px solid #f3b9b9" }} onClick={cancelar} disabled={gerando}>
+                {gerando ? <Loader2 size={12} className="spin" /> : <X size={12} />} Cancelar link
+              </button>
+            )}
           </div>
           <div style={{ fontSize: 11.5, color: "#8593a8" }}>O link também aparece no portal do cliente, no botão "Pagar agora".</div>
         </>
@@ -6039,24 +6759,34 @@ function BlocoLinkPagamento({ cliente, cobranca, gerarLink, notify }) {
   );
 }
 
-function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente, usuarios = [], precos = [], notify, podeAgir = false, token }) {
-  const [filtro, setFiltro] = useState("lancar"); // lancar | aberto | quitadas | todas | antecipar | antiga
-  /* Links de pagamento (Mercado Pago) já gerados — o mais recente de cada cadastro. Recarrega
-     junto com a lista de clientes (a cada 20s no AppInterno), que é quando um pagamento
-     confirmado pelo webhook aparece como "Pago". */
+function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = [], carregando, updCliente, usuarios = [], precos = [], notify, podeAgir = false, token }) {
+  const [filtro, setFiltro] = useState("lancar"); // lancar | aberto | quitadas | todas | antecipar | antiga | amais | cancelados
+  /* Links de pagamento (Mercado Pago) já gerados. Recarrega junto com a lista de clientes (a cada 20s
+     no AppInterno), que é quando um pagamento confirmado pelo webhook aparece como "Pago". */
   const [cobrancas, setCobrancas] = useState([]);
   const carregarCobrancas = async () => {
     if (!podeAgir || !token) return;
     try { const r = await apiFetch("/api/cobrancas", { token }); setCobrancas(r.cobrancas || []); } catch { /* sem link não é erro */ }
   };
   useEffect(() => { carregarCobrancas(); }, [clientes]);
-  const cobrancaDe = (id) => cobrancas.find((b) => b.clienteId === id) || null;
+  const cobrancasPorCliente = useMemo(() => {
+    const mapa = {};
+    cobrancas.forEach((b) => { (mapa[b.clienteId] = mapa[b.clienteId] || []).push(b); });
+    return mapa;
+  }, [cobrancas]);
   const gerarLink = async (clienteId) => {
     try {
       const r = await apiFetch("/api/cobrancas", { method: "POST", token, body: { clienteId } });
       setCobrancas((atual) => [r.cobranca, ...atual.filter((b) => b.id !== r.cobranca.id)]);
       return r.cobranca;
     } catch (e) { notify(`Não foi possível gerar o link: ${e.message}`); return null; }
+  };
+  const cancelarLink = async (id) => {
+    try {
+      await apiFetch(`/api/cobrancas/${id}/cancelar`, { method: "POST", token });
+      setCobrancas((atual) => atual.map((b) => (b.id === id ? { ...b, status: "cancelada" } : b)));
+      notify("Link cancelado ✓");
+    } catch (e) { notify(`Não foi possível cancelar o link: ${e.message}`); }
   };
   const [busca, setBusca] = useState("");
   const agora = new Date();
@@ -6067,7 +6797,7 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
      Receitas, dos Indicadores e da Conferência de pagamentos. Antes os totais desta tela saíam da
      ficha sem registro e sem tabela, e a sugestão de uma regra à parte — os números desta tela e os
      do Financeiro não tinham como bater. O Atendimento recebe de /api/docs só os registros de
-     documentação: nas vistorias a ficha dele usa a tabela, que é o que ele precisa para cobrar. */
+     documentação; o valor do registro da vistoria vem no próprio cadastro (valorRegistro). */
   const precoPorChave = useMemo(() => indexarPrecos(precos), [precos]);
   const fichas = useMemo(() => {
     const mapa = {};
@@ -6079,10 +6809,11 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
   }, [clientes, docs, precoPorChave]);
   const fichaDe = (c) => fichas[c.id]?.f || fichaFinanceira(c, docDoCliente(c, docs), precoPorChave);
   const sugestaoDe = (c) => fichas[c.id]?.sugestao || { valor: 0, origem: null };
+  const aReceber = useMemo(() => contasAReceber(clientes, docs, precoPorChave), [clientes, docs, precoPorChave]);
 
   /* Só o que já foi a campo: ART/TRT não passa por vistoria (o pagamento dela se lança no card da
      Documentação, com a mesma linha de cobrança) e cadastro cancelado não se cobra. */
-  const cobravel = (c) => ehTrabalhoDeVistoria(c) && c.status !== "Cancelado" && c.status !== "Cancelamento solicitado";
+  const cobravel = (c) => ehTrabalhoDeVistoria(c) && !STATUS_FORA_DO_FINANCEIRO.includes(c.status);
   const passouDaHora = (c) => { const quando = momentoDeCobrar(c); return !!quando && quando <= agora; };
   /* Pagamento antecipado: o cliente que paga antes da vistoria (no agendamento, pelo Pix) não
      pode esperar a visita para aparecer — assim que o Atendimento confirma, o Financeiro e os
@@ -6100,47 +6831,44 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
      Gerência completar quando quiser — a mesma separação da Conferência de pagamentos. */
   const semLancamento = naJanela.filter((c) => c.valorCobrado == null);
   const faltaLancar = semLancamento.filter((c) => !ehHistorico(c));
-  const baseAntiga = semLancamento.filter((c) => ehHistorico(c));
-  const emAberto = naJanela.filter((c) => c.valorCobrado != null && c.pagamento !== "Pago");
+  const baseAntiga = naJanela.filter((c) => ehHistorico(c) && (c.valorCobrado == null || c.pagamento !== "Pago"));
+  const emAberto = naJanela.filter((c) => c.valorCobrado != null && c.pagamento !== "Pago" && !ehHistorico(c));
   const quitadas = naJanela.filter((c) => c.valorCobrado != null && c.pagamento === "Pago");
+  /* Os dois casos em que a FN está com dinheiro que pode não ser dela. Entram os de ART/TRT também:
+     não há outra tela que os junte. */
+  const pagouAMais = clientes.filter((c) => !STATUS_FORA_DO_FINANCEIRO.includes(c.status) && saldoDoCliente(c).aMais > 0);
+  // "clientes" chega aqui sem os cancelados; estes saem da lista completa.
+  const canceladosPagos = todosClientes.filter((c) => STATUS_FORA_DO_FINANCEIRO.includes(c.status) && saldoDoCliente(c).recebido > 0);
 
-  const listaPorFiltro = filtro === "lancar" ? faltaLancar
-    : filtro === "aberto" ? emAberto
-    : filtro === "quitadas" ? quitadas
-    : filtro === "antecipar" ? antecipaveis
-    : filtro === "antiga" ? baseAntiga
-    : naJanela;
-
+  const listas = { lancar: faltaLancar, aberto: emAberto, quitadas, todas: naJanela, antecipar: antecipaveis, antiga: baseAntiga, amais: pagouAMais, cancelados: canceladosPagos };
   const termo = busca.trim().toLowerCase();
+  const doFiltro = listas[filtro] || naJanela;
   const lista = (termo
-    ? listaPorFiltro.filter((c) => `${c.nome} ${c.empreendimento} ${c.blocoTorre}`.toLowerCase().includes(termo))
-    : listaPorFiltro
+    ? doFiltro.filter((c) => `${c.nome} ${c.empreendimento} ${c.blocoTorre}`.toLowerCase().includes(termo))
+    : [...doFiltro]
   ).sort((a, b) => `${a.dataDesejada}${a.horarioDesejado}`.localeCompare(`${b.dataDesejada}${b.horarioDesejado}`));
+  const { visiveis, rodape } = useListaLonga(lista, 60, `${filtro}|${termo}`);
 
   const soma = (arr, f) => arr.reduce((s, c) => s + f(c), 0);
-  const centavos = (n) => Math.round(n * 100) / 100;
-  /* Os três números falam do mesmo conjunto — o que já foi lançado — e saem da ficha do
-     Financeiro (fichaFinanceira): cobrado = recebido + a receber, sempre. O que ainda falta lançar
-     aparece à parte, pelo valor sugerido, que é o mesmo que o Financeiro já está contando. */
+  /* Cobrado e recebido falam do que já foi lançado. "A receber" é o número único do sistema
+     (contasAReceber): serviço já feito e não quitado, o mesmo de Receitas, Indicadores e Conferência. O
+     que falta lançar aparece à parte, pelo valor sugerido. */
   const lancados = naJanela.filter((c) => c.valorCobrado != null);
   const totalCobrado = soma(lancados, (c) => fichaDe(c).valor);
   const totalRecebido = soma(lancados, (c) => fichaDe(c).recebido);
-  const totalAReceber = soma(emAberto, (c) => Math.max(0, centavos(fichaDe(c).valor - fichaDe(c).recebido)));
   const totalSugerido = soma(faltaLancar, (c) => sugestaoDe(c).valor);
+  const aindaNaoFeito = soma(emAberto.filter((c) => !fichaDe(c).faturado), (c) => fichaDe(c).valor);
 
   const salvar = async (id, patch) => {
     const ok = await updCliente(id, patch);
     if (ok) notify("Cobrança lançada ✓ — já entrou no Financeiro");
+    return ok;
   };
 
   const CHIPS = [
-    ["lancar", "Falta lançar", faltaLancar.length],
-    ["aberto", "Em aberto", emAberto.length],
-    ["quitadas", "Quitadas", quitadas.length],
-    ["todas", "Todas", naJanela.length],
-    ["antecipar", "Antes da vistoria", antecipaveis.length],
-    ...(baseAntiga.length || filtro === "antiga" ? [["antiga", "Base antiga", baseAntiga.length]] : []),
-  ];
+    ["lancar", "Falta lançar"], ["aberto", "Em aberto"], ["quitadas", "Quitadas"], ["todas", "Todas"], ["antecipar", "Antes da vistoria"],
+    ["antiga", "Base antiga"], ["amais", "Pagou a mais"], ["cancelados", "Cancelados com valor pago"],
+  ].filter(([chave]) => !["antiga", "amais", "cancelados"].includes(chave) || listas[chave].length || filtro === chave);
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
@@ -6149,27 +6877,34 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
           Cada vistoria entra aqui uma hora depois do horário agendado. O valor já vem preenchido com o
           que o Financeiro está contando para ela — o do registro da vistoria ou, sem ele, o da tabela de
           preços do empreendimento. Confira (pode alterar), diga como ficou o pagamento, com a data e a
-          forma, e clique em <strong>Lançar</strong>. Na hora o Financeiro e os Indicadores passam a usar o
-          valor lançado — não precisa esperar o laudo. Cliente que pagou antes da vistoria: use a aba
-          <strong> Antes da vistoria</strong>.
+          forma, e clique em <strong>Lançar</strong>. Pagou em partes? Registre cada parte com a data dela.
+          Na hora o Financeiro e os Indicadores passam a usar o valor lançado — não precisa esperar o laudo.
+          Cliente que pagou antes da vistoria: use a aba <strong>Antes da vistoria</strong>.
         </p>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 14 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 8 }}>
           <KpiCard label="Falta lançar" valor={faltaLancar.length} cor={faltaLancar.length ? "#B26A00" : "#2E7D32"} Icon={ClipboardList}
             percentual={totalSugerido > 0 ? `${fmtReal(totalSugerido)} sugeridos` : null} />
-          <KpiCard label="Em aberto" valor={emAberto.length} cor={emAberto.length ? "#C62828" : "#65758b"} Icon={AlertTriangle}
-            percentual={totalAReceber > 0 ? `${fmtReal(totalAReceber)} a receber` : null} />
+          <KpiCard label="A receber" valor={fmtReal(aReceber.total)} cor={aReceber.total ? "#C62828" : "#65758b"} Icon={AlertTriangle}
+            percentual={aReceber.lista.length ? `${aReceber.lista.length} serviço(s) feito(s)` : null} />
           <KpiCard label="Total cobrado" valor={fmtReal(totalCobrado)} Icon={DollarSign} />
           <KpiCard label="Já recebido" valor={fmtReal(totalRecebido)} cor="#2E7D32" Icon={Check} />
         </div>
+        <p style={{ fontSize: 12, color: "#8593a8", margin: "0 0 14px" }}>
+          "A receber" é o serviço já feito e não quitado, com ART/TRT junto — o mesmo número de Receitas, Indicadores e Conferência de pagamentos.
+          {aindaNaoFeito > 0 && ` Fora dele: ${fmtReal(aindaNaoFeito)} já lançados de vistorias que ainda não aconteceram.`}
+        </p>
 
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-          {CHIPS.map(([chave, rotulo, qtd]) => (
-            <button key={chave} onClick={() => setFiltro(chave)}
-              style={{ display: "flex", alignItems: "center", gap: 6, background: filtro === chave ? AZUL_MEDIO : "#fff", color: filtro === chave ? "#fff" : "#4a5a70", border: `1px solid ${filtro === chave ? AZUL_MEDIO : CINZA_BORDA}`, borderRadius: 20, padding: "5px 12px", fontSize: 12.5, cursor: "pointer" }}>
-              {rotulo} <strong>{qtd}</strong>
-            </button>
-          ))}
+          {CHIPS.map(([chave, rotulo]) => {
+            const alerta = ["amais", "cancelados"].includes(chave);
+            return (
+              <button key={chave} onClick={() => setFiltro(chave)}
+                style={{ display: "flex", alignItems: "center", gap: 6, background: filtro === chave ? AZUL_MEDIO : alerta ? "#FFF4E0" : "#fff", color: filtro === chave ? "#fff" : alerta ? "#8a5300" : "#4a5a70", border: `1px solid ${filtro === chave ? AZUL_MEDIO : alerta ? "#f0c987" : CINZA_BORDA}`, borderRadius: 20, padding: "5px 12px", fontSize: 12.5, cursor: "pointer" }}>
+                {rotulo} <strong>{listas[chave].length}</strong>
+              </button>
+            );
+          })}
         </div>
 
         <input style={{ ...inp, width: "100%", marginBottom: 14 }} placeholder="Buscar por cliente, empreendimento ou bloco…"
@@ -6177,9 +6912,20 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
 
         {filtro === "antiga" && (
           <p style={{ fontSize: 12.5, color: "#65758b", margin: "0 0 12px" }}>
-            Serviços da base antiga importada, já recebidos, que entraram sem valor. Não são fila do Atendimento:
-            lance quando souber o valor. Enquanto isso o Financeiro conta o valor do registro da vistoria, quando
-            existe (é o que vem preenchido), ou zero.
+            Serviços da base antiga importada, já recebidos, que entraram sem valor ou sem o pagamento anotado. Não são
+            fila do Atendimento e não contam em "A receber": complete quando souber. Enquanto isso o Financeiro conta o
+            valor do registro da vistoria, quando existe (é o que vem preenchido), ou zero.
+          </p>
+        )}
+        {filtro === "amais" && (
+          <p style={{ fontSize: 12.5, color: "#65758b", margin: "0 0 12px" }}>
+            Entrou mais dinheiro do que foi cobrado — quase sempre o link antigo e o novo pagos, ou um Pix além da baixa à mão.
+            Devolva a diferença e clique em <strong>Já devolvi</strong>. Se o valor cobrado é que estava errado, corrija o valor.
+          </p>
+        )}
+        {filtro === "cancelados" && (
+          <p style={{ fontSize: 12.5, color: "#65758b", margin: "0 0 12px" }}>
+            Atendimentos cancelados em que o cliente já tinha pago. O dinheiro entrou na conta e por isso aparece no "Recebido" do mês.
           </p>
         )}
 
@@ -6193,16 +6939,18 @@ function AbaQualidadeCobranca({ clientes = [], docs = [], carregando, updCliente
         )}
 
         <div style={{ display: "grid", gap: 10 }}>
-          {lista.map((c) => (
+          {visiveis.map((c) => (
             <LinhaCobranca key={c.id} cliente={c} sugerido={sugestaoDe(c).valor} origemSugestao={sugestaoDe(c).origem}
               tecnico={nomeTecnico(c.vistoriadorId)} podeAgir={podeAgir}
-              onSalvar={{ salvar, notify }} cobranca={cobrancaDe(c.id)} gerarLink={gerarLink} />
+              onSalvar={{ salvar, notify }} cobrancas={cobrancasPorCliente[c.id] || SEM_COBRANCAS} gerarLink={gerarLink} cancelarLink={cancelarLink} />
           ))}
         </div>
+        {rodape}
       </Card>
     </div>
   );
 }
+const SEM_COBRANCAS = [];
 
 /* ================= Acompanhamento do atendimento =================
    Saiu de dentro do Feedback e virou aba própria. Era a lista mais consultada do
@@ -8013,39 +8761,24 @@ function SeletorAmbientePatologias({ onFechar, onAdicionar, patologiasBanco = []
    campos (título, descrição, recomendação, severidade) continuam preenchidos automaticamente
    pelo catálogo e editáveis na aba Vistoria de sempre — este fluxo não duplica o ItemCard,
    só acelera a primeira passada. */
-function AbaElaboracaoLaudo({ itens, setItens, updItem, escolherPatologia, patologiasBanco = [], cliente, dados, notify, setAba, bloqueado }) {
+function AbaElaboracaoLaudo({ itens, setItens, updItem, escolherPatologia, patologiasBanco = [], cliente, dados, notify, setAba, abrirFotos, bloqueado }) {
   const fileRef = useRef();     // câmera (capture="environment")
   const galeriaRef = useRef();  // galeria do aparelho ou arquivos do computador
   const [carregando, setCarregando] = useState(false);
   const ambientes = useMemo(() => listarAmbientes(), []);
 
   const handleArquivos = async (fileList) => {
-    const arquivos = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
+    const arquivos = Array.from(fileList || []);
     if (!arquivos.length) return;
     setCarregando(true);
-    const lidas = await Promise.all(
-      arquivos.map((f) => new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(f);
-      }))
-    );
-    // Redimensiona já na entrada — um lote de fotos de celular em tamanho original pesa
-    // demais para ficar tudo em memória/rascunho antes do envio final.
-    const fotos = (await Promise.all(lidas.filter(Boolean).map((src) => redimensionar(src)))).filter(Boolean);
-    setCarregando(false);
-    if (!fotos.length) { notify("Não foi possível carregar as fotos. Tente novamente."); return; }
-
-    setItens((l) => {
-      // O item vazio que nasce junto com o formulário não deve virar uma linha em branco
-      // no laudo — mesma regra do "Conferir por ambiente".
-      const soVazio = l.length === 1 && !l[0].patologia && !l[0].local && !l[0].descricao && !l[0].fotos?.length;
-      const base = soVazio ? [] : l;
-      const novos = fotos.map((src) => ({ ...novoItem(), fotos: [src] }));
-      return [...base, ...novos];
+    /* Cada foto entra assim que abre, já como item: num lote de 40, o técnico vê andar, e se a aba
+       cair no meio as que já entraram estão guardadas. O item intocado do formulário cede o lugar. */
+    const abertas = await abrirFotos(arquivos, (foto) => {
+      const novo = { ...novoItem(), fotos: [foto] };
+      setItens((l) => [...l.filter((x) => !Regras.itemIntocado(x)), novo]);
     });
-    notify(`${fotos.length} foto(s) anexada(s) ✓ — agora é só dizer o ambiente e a patologia de cada uma`);
+    setCarregando(false);
+    if (abertas === arquivos.length) notify(`${abertas} foto(s) anexada(s) ✓ — agora é só dizer o ambiente e a patologia de cada uma`);
   };
 
   const pendentes = itens.filter((i) => i.fotos?.length && (!i.local || !i.patologia));
@@ -8247,27 +8980,20 @@ function AbaLaudoAnterior({ laudo, carregando, cliente, assinatura }) {
           </div>
         )}
       </Card>
-      <LaudoModelo laudo={montarLaudoModelo(laudo.dados || {}, laudo.itens || [])} assinatura={assinatura} aprovado />
+      <LaudoModelo laudo={montarLaudoModelo(laudo.dados || {}, laudo.itens || [], laudo.emissao || { revistoriaSeq: laudo.revistoriaSeq, data: String(laudo.aprovadoEm || "").slice(0, 10) })} assinatura={assinatura} aprovado />
     </div>
   );
 }
 
-function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, removerFoto, contagem, dados, setD, fotoCliente, setFotoCliente, fotoClienteObrigatoria = true, notify, setAba, bloqueado, onPedirDesbloqueio, enviadoAindaEditavel = false, statusLaudo, devolvido, motivoDevolucao, patologiasBanco = [], minhaAssinatura, salvarMinhaAssinatura, removerMinhaAssinatura, token, clienteId, voz = null }) {
+function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, removerFoto, contagem, dados, setD, fotoCliente, setFotoCliente, abrirFotos, setAutorizaDivulgacao, fotoClienteObrigatoria = true, notify, bloqueado, onPedirDesbloqueio, enviadoAindaEditavel = false, statusLaudo, devolvido, motivoDevolucao, patologiasBanco = [], minhaAssinatura, salvarMinhaAssinatura, removerMinhaAssinatura, token, clienteId, voz = null, botaoEnviar = null }) {
   const fotoClienteRef = useRef();        // câmera (capture="environment")
   const fotoClienteGaleriaRef = useRef(); // galeria do aparelho
   const [seletorAberto, setSeletorAberto] = useState(false);
   const [fotoAmpliada, setFotoAmpliada] = useState(null);
-  const handleFotoCliente = (file) => {
-    if (!file) return;
-    if (!file.type.startsWith("image/")) { notify("Envie uma imagem (PNG ou JPG)"); return; }
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      setFotoCliente(e.target.result);
-      notify("Foto registrada ✓ — indo para o laudo final");
-      if (setAba) setAba("laudo");
-    };
-    reader.onerror = () => notify("Não foi possível carregar a foto. Verifique sua conexão e tente novamente.");
-    reader.readAsDataURL(file);
+  /* Fica nesta tela depois da foto: ia sozinho para o laudo final, e a pergunta sobre a divulgação,
+     logo abaixo dela, passaria sem ninguém ver. */
+  const handleFotoCliente = async (file) => {
+    if (file && (await abrirFotos([file], setFotoCliente))) notify("Foto registrada ✓");
   };
 
   return (
@@ -8396,7 +9122,7 @@ function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, remov
         <Card icon={Camera} titulo={`Foto com o cliente ${fotoClienteObrigatoria ? "(obrigatória)" : "(opcional na revistoria)"}`}>
           <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
             {fotoClienteObrigatoria
-              ? "Tire uma foto sua com o cliente durante a vistoria, igual às fotos dos itens. Necessária pra enviar o laudo para a gerência — assim que tirar, você já vai direto pro laudo final."
+              ? "Tire uma foto sua com o cliente durante a vistoria, igual às fotos dos itens. Sem ela o laudo não é enviado."
               : "Se der para tirar, tire — ela entra no laudo do mesmo jeito. Na revistoria ela não trava o envio: é um retorno, e nem sempre tem alguém no imóvel para a foto."}
           </p>
           <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
@@ -8427,6 +9153,24 @@ function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, remov
             <input ref={fotoClienteGaleriaRef} type="file" accept="image/*" style={{ display: "none" }}
               onChange={(e) => { handleFotoCliente(e.target.files[0]); e.target.value = ""; }} />
           </div>
+          {/* A foto mostra o rosto do cliente. Sem o "sim" dele aqui, ela fica só no laudo. */}
+          {fotoCliente && (
+            <div style={{ marginTop: 12 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>O cliente autorizou a FN a publicar esta foto nas redes sociais?</div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 6 }}>
+                {[["Sim, autorizou", true], ["Não", false]].map(([rotulo, valor]) => {
+                  const marcado = dados.autorizaDivulgacao === valor;
+                  return (
+                    <button key={rotulo} type="button" className="btn-ghost" aria-pressed={marcado} onClick={() => setAutorizaDivulgacao(valor)}
+                      style={{ background: marcado ? AZUL_MARINHO : CINZA_CLARO, color: marcado ? "#fff" : AZUL_MARINHO }}>
+                      {marcado && <Check size={14} />} {rotulo}
+                    </button>
+                  );
+                })}
+                {typeof dados.autorizaDivulgacao !== "boolean" && <span style={{ fontSize: 12, color: "#8593a8" }}>Sem resposta, vale como não.</span>}
+              </div>
+            </div>
+          )}
         </Card>
       </div>
 
@@ -8447,8 +9191,7 @@ function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, remov
         <PainelPatologiaVoz voz={voz} patologiasBanco={patologiasBanco} ambientes={LOCAIS} notify={notify} redimensionar={redimensionar}
           onConfirmado={(novo) => setItens((l) => {
             if (novo?.vozItemId && l.some((x) => x.vozItemId === novo.vozItemId)) return l; // confirmação repetida
-            const soVazio = l.length === 1 && !l[0].patologia && !l[0].local && !l[0].descricao && !l[0].fotos?.length;
-            return [...(soVazio ? [] : l), { ...novoItem(), ...novo }];
+            return [...l.filter((x) => !Regras.itemIntocado(x)), { ...novoItem(), ...novo }];
           })} />
       )}
 
@@ -8474,6 +9217,8 @@ function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, remov
           <ClipboardList size={17} /> Conferir por ambiente
         </button>
       </div>
+      {/* No celular o topo rola junto com a página: quem termina o último item envia daqui mesmo. */}
+      {botaoEnviar && !bloqueado && <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 18 }}>{botaoEnviar}</div>}
       </div>
 
       {seletorAberto && (
@@ -8481,14 +9226,9 @@ function AbaItens({ itens, setItens, updItem, escolherPatologia, addFotos, remov
           patologiasBanco={patologiasBanco}
           onFechar={() => setSeletorAberto(false)}
           onAdicionar={(novos) => {
-            setItens((l) => {
-              /* O primeiro item nasce vazio junto com o formulário. Se o técnico não tocou
-                 nele, é ele que deve ser preenchido — senão sobra uma linha em branco no
-                 laudo, que o modelo cobra como não conformidade sem descrição. */
-              const soVazio = l.length === 1 && !l[0].patologia && !l[0].local && !l[0].descricao && !l[0].fotos?.length;
-              const base = soVazio ? [] : l;
-              return [...base, ...novos.map((n) => ({ ...novoItem(), ...n }))];
-            });
+            /* O primeiro item nasce vazio junto com o formulário: se ninguém tocou nele, cede o lugar. */
+            const comId = novos.map((n) => ({ ...novoItem(), ...n }));
+            setItens((l) => [...l.filter((x) => !Regras.itemIntocado(x)), ...comId]);
             setSeletorAberto(false);
             notify(`${novos.length} não conformidade(s) adicionada(s) ✓`);
           }}
@@ -8632,7 +9372,9 @@ function ItemCard({ item, num, onChange, onPatologia, onFotos, onRemoveFoto, onD
         </div>
         <div style={cell()}>
           <label style={lab}>Severidade</label>
-          <select style={{ ...inp, color: m.cor, fontWeight: 600 }} value={item.severidade} onChange={(e) => onChange({ severidade: e.target.value })}>
+          {/* Sem uma das três, a caixa mostrava "Baixa" sem o item ter gravidade nenhuma. */}
+          <select style={{ ...inp, color: m.cor, fontWeight: 600 }} value={item.severidade || ""} onChange={(e) => onChange({ severidade: e.target.value })}>
+            {!["Baixa", "Média", "Alta"].includes(item.severidade) && <option value={item.severidade || ""}>Escolha a severidade</option>}
             {["Baixa", "Média", "Alta"].map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
         </div>
@@ -8825,7 +9567,7 @@ function CamposQuantidadeItem({ item, alterar }) {
   const qtd = quantidadeDoItem(item);
   const corrigidas = corrigidasDoItem(item, qtd.quantidade);
   const corrInvalida = !Number.isFinite(corrigidas) || corrigidas > qtd.quantidade;
-  const paraNumero = (v) => (v === "" ? "" : (/^d+$/.test(v) ? Number(v) : v));
+  const paraNumero = (v) => (v === "" ? "" : (/^\d+$/.test(v) ? Number(v) : v));
   const erro = { ...inp, borderColor: "#C62828", background: "#FFF6F6" };
   return (
     <>
@@ -8893,6 +9635,7 @@ const STATUS_COR = {
   Elaborada: { cor: "#2E7D32", bg: "#E6F4EA" }, Entregue: { cor: "#2E7D32", bg: "#E6F4EA" },
   "Em processo": { cor: "#B26A00", bg: "#FFF4E0" }, "Não solicitada": { cor: "#65758b", bg: "#EEF1F5" },
   // status de produção do bloco "ART Documentações"
+  "Elaborando": { cor: "#B26A00", bg: "#FFF4E0" }, "Documentação pronta": { cor: "#2E7D32", bg: "#E6F4EA" },
   "Recebido": { cor: "#2C75B5", bg: "#EAF2FB" }, "Em produção": { cor: "#B26A00", bg: "#FFF4E0" }, "Realizado": { cor: "#2E7D32", bg: "#E6F4EA" },
   // status do cliente (status_cliente) — os 3 únicos que o cliente vê
   "Agendado": { cor: "#2C75B5", bg: "#EAF2FB" },
@@ -8923,24 +9666,85 @@ function SeloRevistoria({ seq = 1 }) {
   );
 }
 
-/* ================= Confirmação de exclusão (reutilizável) ================= */
-function ConfirmModal({ aberto, titulo = "Confirmar exclusão", mensagem = "Tem certeza que deseja excluir? Essa ação não pode ser desfeita.", onConfirm, onCancel, rotuloConfirmar = "Excluir", corConfirmar = "#c62828" }) {
+/* ================= Confirmação (reutilizável; o padrão é a de exclusão) =================
+   onFechar: o que fazer ao tocar fora, quando o segundo botão é uma escolha e não um "cancelar". */
+function ConfirmModal({ aberto, titulo = "Confirmar exclusão", mensagem = "Tem certeza que deseja excluir? Essa ação não pode ser desfeita.", onConfirm, onCancel, onFechar = onCancel, rotuloConfirmar = "Excluir", rotuloCancelar = "Cancelar", corConfirmar = "#c62828", semCancelar = false }) {
   if (!aberto) return null;
   return (
-    <div className="no-print" style={overlay} onClick={onCancel}>
+    <div className="no-print" style={overlay} onClick={onFechar}>
       <div style={{ ...modal, maxWidth: 380 }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
-          <AlertTriangle size={20} color="#c62828" />
+          <AlertTriangle size={20} color={corConfirmar} style={{ flexShrink: 0 }} />
           <strong>{titulo}</strong>
         </div>
         <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 18px" }}>{mensagem}</p>
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={onCancel}>Cancelar</button>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+          {!semCancelar && <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={onCancel}>{rotuloCancelar}</button>}
           <button className="btn-solid" style={{ background: corConfirmar }} onClick={onConfirm}>{rotuloConfirmar}</button>
         </div>
       </div>
     </div>
   );
+}
+
+/* Uma pergunta que a tela faz e espera a resposta:
+     const [perguntar, pergunta] = usePergunta();
+     if (!(await perguntar({ titulo, mensagem, confirmar: "Sim, é outro" }))) return;
+   com {pergunta} em algum ponto do que a tela desenha. Com pedirMotivo ou pedirValor (o rótulo do
+   campo), a resposta é o texto ou o valor digitado, ou null para quem desistiu. */
+function usePergunta() {
+  const [aberta, setAberta] = useState(null);
+  const [motivo, setMotivo] = useState("");
+  const [valor, setValor] = useState(null);
+  const perguntar = (dados) => new Promise((resolver) => { setMotivo(""); setValor(dados.valorInicial ?? null); setAberta({ ...dados, resolver }); });
+  const responder = (r) => { const { resolver } = aberta; setAberta(null); resolver(r); };
+  const pede = aberta?.pedirMotivo || aberta?.pedirValor;
+  const nao = () => responder(pede ? null : false);
+  const pergunta = aberta && (
+    <div className="no-print" role="dialog" aria-modal="true" aria-label={aberta.titulo} style={overlay} onClick={nao}>
+      <div style={{ ...modal, maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+          <AlertTriangle size={20} color={aberta.cor || "#B26A00"} style={{ flexShrink: 0 }} />
+          <strong>{aberta.titulo}</strong>
+        </div>
+        <p style={{ fontSize: 13.5, color: "#4a5a70", margin: "0 0 14px", lineHeight: 1.5 }}>{aberta.mensagem}</p>
+        {aberta.pedirMotivo && (
+          <div style={{ ...cell(true), marginBottom: 14 }}>
+            <label style={lab}>{aberta.pedirMotivo}</label>
+            <textarea rows={2} autoFocus style={{ ...inp, resize: "vertical" }} value={motivo} onChange={(e) => setMotivo(e.target.value)} aria-label={aberta.pedirMotivo} />
+          </div>
+        )}
+        {aberta.pedirValor && (
+          <div style={{ ...cell(true), marginBottom: 14 }}>
+            <label style={lab}>{aberta.pedirValor}</label>
+            <CampoDinheiro style={inp} autoFocus valor={valor} aoMudar={setValor} aria-label={aberta.pedirValor} />
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={nao}>{aberta.cancelar || "Voltar"}</button>
+          <button className="btn-solid" style={{ background: aberta.cor || AZUL_MEDIO }} disabled={(!!aberta.pedirMotivo && motivo.trim().length < 3) || (!!aberta.pedirValor && !(valor > 0))}
+            onClick={() => responder(aberta.pedirMotivo ? motivo.trim() : aberta.pedirValor ? valor : true)}>{aberta.confirmar || "Confirmar"}</button>
+        </div>
+      </div>
+    </div>
+  );
+  return [perguntar, pergunta];
+}
+
+/* Lista comprida aparece aos pedaços, dizendo quanto falta: as tabelas paravam em 200 ou 300 linhas sem
+   avisar, e o resto parecia não existir. "chave" muda quando o filtro muda, e a lista recomeça. */
+function useListaLonga(lista, passo = 100, chave = "") {
+  const [quantos, setQuantos] = useState(passo);
+  useEffect(() => { setQuantos(passo); }, [chave, passo]);
+  const falta = lista.length - quantos;
+  const rodape = falta > 0 && (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12, fontSize: 13, color: "#65758b" }}>
+      <span>Mostrando <strong>{quantos}</strong> de <strong>{lista.length}</strong>.</span>
+      <button className="btn-mini" onClick={() => setQuantos(quantos + passo)}>Mostrar mais {Math.min(passo, falta)}</button>
+      {falta > passo && <button className="btn-mini" style={{ background: "#fff", color: AZUL_MEDIO, border: `1px solid ${CINZA_BORDA}` }} onClick={() => setQuantos(Infinity)}>Mostrar todos</button>}
+    </div>
+  );
+  return { visiveis: falta > 0 ? lista.slice(0, quantos) : lista, rodape };
 }
 
 /* Anexo dos dois documentos finais de um cliente de Documentação ART/TRT. O arquivo vai
@@ -9177,6 +9981,7 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
   const salvarCobranca = async (id, patch) => {
     const ok = await updCliente(id, patch);
     if (ok) notify("Pagamento lançado ✓ — já entrou no Financeiro");
+    return ok;
   };
 
   /* Cadastros de "Documentação ART/TRT" vêm direto do portal do cliente pra cá (pulam o
@@ -9217,13 +10022,19 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
   const rec = useRecebimentos();
   const [filtroPagamento, setFiltroPagamento] = useState("");
   const temComprovante = (p) => rec.comprovantesDe(p.cliente.id).length > 0;
+  /* Comprovante só se pede de Pix e transferência que alguém deu baixa à mão: dinheiro e boleto não têm,
+     e o que veio do Mercado Pago ele mesmo confirma. */
+  const faltaComprovante = ({ cliente: c }) => {
+    const pagos = (c.pagamentos || []).filter((p) => p.valor > 0 && FORMAS_COM_CONTA.includes(p.forma) && !p.mpPaymentId).length;
+    return pagos > rec.comprovantesDe(c.id).length;
+  };
   const FILTROS_PAGAMENTO = [
     ["", "Todos", () => true],
     ["pagos", "Pagos", (p) => p.cliente.pagamento === "Pago"],
     ["nao-pagos", "Não pagos", (p) => p.cliente.pagamento !== "Pago"],
     ...(rec.carregado ? [
       ["com-comprovante", "Com comprovante anexado", temComprovante],
-      ["pago-sem-comprovante", "Pagos sem comprovante", (p) => p.cliente.pagamento === "Pago" && !temComprovante(p)],
+      ["pago-sem-comprovante", "Pix ou transferência sem comprovante", faltaComprovante],
     ] : []),
   ];
   const regraPagamento = (FILTROS_PAGAMENTO.find(([k]) => k === filtroPagamento) || FILTROS_PAGAMENTO[0])[2];
@@ -9305,6 +10116,8 @@ function AbaDocumentacao({ docs, addDoc, updDoc, delDoc, carregando, notify, cli
      que só a Gerência tem, pensada pra acompanhar vistoria e documentação lado a lado. */
 function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], somenteDocumentacao = false, precos = [] }) {
   const [editando, setEditando] = useState(null); // registro (cópia) em edição, ou null
+  const [salvando, setSalvando] = useState(false);
+  const precoPorChave = useMemo(() => indexarPrecos(precos), [precos]);
   const [filtroVistoria, setFiltroVistoria] = useState("");
   const [busca, setBusca] = useState("");
   const [removendo, setRemovendo] = useState(null);
@@ -9321,11 +10134,25 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
   });
 
   const abrirNovo = () => setEditando(novoRegistroDoc());
-  const abrirEdicao = (d) => setEditando({ ...d });
-  const salvar = () => {
+  const aoAbrir = useRef(null);
+  const abrirEdicao = (d) => { aoAbrir.current = d; setEditando({ ...d }); };
+  /* Quem tem cadastro tem o pagamento lá, com data, forma e conta: aqui ele só aparece. */
+  const donoEditando = editando ? clienteDoDoc(editando, clientes) : null;
+  const salvar = async () => {
     if (!editando.cliente.trim()) { notify("Informe o nome do cliente"); return; }
+    if ([editando.valorVistoria, editando.valorTrt].some(Number.isNaN)) { notify("Confira os valores."); return; }
     const existe = docs.some((d) => d.id === editando.id);
-    if (existe) updDoc(editando.id, editando); else addDoc(editando);
+    setSalvando(true);
+    let ok;
+    if (existe) {
+      /* Só o que a pessoa mudou: ia o registro inteiro de volta, e uma tela aberta desde cedo devolvia
+         "Pendente" para quem tinha pago no meio do caminho (auditoria de 26/12/2026). */
+      const patch = Object.fromEntries(Object.entries(editando).filter(([k, v]) => !Object.is(v, aoAbrir.current?.[k])));
+      if (donoEditando) delete patch.pagamento;
+      ok = Object.keys(patch).length ? await updDoc(editando.id, patch) : true;
+    } else ok = await addDoc(editando);
+    setSalvando(false);
+    if (!ok) return;
     setEditando(null);
     /* Nesta tela a lista só mostra o que pertence a um cadastro de ART/TRT. Um registro
        avulso salvo aqui sairia da vista na hora seguinte — dizer isso é melhor do que deixar
@@ -9334,11 +10161,6 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
     notify(ficaVisivel
       ? "Registro salvo ✓"
       : "Registro salvo ✓ Ele não aparece nesta lista por não estar ligado a um cadastro de ART/TRT — a Gerência vê em Acompanhamento.");
-  };
-  const avancarStatusProducao = (d) => {
-    const i = STATUS_PRODUCAO_OPCOES.indexOf(d.statusProducao);
-    const proximo = STATUS_PRODUCAO_OPCOES[(i + 1) % STATUS_PRODUCAO_OPCOES.length];
-    updDoc(d.id, { statusProducao: proximo });
   };
 
   return (
@@ -9375,6 +10197,15 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                   const cliDoRegistro = clienteDoDoc(d, clientes);
                   const seqRevistoria = Number(d.revistoria_seq) || Number(cliDoRegistro?.revistoriaSeq) || 0;
                   const marcarRevistoria = seqRevistoria > 0 || ehRevistoria(cliDoRegistro);
+                  /* Pagamento e valor são os do cadastro, os mesmos do Financeiro. O registro da vistoria
+                     nasce sem valor, e esta coluna mostrava R$ 0,00 para quase todo mundo. */
+                  const ficha = cliDoRegistro ? fichaFinanceira(cliDoRegistro, d, precoPorChave) : null;
+                  const valor = ficha ? ficha.valor : (Number(d.valorVistoria) || 0) + (Number(d.valorTrt) || 0);
+                  const semValor = ficha ? ficha.origemValor === "sem valor" : !valor;
+                  const dia = d.data || ficha?.dataServico || "";
+                  /* Vistoria com cadastro: a situação é a do laudo. O "Status" escolhido à mão ficava em
+                     "Recebido" mesmo com o laudo já entregue. */
+                  const situacaoDoLaudo = cliDoRegistro && ehTrabalhoDeVistoria(cliDoRegistro) ? d.statusCliente : "";
                   return (
                   <tr key={d.id} style={{ borderBottom: `1px solid ${CINZA_BORDA}` }}>
                     <td style={{ padding: "8px 10px", fontWeight: 600 }}>
@@ -9384,16 +10215,20 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                       )}
                     </td>
                     <td style={{ padding: "8px 10px" }}>{d.empreendimento || "—"}{d.blocoTorre ? ` · ${d.blocoTorre}` : ""}</td>
-                    <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>{d.data ? d.data.split("-").reverse().join("/") : "—"}</td>
-                    <td style={{ padding: "8px 10px" }}><Selo valor={d.pagamento} /></td>
+                    <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>{dia ? dia.split("-").reverse().join("/") : "—"}</td>
+                    <td style={{ padding: "8px 10px" }}><Selo valor={ficha ? ficha.situacao : d.pagamento} /></td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap", fontSize: 12, color: "#4a5a70" }}>
-                      {((Number(d.valorVistoria) || 0) + (Number(d.valorTrt) || 0)).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                      {semValor ? <span style={{ color: "#B26A00" }}>a lançar</span> : fmtReal(valor)}
+                      {ficha?.origemValor === "tabela" && <div style={{ fontSize: 11, color: "#8593a8" }}>preço de tabela</div>}
                     </td>
                     <td style={{ padding: "8px 10px" }}><Selo valor={d.vistoria} /></td>
                     <td style={{ padding: "8px 10px" }}>
-                      <button className="icon-btn" style={{ padding: 0 }} title="Clique para avançar o status" onClick={() => avancarStatusProducao(d)}>
-                        <Selo valor={d.statusProducao} />
-                      </button>
+                      {/* Escolher, e não clicar para avançar: um toque sem querer mudava a etapa de um cliente. */}
+                      {situacaoDoLaudo ? <Selo valor={situacaoDoLaudo} /> : <select aria-label={`Status de ${d.cliente || "registro"}`} value={d.statusProducao} onChange={(e) => updDoc(d.id, { statusProducao: e.target.value })}
+                        style={{ border: "none", borderRadius: 20, padding: "4px 8px", fontSize: 11, fontWeight: 700, fontFamily: "inherit", cursor: "pointer",
+                          background: STATUS_COR[d.statusProducao]?.bg || "#EEF1F5", color: STATUS_COR[d.statusProducao]?.cor || "#65758b" }}>
+                        {[...new Set([d.statusProducao, ...STATUS_PRODUCAO_OPCOES])].filter(Boolean).map((o) => <option key={o} value={o}>{o}</option>)}
+                      </select>}
                     </td>
                     <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
                       <button className="icon-btn" onClick={() => abrirEdicao(d)}><Edit3 size={15} color={AZUL_MEDIO} /></button>
@@ -9428,21 +10263,42 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                   setEditando((ed) => ({
                     ...ed,
                     empreendimento: v,
-                    ...(preco?.precoVistoria ? { valorVistoria: preco.precoVistoria } : {}),
-                    ...(preco?.precoDocumentacao ? { valorTrt: preco.precoDocumentacao } : {}),
+                    ...(!donoEditando && preco?.precoVistoria ? { valorVistoria: preco.precoVistoria } : {}),
+                    ...(!donoEditando && preco?.precoDocumentacao ? { valorTrt: preco.precoDocumentacao } : {}),
                   }));
                 }} />
               <Field label="Bloco / Apto / Complemento" value={editando.blocoTorre} onChange={(v) => setEditando({ ...editando, blocoTorre: v })} />
               <Field label="Data" type="date" value={editando.data} onChange={(v) => setEditando({ ...editando, data: v })} />
               <Field label="Hora" type="time" value={editando.hora} onChange={(v) => setEditando({ ...editando, hora: v })} />
-              <div style={cell()}>
-                <label style={lab}>Pagamento</label>
-                <select style={inp} value={editando.pagamento} onChange={(e) => setEditando({ ...editando, pagamento: e.target.value })}>
-                  {PAGAMENTO_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
-                </select>
-              </div>
-              <Field label="Valor da vistoria (R$)" type="number" value={editando.valorVistoria} onChange={(v) => setEditando({ ...editando, valorVistoria: v })} />
-              <Field label="Valor do TRT/documentação (R$)" type="number" value={editando.valorTrt} onChange={(v) => setEditando({ ...editando, valorTrt: v })} />
+              {donoEditando ? (
+                <div style={cell(true)}>
+                  <label style={lab}>Pagamento</label>
+                  <div style={{ fontSize: 13, color: "#4a5a70", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "6px 0" }}>
+                    <Selo valor={donoEditando.pagamento || "Pendente"} />
+                    {donoEditando.valorCobrado != null && <strong>{fmtReal(donoEditando.valorCobrado)}</strong>}
+                    <span style={{ fontSize: 12.5, color: "#65758b" }}>
+                      Valor e pagamento se lançam em {ehServicoDocumentacao(donoEditando) ? "Documentação, no card do cliente" : "Agendamento › Cobrança"}.
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div style={cell()}>
+                    <label style={lab}>Pagamento</label>
+                    <select style={inp} value={editando.pagamento} onChange={(e) => setEditando({ ...editando, pagamento: e.target.value })}>
+                      {PAGAMENTO_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  </div>
+                  <div style={cell()}>
+                    <label style={lab}>Valor da vistoria (R$)</label>
+                    <CampoDinheiro style={inp} valor={editando.valorVistoria === "" ? null : editando.valorVistoria} aoMudar={(v) => setEditando((ed) => ({ ...ed, valorVistoria: v }))} aria-label="Valor da vistoria" />
+                  </div>
+                  <div style={cell()}>
+                    <label style={lab}>Valor do TRT/documentação (R$)</label>
+                    <CampoDinheiro style={inp} valor={editando.valorTrt === "" ? null : editando.valorTrt} aoMudar={(v) => setEditando((ed) => ({ ...ed, valorTrt: v }))} aria-label="Valor do TRT" />
+                  </div>
+                </>
+              )}
               <div style={cell()}>
                 <label style={lab}>Status da vistoria</label>
                 <select style={inp} value={editando.vistoria} onChange={(e) => setEditando({ ...editando, vistoria: e.target.value })}>
@@ -9455,17 +10311,17 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
                   {TIPO_ART_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
                 </select>
               </div>
-              <div style={cell()}>
+              {!(donoEditando && ehTrabalhoDeVistoria(donoEditando)) && <div style={cell()}>
                 <label style={lab}>Status</label>
                 <select style={inp} value={editando.statusProducao} onChange={(e) => setEditando({ ...editando, statusProducao: e.target.value })}>
                   {STATUS_PRODUCAO_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
                 </select>
-              </div>
+              </div>}
             </Grid>
             <Area label="Observações" value={editando.observacoes} onChange={(v) => setEditando({ ...editando, observacoes: v })} rows={2} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
               <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={() => setEditando(null)}>Cancelar</button>
-              <button className="btn-solid" onClick={salvar}><Save size={15} /> Salvar registro</button>
+              <button className="btn-solid" onClick={salvar} disabled={salvando}>{salvando ? <Loader2 size={15} className="spin" /> : <Save size={15} />} Salvar registro</button>
             </div>
           </div>
         </div>
@@ -9645,27 +10501,42 @@ function fichaFinanceira(cliente, doc, precoPorChave = {}) {
     ? cliente?.status === STATUS_DOC_CONCLUIDA
     : !!docProprio || !!cliente?.temLaudo);
   const lancado = cliente?.valorCobrado != null ? Number(cliente.valorCobrado) || 0 : null;
-  const noRegistro = (Number(docProprio?.valorVistoria) || 0) + (Number(docProprio?.valorTrt) || 0);
+  /* Quem não recebe o registro da vistoria (o Atendimento) lê o valor e a data dele no cadastro. */
+  const noRegistro = docProprio ? (Number(docProprio.valorVistoria) || 0) + (Number(docProprio.valorTrt) || 0) : Number(cliente?.valorRegistro) || 0;
   const precoDoEmp = precoPorChave[normalizarChaveEmpreendimento(cliente?.empreendimento || "")];
   const tabela = documentacao ? Number(precoDoEmp?.precoDocumentacao) || 0
     : vistoria ? Number(precoDoEmp?.precoVistoria) || 0 : 0;
   const valor = lancado != null ? lancado : noRegistro > 0 ? noRegistro : tabela;
   const origemValor = lancado != null ? "lancado" : noRegistro > 0 ? "registro" : tabela > 0 ? "tabela" : "sem valor";
   const situacao = cliente?.pagamento || "Pendente";
-  /* Quitado entra pelo que foi recebido (o servidor grava recebido = cobrado na baixa); baixa
-     antiga, sem esse número, entra pelo valor. Parcial, pelo que já entrou. */
-  const recebido = situacao === "Pago" ? (Number(cliente?.valorRecebido) > 0 ? Number(cliente.valorRecebido) : valor)
+  /* O que entrou é a soma dos pagamentos, menos o que foi devolvido. Cadastro sem essa lista (pago da
+     base antiga, sem valor lançado) entra pelo resumo: quitado sem número vale o valor do serviço. */
+  const recebido = (cliente?.pagamentos || []).length ? recebidoNasLinhas(cliente)
+    : situacao === "Pago" ? (Number(cliente?.valorRecebido) > 0 ? Number(cliente.valorRecebido) : valor)
     : situacao === "Parcial" ? Number(cliente?.valorRecebido) || 0 : 0;
   const faturado = !cancelado && (realizado || situacao === "Pago" || situacao === "Parcial");
+  const falta = arred(valor - recebido);
   return {
     cancelado, realizado, faturado, previsto: !cancelado && !faturado, documentacao, vistoria,
     valor, origemValor, lancado, tabela, situacao, recebido,
-    aReceber: faturado ? Math.max(0, Math.round((valor - recebido) * 100) / 100) : 0,
-    dataServico: docProprio?.data || cliente?.dataDesejada || "",
+    /* Base antiga não tem pendência (confirmado pela Gerência): serviço de antes do sistema, já recebido.
+       Quem pagou a mais não abate a dívida de outro — o excesso é dinheiro a devolver, e vai à parte. */
+    aReceber: faturado && !ehHistorico(cliente) ? Math.max(0, falta) : 0,
+    aMais: !cancelado && lancado != null ? Math.max(0, -falta) : 0,
+    dataServico: docProprio?.data || (!docProprio && cliente?.dataRegistro) || cliente?.dataDesejada || "",
     dataPagamento: diaLocalDe(cliente?.pagoEm),
     formaPagamento: cliente?.formaPagamento || "",
     divergente: docProprio?.pagamento === "Pago" && situacao !== "Pago",
   };
+}
+
+/* "A receber" tem uma conta só: serviço feito (ou pago em parte) e ainda não quitado, vistoria e
+   ART/TRT juntas, sem cancelado, sem base antiga e sem a vistoria que ainda não aconteceu. Setor de
+   cobrança, Receitas, Indicadores e Conferência mostravam quatro números diferentes para a mesma
+   pergunta (auditoria de 26/12/2026). */
+function contasAReceber(clientes, docs, precoPorChave) {
+  const lista = clientes.map((c) => ({ c, f: fichaFinanceira(c, docDoCliente(c, docs), precoPorChave) })).filter((x) => x.f.aReceber > 0);
+  return { lista, total: arred(lista.reduce((s, x) => s + x.f.aReceber, 0)) };
 }
 
 /* Quanto este atendimento vale — o "valor" da ficha. Fica para quem só precisa do número. */
@@ -10037,7 +10908,9 @@ function SeloSincronizacao({ drive }) {
    grava (via editarLaudo) quando a gerência clica em salvar. */
 function EditorLaudoGerencia({ laudo, onSalvar, onCancelar, salvando, patologiasBanco = [], notify }) {
   const [dados, setDadosEdit] = useState(() => JSON.parse(JSON.stringify(laudo.dados || {})));
-  const [itens, setItensEdit] = useState(() => (laudo.itens || []).map((i) => ({ ...i })));
+  /* Número novo para cada item: laudo antigo guardou itens com o mesmo id (ou sem nenhum), e mexer em
+     um mudava os dois. */
+  const [itens, setItensEdit] = useState(() => (laudo.itens || []).map((i) => ({ ...i, id: idCounter++ })));
   const [excluindoItemId, setExcluindoItemId] = useState(null);
 
   /* A foto com o cliente é a única imagem que a gerência troca por aqui. As fotos dos itens
@@ -10046,19 +10919,13 @@ function EditorLaudoGerencia({ laudo, onSalvar, onCancelar, salvando, patologias
      é outra coisa — é o comprovante de que a visita aconteceu, e vive saindo tremida, escura
      ou com alguém de olho fechado. Trocar isso não muda o conteúdo técnico do laudo. */
   const fotoClienteRef = useRef();
-  const trocarFotoCliente = (file) => {
+  const trocarFotoCliente = async (file) => {
     if (!file) return;
-    if (!file.type.startsWith("image/")) { notify?.("Envie uma imagem (PNG ou JPG)"); return; }
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      // Mesmo tamanho das fotos da vistoria: sem isso uma foto de celular entra no laudo
-      // com vários megabytes e engorda a resposta da API inteira.
-      const reduzida = await redimensionar(e.target.result);
-      setDadosEdit((d) => ({ ...d, fotoCliente: reduzida }));
+    try {
+      const foto = await Fotos.reduzirFoto(file); // mesmo tamanho das fotos da vistoria
+      setDadosEdit((d) => ({ ...d, fotoCliente: foto }));
       notify?.("Foto trocada — salve as correções para valer");
-    };
-    reader.onerror = () => notify?.("Não foi possível carregar a foto. Tente de novo.");
-    reader.readAsDataURL(file);
+    } catch (e) { notify?.(e.message); }
   };
 
   const setD = (grupo, campo, val) => setDadosEdit((d) => ({ ...d, [grupo]: { ...(d[grupo] || {}), [campo]: val } }));
@@ -10119,7 +10986,7 @@ function EditorLaudoGerencia({ laudo, onSalvar, onCancelar, salvando, patologias
             </button>
             {dados.fotoCliente && (
               <button type="button" className="btn-ghost" style={{ width: "auto", padding: "8px 13px", color: "#C62828" }}
-                onClick={() => setDadosEdit((d) => ({ ...d, fotoCliente: null }))}>
+                onClick={() => setDadosEdit((d) => ({ ...d, fotoCliente: null, autorizaDivulgacao: null }))}>
                 <Trash2 size={14} /> Remover
               </button>
             )}
@@ -10166,7 +11033,8 @@ function EditorLaudoGerencia({ laudo, onSalvar, onCancelar, salvando, patologias
                 <Field label="Patologia" value={item.patologia} onChange={(v) => setItemCampo(item.id, "patologia", v)} />
                 <div style={cell(false)}>
                   <label style={lab}>Severidade</label>
-                  <select style={inp} value={item.severidade} onChange={(e) => setItemCampo(item.id, "severidade", e.target.value)}>
+                  <select style={inp} value={item.severidade || ""} onChange={(e) => setItemCampo(item.id, "severidade", e.target.value)}>
+                    {!["Baixa", "Média", "Alta"].includes(item.severidade) && <option value={item.severidade || ""}>Escolha</option>}
                     {["Baixa", "Média", "Alta"].map((s) => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </div>
@@ -10232,25 +11100,31 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
 
   const abrirPreview = (docId) => { setPreviewId(docId); setEditando(false); marcarEmAnalise?.(docId); };
 
-  const aprovar = async (docId) => {
-    setAprovandoId(docId);
-    const linha = laudosPendentes.find((l) => l.doc_id === docId);
-    const r = await aprovarLaudo(docId);
-    if (r && linha) setAprovadoAgora({ laudo: linha, emailEnviado: r.emailEnviado !== false, emailErro: r.emailErro });
+  /* Aprovar manda o documento para fora e fecha o laudo: pergunta antes, dizendo para qual e-mail
+     vai. versao é a que acabou de ser salva, quando a aprovação vem do editor. */
+  const [confirmando, setConfirmando] = useState(null); // { laudo, versao, jaEntregue }
+  const emailDoCliente = (l) => clientes.find((c) => c.id === l.cliente_id)?.email || "";
+  const aprovar = async ({ laudo, versao, jaEntregue }) => {
+    setConfirmando(null);
+    setAprovandoId(laudo.doc_id);
+    const r = await aprovarLaudo(laudo.doc_id, { versao: versao ?? laudo.laudo_versao, jaEntregue });
+    if (r) {
+      setAprovadoAgora({ laudo, jaEntregue, emailEnviado: r.emailEnviado !== false, emailErro: r.emailErro });
+      setPreviewId(null);
+    }
     setAprovandoId(null);
-    if (previewId === docId) setPreviewId(null);
   };
 
   /* Gerência corrige direto (sem devolver pro vistoriador). "enviarTambem" já aprova em
      seguida — evita salvar e ter que clicar de novo em Aprovar com os dados na tela. */
   const salvarEdicao = async (patch, enviarTambem) => {
     setSalvandoEdicao(true);
-    const ok = await editarLaudo(previewId, patch);
+    const r = await editarLaudo(previewId, patch);
     setSalvandoEdicao(false);
-    if (!ok) return;
+    if (!r) return;
     notify("Correções salvas ✓");
     setEditando(false);
-    if (enviarTambem) await aprovar(previewId);
+    if (enviarTambem) setConfirmando({ laudo: laudoPreview, versao: r.versao });
   };
 
   const abrirDevolucao = (docId) => { setDevolvendoId(docId); setMotivoDevolucao(""); };
@@ -10267,9 +11141,6 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
     }
   };
 
-  const contagemPreview = { Baixa: 0, Média: 0, Alta: 0 };
-  (laudoPreview?.itens || []).forEach((i) => { if (i.tipo && contagemPreview[i.severidade] !== undefined) contagemPreview[i.severidade]++; });
-
   return (
     <Card icon={Mail} titulo={`Laudos aguardando aprovação (${laudosPendentes.length})`}>
       <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
@@ -10279,19 +11150,21 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
       {/* Desde nov/2026 o WhatsApp não sai daqui: o laudo aprovado vai para a aba "Envio de laudo"
           do Atendimento (AbaEnvioLaudo, em src/laudo-whatsapp.jsx). O aviso só confirma a aprovação. */}
       {aprovadoAgora && (() => {
-        const { laudo, emailEnviado, emailErro } = aprovadoAgora;
+        const { laudo, jaEntregue, emailEnviado, emailErro } = aprovadoAgora;
         return (
           <div style={{ border: `1px solid ${emailEnviado ? "#a5d6a7" : "#f0c987"}`, background: emailEnviado ? "#EEF7EE" : "#FFF4E0", borderRadius: 10, padding: 12, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
             <div style={{ flex: 1, minWidth: 200, fontSize: 13.5 }}>
               <strong style={{ color: emailEnviado ? "#2E7D32" : "#B26A00" }}>
-                {emailEnviado ? "✅ Laudo aprovado e enviado por e-mail" : "⚠️ Laudo aprovado, mas o e-mail não saiu"}
+                {jaEntregue ? "✅ Laudo aprovado e marcado como já enviado" : emailEnviado ? "✅ Laudo aprovado e enviado por e-mail" : "⚠️ Laudo aprovado, mas o e-mail não saiu"}
               </strong>
               <div style={{ fontSize: 12.5, color: "#65758b" }}>
                 {laudo.cliente}{!emailEnviado && emailErro ? ` · ${emailErro}` : ""}
               </div>
-              <div style={{ fontSize: 12.5, color: "#4a5a70", marginTop: 2 }}>
-                📲 Já está na fila do Atendimento para envio pelo WhatsApp.
-              </div>
+              {!jaEntregue && (
+                <div style={{ fontSize: 12.5, color: "#4a5a70", marginTop: 2 }}>
+                  📲 Já está na fila do Atendimento para envio pelo WhatsApp.
+                </div>
+              )}
             </div>
             <button className="icon-btn" title="Fechar aviso" onClick={() => setAprovadoAgora(null)}><X size={16} /></button>
           </div>
@@ -10333,7 +11206,11 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
             <button className="btn-ghost" style={{ color: "#B26A00", background: "#FFF4E0" }} onClick={() => abrirDevolucao(l.doc_id)}>
               <Undo2 size={14} /> Devolver para correção
             </button>
-            <button className="btn-solid" onClick={() => aprovar(l.doc_id)} disabled={aprovandoId === l.doc_id}>
+            <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: "#EAF2FB" }} disabled={!!aprovandoId}
+              title="O cliente já recebeu este laudo: aprovar sem mandar o e-mail" onClick={() => setConfirmando({ laudo: l, jaEntregue: true })}>
+              <Check size={14} /> Já foi enviado
+            </button>
+            <button className="btn-solid" onClick={() => setConfirmando({ laudo: l })} disabled={!!aprovandoId}>
               {aprovandoId === l.doc_id ? <Loader2 size={14} className="spin" /> : <Mail size={14} />} Aprovar e enviar por e-mail
             </button>
           </div>
@@ -10356,7 +11233,7 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
             ) : (
               <>
                 {/* Mesma peça que o cliente recebe — a gerência aprova vendo o resultado final. */}
-                <LaudoModelo laudo={montarLaudoModelo(laudoPreview.dados, laudoPreview.itens || [])} assinatura={assinatura} verificacao
+                <LaudoModelo laudo={montarLaudoModelo(laudoPreview.dados, laudoPreview.itens || [], laudoPreview.emissao)} assinatura={assinatura} verificacao
                   assinaturaVistoriador={laudoPreview.vistoriador_assinatura ? { imagem: laudoPreview.vistoriador_assinatura } : null} />
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16, flexWrap: "wrap" }}>
                   <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: CINZA_CLARO }} onClick={() => setPreviewId(null)}>Fechar</button>
@@ -10366,7 +11243,7 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
                   <button className="btn-ghost" style={{ color: "#B26A00", background: "#FFF4E0" }} onClick={() => abrirDevolucao(laudoPreview.doc_id)}>
                     <Undo2 size={14} /> Devolver para correção
                   </button>
-                  <button className="btn-solid" onClick={() => aprovar(laudoPreview.doc_id)} disabled={aprovandoId === laudoPreview.doc_id}>
+                  <button className="btn-solid" onClick={() => setConfirmando({ laudo: laudoPreview })} disabled={!!aprovandoId}>
                     {aprovandoId === laudoPreview.doc_id ? <Loader2 size={14} className="spin" /> : <Mail size={14} />} Aprovar e enviar por e-mail
                   </button>
                 </div>
@@ -10409,6 +11286,13 @@ function CardLaudosPendentes({ laudosPendentes = [], carregando, aprovarLaudo, d
           </div>
         </div>
       )}
+
+      <ConfirmModal aberto={!!confirmando} titulo={confirmando?.jaEntregue ? "Marcar como já enviado?" : "Aprovar e enviar ao cliente?"}
+        mensagem={confirmando && (confirmando.jaEntregue
+          ? `O laudo de ${confirmando.laudo.cliente} é aprovado e sai da fila, sem mandar e-mail. O PDF fica guardado e o cliente continua podendo baixar na Área do Cliente. Use só se ele já recebeu o laudo.`
+          : `O laudo de ${confirmando.laudo.cliente} vai agora para ${emailDoCliente(confirmando.laudo) || "o e-mail do cadastro"}. Para mudar alguma coisa depois, será preciso devolver.`)}
+        rotuloConfirmar={confirmando?.jaEntregue ? "Marcar como enviado" : "Aprovar e enviar"} corConfirmar="#2E7D32"
+        onConfirm={() => aprovar(confirmando)} onCancel={() => setConfirmando(null)} />
     </Card>
   );
 }
@@ -10705,9 +11589,17 @@ const COR_PRIORIDADE = {
    nota que aquele cliente deu. O servidor só devolve os laudos dele: cada técnico
    acompanha o próprio feedback, não o dos colegas. */
 const ETAPAS_LAUDO = {
-  "Laudo em análise": { rotulo: "Aguardando a Gerência", cor: "#B26A00", bg: "#FFF4E0" },
-  "Laudo enviado por e-mail": { rotulo: "Entregue ao cliente", cor: "#2E7D32", bg: "#E8F5E9" },
+  devolvido: { rotulo: "Devolvido para correção", cor: "#C62828", bg: "#FCEAEA" },
+  analise: { rotulo: "Aguardando a Gerência", cor: "#B26A00", bg: "#FFF4E0" },
+  semEmail: { rotulo: "Aprovado, e-mail não saiu", cor: "#B26A00", bg: "#FFF4E0" },
+  entregue: { rotulo: "Entregue ao cliente", cor: "#2E7D32", bg: "#E8F5E9" },
 };
+/* Em que pé está o laudo, por duas perguntas separadas: foi aprovado? chegou ao cliente? Saía só do
+   status que o cliente vê, e aí o devolvido contava como "aguardando a Gerência" e o aprovado com
+   e-mail falhando também. */
+const etapaDoLaudo = (l) => (l.laudo_status === "devolvido_correcao" ? "devolvido"
+  : l.status_cliente === "Laudo enviado por e-mail" ? "entregue"
+  : Regras.laudoAprovado(l.laudo_status) ? "semEmail" : "analise");
 
 function EstrelasNota({ nota }) {
   return (
@@ -10751,25 +11643,16 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
     const versaoAtual = laudoAtual?.laudo_versao;
     /* O cache é por doc_id, mas o mesmo doc_id ganha uma versão nova quando a gerência devolve
        e o laudo é corrigido e reenviado — sem comparar a versão, quem já tinha aberto a linha
-       antes da correção continuava vendo o conteúdo velho guardado em memória ao reabrir. */
-    if ((conteudos[docId] && conteudos[docId].versao === versaoAtual) || !token) return;
-
-    /* Enquanto a API antiga estiver no ar, o conteúdo ainda vem dentro da lista. Usar o que
-       já está na mão evita uma ida ao servidor — e evita que a tela fique sem o laudo caso a
-       rota nova ainda não exista lá. Some sozinho quando as duas pontas estiverem na mesma
-       versão: aí a lista chega sem conteúdo e a busca acontece. */
-    if (laudoAtual?.itens) {
-      setConteudos((c) => ({
-        ...c,
-        [docId]: { dados: laudoAtual.dados, itens: laudoAtual.itens, vistoriadorAssinatura: laudoAtual.vistoriador_assinatura || null, versao: versaoAtual },
-      }));
-      return;
-    }
+       antes da correção continuava vendo o conteúdo velho guardado em memória ao reabrir. A
+       situação entra junto porque o protocolo nasce na aprovação, e as fotos vencem em uma hora. */
+    const chave = `${versaoAtual}|${laudoAtual?.laudo_status}`;
+    const guardado = conteudos[docId];
+    if ((guardado?.chave === chave && Date.now() - guardado.em < 50 * 60000) || !token) return;
 
     setBuscandoConteudo(docId);
     try {
       const r = await apiFetch(`/api/laudos/${docId}/conteudo`, { token });
-      setConteudos((c) => ({ ...c, [docId]: { ...r, versao: versaoAtual } }));
+      setConteudos((c) => ({ ...c, [docId]: { ...r, chave, em: Date.now() } }));
     } catch { /* sem conteúdo: a linha mostra o aviso abaixo */ }
     setBuscandoConteudo(null);
   };
@@ -10785,8 +11668,8 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
   const laudos = laudosRecebidos.filter((l) => !l.arquivado);
   const arquivados = laudosRecebidos.length - laudos.length;
 
-  const entregues = laudos.filter((l) => l.status_cliente === "Laudo enviado por e-mail");
-  const emAnalise = laudos.filter((l) => l.status_cliente === "Laudo em análise");
+  const quantos = { devolvido: 0, analise: 0, semEmail: 0, entregue: 0 };
+  laudos.forEach((l) => { quantos[etapaDoLaudo(l)] += 1; });
   const avaliados = laudos.filter((l) => l.avaliacao_nota);
   const media = avaliados.length
     ? avaliados.reduce((soma, l) => soma + Number(l.avaliacao_nota), 0) / avaliados.length
@@ -10824,24 +11707,16 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
 
   const termoBusca = busca.trim().toLowerCase();
   const lista = laudos
-    .filter((l) =>
-      filtro === "entregues" ? l.status_cliente === "Laudo enviado por e-mail"
-      : filtro === "devolvidos" ? l.laudo_status === "devolvido_correcao"
-      : filtro === "analise" ? l.status_cliente === "Laudo em análise"
-      : filtro === "avaliados" ? !!l.avaliacao_nota
-      : true
-    )
+    .filter((l) => !filtro || (filtro === "avaliados" ? !!l.avaliacao_nota : etapaDoLaudo(l) === filtro))
     .filter((l) => !termoBusca || (l.cliente || "").toLowerCase().includes(termoBusca));
 
-  /* Devolvido é a única situação desta lista que exige ação do técnico, então ganha filtro
-     próprio — no status voltado ao cliente ("Laudo em análise") ela fica invisível. */
-  const devolvidos = laudos.filter((l) => l.laudo_status === "devolvido_correcao");
-
+  /* Devolvido (com o técnico) e aprovado sem e-mail pedem ação de alguém: só aparecem quando existem. */
   const indicadores = [
     { k: "", rotulo: "Todos", valor: laudos.length, cor: AZUL_MEDIO },
-    ...(devolvidos.length ? [{ k: "devolvidos", rotulo: "Devolvidos para correção", valor: devolvidos.length, cor: "#C62828" }] : []),
-    { k: "analise", rotulo: "Aguardando Gerência", valor: emAnalise.length, cor: "#B26A00" },
-    { k: "entregues", rotulo: "Entregues ao cliente", valor: entregues.length, cor: "#2E7D32" },
+    ...(quantos.devolvido ? [{ k: "devolvido", rotulo: "Devolvidos para correção", valor: quantos.devolvido, cor: "#C62828" }] : []),
+    { k: "analise", rotulo: "Aguardando Gerência", valor: quantos.analise, cor: "#B26A00" },
+    ...(quantos.semEmail ? [{ k: "semEmail", rotulo: "Aprovados, e-mail não saiu", valor: quantos.semEmail, cor: "#B26A00" }] : []),
+    { k: "entregue", rotulo: "Entregues ao cliente", valor: quantos.entregue, cor: "#2E7D32" },
     { k: "avaliados", rotulo: "Com feedback", valor: avaliados.length, cor: "#E8A317" },
   ];
 
@@ -10939,8 +11814,9 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
 
       <div style={{ display: "grid", gap: 8 }}>
         {lista.map((l) => {
-          const etapa = ETAPAS_LAUDO[l.status_cliente] || { rotulo: l.status_cliente, cor: "#65758b", bg: CINZA_CLARO };
-          const entregue = l.status_cliente === "Laudo enviado por e-mail";
+          const situacao = etapaDoLaudo(l);
+          const etapa = ETAPAS_LAUDO[situacao];
+          const aprovado = situacao === "entregue" || situacao === "semEmail";
           const aberto = abertoId === l.doc_id;
           const unidade = [l.bloco_torre, l.apartamento].filter(Boolean).join(" · ");
           return (
@@ -10950,16 +11826,9 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
                 <span style={{ background: etapa.bg, color: etapa.cor, borderRadius: 20, padding: "2px 10px", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap" }}>
                   {etapa.rotulo}
                 </span>
-                {/* Etapa acima é o que o CLIENTE vê; esta é a situação interna do laudo.
-                    Só aparece enquanto o documento está em trânsito na equipe — depois de
-                    entregue as duas diriam a mesma coisa e virariam ruído. */}
-                {l.laudo_status && !entregue && (
-                  <span style={{
-                    borderRadius: 20, padding: "2px 10px", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap",
-                    ...(l.laudo_status === "devolvido_correcao"
-                      ? { background: "#FCEAEA", color: "#C62828" }
-                      : { background: CINZA_CLARO, color: "#65758b" }),
-                  }}>
+                {/* Enquanto está com a Gerência, diz se já foi aberto ou se é um reenvio. */}
+                {situacao === "analise" && (
+                  <span style={{ borderRadius: 20, padding: "2px 10px", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap", background: CINZA_CLARO, color: "#65758b" }}>
                     {l.laudoStatusLabel}{l.laudo_versao > 1 ? ` · v${l.laudo_versao}` : ""}
                   </span>
                 )}
@@ -11008,13 +11877,15 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
                     </div>
                   )}
 
-                  {!entregue && (
+                  {(situacao === "analise" || situacao === "semEmail") && (
                     <div style={{ background: "#FFF4E0", color: "#B26A00", borderRadius: 8, padding: "10px 12px", marginBottom: 12, fontSize: 12.5 }}>
-                      Este laudo ainda está com a Gerência. O cliente só recebe depois da aprovação.
+                      {situacao === "analise"
+                        ? "Este laudo ainda está com a Gerência. O cliente só recebe depois da aprovação."
+                        : "O laudo foi aprovado, mas o e-mail ainda não saiu. O cliente já pode baixar na Área do Cliente, e o motivo da falha está em Entrega de e-mails."}
                     </div>
                   )}
 
-                  {ehGerencia && entregue && l.laudo_status !== "devolvido_correcao" && (
+                  {ehGerencia && aprovado && (
                     <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
                       {/* Mesmo texto do aviso pós-aprovação. A linha do e-mail só entra se ele saiu. */}
                       <BotaoWhatsappLaudo laudo={l} rotulo="📲 Reenviar WhatsApp" emailEnviado={!!l.email_enviado_em}
@@ -11036,10 +11907,10 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
                   )}
                   {conteudos[l.doc_id] && (
                     <div style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 8, overflow: "hidden" }}>
-                      <LaudoModelo laudo={montarLaudoModelo(conteudos[l.doc_id].dados || {}, conteudos[l.doc_id].itens || [])}
+                      <LaudoModelo laudo={montarLaudoModelo(conteudos[l.doc_id].dados || {}, conteudos[l.doc_id].itens || [], conteudos[l.doc_id].emissao)}
                         assinatura={assinatura}
                         assinaturaVistoriador={conteudos[l.doc_id].vistoriadorAssinatura ? { imagem: conteudos[l.doc_id].vistoriadorAssinatura } : null}
-                        aprovado={entregue} />
+                        aprovado={aprovado} />
                     </div>
                   )}
                 </div>
@@ -11059,9 +11930,9 @@ function AbaLaudosRealizados({ laudos: laudosRecebidos = [], carregando, recarre
               <button className="icon-btn" onClick={() => setDevolvendoId(null)}><X size={16} /></button>
             </div>
             <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 12px", lineHeight: 1.55 }}>
-              Este laudo já foi entregue ao cliente. Devolver reabre a edição para o vistoriador e volta o
-              status para "Laudo em análise" — o cliente deixa de ver o documento antigo até você aprovar
-              a versão corrigida, que é enviada por e-mail automaticamente como sempre.
+              Este laudo já foi aprovado. Devolver reabre a edição para o vistoriador, e o cliente deixa de
+              ver o documento antigo até você aprovar a versão corrigida. Ela mantém o número do laudo, com
+              a indicação de revisão, e vai por e-mail como sempre.
             </p>
             <label style={{ fontSize: 12, fontWeight: 600, color: AZUL_MARINHO, display: "block", marginBottom: 5 }}>
               O que precisa ser corrigido
@@ -11849,7 +12720,10 @@ function CardEntregaEmails({ token, notify, clientes = [], docs = [] }) {
     setReenviando(true);
     try {
       const r = await apiFetch("/api/admin/emails/reenviar-laudos", { method: "POST", token });
-      notify(`${r.enviados} de ${r.total} laudo(s) enviados.`);
+      const motivo = (r.falhas || [])[0]?.erro;
+      notify(!r.total ? "Nenhum laudo esperando envio."
+        : !motivo ? `${r.enviados} laudo(s) enviado(s) por e-mail \u2713`
+        : `${r.enviados || "Nenhum"} de ${r.total} laudo(s) enviado(s). O que não saiu: ${motivo}`);
       carregar();
     } catch (e) { notify(e.message); }
     setReenviando(false);
@@ -11870,12 +12744,14 @@ function CardEntregaEmails({ token, notify, clientes = [], docs = [] }) {
             {semEmail.length} laudo(s) aprovado(s) que o cliente nunca recebeu
           </div>
           <div style={{ fontSize: 13, color: "#8a3a3a", marginBottom: 10 }}>
-            O sistema tenta de novo sozinho a cada dez minutos. O botão abaixo tenta todos agora.
+            O sistema tenta de novo sozinho, com intervalos cada vez maiores. O botão abaixo tenta todos agora.
           </div>
           <div style={{ display: "grid", gap: 4, marginBottom: 10 }}>
             {semEmail.slice(0, 6).map((l) => (
               <div key={l.doc_id} style={{ fontSize: 12.5, color: "#6d3030" }}>
-                {l.cliente} {l.empreendimento ? `· ${l.empreendimento}` : ""}
+                <strong>{l.cliente}</strong> {l.empreendimento ? `· ${l.empreendimento}` : ""}
+                {l.email_tentativas > 0 && ` · ${l.email_tentativas} tentativa(s)${l.email_erro ? `: ${l.email_erro}` : ""}`}
+                {l.desistiu && <strong> · O sistema parou de tentar sozinho: confira o e-mail no cadastro.</strong>}
               </div>
             ))}
             {semEmail.length > 6 && <div style={{ fontSize: 12.5, color: "#8a3a3a" }}>e mais {semEmail.length - 6}…</div>}
@@ -12065,16 +12941,26 @@ function CardPedidosExclusao({ token, notify }) {
 }
 
 /* ---- Gerência · backup ----
-   Não havia exportação própria nenhuma: o backup do provedor era a única linha de defesa, e
-   fica fora do nosso alcance se a conta for suspensa — o que já aconteceu. Agora sai uma cópia
-   por semana para o Drive da FN, e dá para forçar uma na hora. */
+   São duas cópias por dia: a do servidor, às 3h, e a do Drive, que fica fora dele e sobra se a
+   máquina se perder. Até 26/12/2026 este cartão ficava verde com qualquer cópia, mesmo velha ou
+   sem o financeiro; agora a cor vem da situação que o servidor confere. */
+const COR_DA_COPIA = { ok: ["#EAF6EC", "#2E7D32"], atrasado: ["#FDECEA", "#B3261E"], falhou: ["#FDECEA", "#B3261E"], nunca: ["#FFF4E0", "#8A5200"] };
+function SituacaoDaCopia({ titulo, situacao }) {
+  const [fundo, tinta] = COR_DA_COPIA[situacao.nivel] || COR_DA_COPIA.nunca;
+  return (
+    <div style={{ background: fundo, color: tinta, borderRadius: 8, padding: "9px 12px", fontSize: 13, marginBottom: 8 }}>
+      <strong>{titulo}</strong><br />{situacao.texto}
+    </div>
+  );
+}
 function CardBackup({ token, notify }) {
   const [dados, setDados] = useState(null);
+  const [semResposta, setSemResposta] = useState(false);
   const [gerando, setGerando] = useState(false);
 
   const carregar = async () => {
-    try { setDados(await apiFetch("/api/admin/backups", { token })); }
-    catch { /* aviso, não derruba a tela */ }
+    try { setDados(await apiFetch("/api/admin/backups", { token })); setSemResposta(false); }
+    catch { setSemResposta(true); }
   };
   useEffect(() => { carregar(); }, []);
 
@@ -12082,28 +12968,23 @@ function CardBackup({ token, notify }) {
     setGerando(true);
     try {
       const r = await apiFetch("/api/admin/backups", { method: "POST", token });
-      notify(`Backup gravado no Drive: ${r.arquivo}`);
-      carregar();
+      notify(`Cópia completa gravada no Drive: ${r.tabelas} tabelas, ${r.linhas} registros.`);
     } catch (e) { notify(e.message); }
+    await carregar();
     setGerando(false);
   };
 
-  const ultimo = dados?.backups?.[0];
   return (
     <Card icon={Download} titulo="Backup do sistema">
       <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
-        Uma cópia por semana, em JSON, na pasta <strong>{dados?.pasta || "00_BACKUP"}</strong> do Drive da FN.
-        Vai o conteúdo do trabalho — sem senha e sem foto, que já está no Drive.
+        Todo dia o sistema guarda duas cópias: uma no servidor e outra na pasta <strong>{dados?.pasta || "00_BACKUP"}</strong> do
+        Drive da FN. A do Drive leva tudo, menos as senhas e as fotos dos laudos, que já ficam no Drive.
       </p>
-      {ultimo ? (
-        <p style={{ fontSize: 13, color: "#2E7D32", margin: "0 0 10px" }}>
-          Último: {ultimo.arquivo} · {fmtDataHora(ultimo.criado_em)} · {(Number(ultimo.tamanho_bytes || 0) / 1048576).toFixed(1)} MB · {ultimo.linhas} linhas
-        </p>
-      ) : (
-        <p style={{ fontSize: 13, color: "#B26A00", margin: "0 0 10px" }}>Nenhum backup gerado ainda.</p>
-      )}
+      {semResposta && <SituacaoDaCopia titulo="Não consegui conferir a cópia agora" situacao={{ nivel: "nunca", texto: "Abra esta tela de novo em instantes." }} />}
+      {dados?.drive && <SituacaoDaCopia titulo="No Drive" situacao={dados.drive} />}
+      {dados?.servidor && <SituacaoDaCopia titulo="No servidor" situacao={dados.servidor} />}
       <button className="btn-ghost" style={{ width: "auto", padding: "7px 12px" }} onClick={gerar} disabled={gerando}>
-        {gerando ? <Loader2 size={14} className="spin" /> : <Download size={14} />} Gerar backup agora
+        {gerando ? <Loader2 size={14} className="spin" /> : <Download size={14} />} Gerar cópia no Drive agora
       </button>
     </Card>
   );
@@ -12557,9 +13438,10 @@ function AbaGerenciaPainelEstrategico({
 }
 
 function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEmpreendimento, excluirCliente, empreendimentosRef = [], carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, avaliacoesCarregando, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco }) {
-  const porVistoria = docs.reduce((acc, d) => { acc[d.vistoria] = (acc[d.vistoria] || 0) + 1; return acc; }, {});
-  const porStatusProducao = docs.reduce((acc, d) => { acc[d.statusProducao] = (acc[d.statusProducao] || 0) + 1; return acc; }, {});
-  const totalRegistrosDocs = docs.length;
+  /* Pelo cadastro, e não pelo registro da vistoria: o registro só nasce com o laudo, e aqui toda vistoria
+     aparecia "Concluída" e nenhuma "Agendada". */
+  const porVistoria = Object.fromEntries(ETAPAS_VISTORIA.map((e) => [e, 0]));
+  clientes.forEach((c) => { const e = etapaVistoriaCliente(c, docs); if (e) porVistoria[e] = (porVistoria[e] || 0) + 1; });
 
   // Ranking por cadastros reais (clientes), não por docs — mesma causa raiz dos indicadores gerais.
   const porEmpreendimento = clientes.reduce((acc, c) => {
@@ -12626,12 +13508,12 @@ function AbaGerenciaVisaoGeral({ token, docs, clientes, updCliente, padronizarEm
       </Card>
 
       <Card icon={BarChart3} titulo="Status operacional">
-        {totalRegistrosDocs === 0 ? (
-          <p style={{ color: "#8593a8", fontSize: 14 }}>Nenhum dado ainda. Cadastre registros na aba "Documentação" para ver os indicadores aqui.</p>
+        {clientes.length === 0 ? (
+          <p style={{ color: "#8593a8", fontSize: 14 }}>Nenhum cadastro ainda.</p>
         ) : (
           <>
             <BarraStatus titulo="Vistorias" contagens={porVistoria} />
-            <BarraStatus titulo="ART Documentações" contagens={porStatusProducao} />
+            <BarraStatus titulo="Pedidos de ART/TRT de reforma" contagens={pedidosDeArtPorSituacao(clientes)} />
           </>
         )}
       </Card>
@@ -13461,21 +14343,26 @@ function CardVendasComissoes({ vendas, carregando, atualizarVenda, notify }) {
    e a Gerência fixa os dois valores — vistoria e documentação ART/TRT. */
 function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPreco, onRemover, notify }) {
   const [editando, setEditando] = useState(false);
-  const [vistoria, setVistoria] = useState("");
-  const [documentacao, setDocumentacao] = useState("");
+  const [vistoria, setVistoria] = useState(null);
+  const [documentacao, setDocumentacao] = useState(null);
   const [salvando, setSalvando] = useState(false);
 
+  const gravado = { precoVistoria: Number(preco?.precoVistoria) || null, precoDocumentacao: Number(preco?.precoDocumentacao) || null };
   const abrir = () => {
-    setVistoria(preco ? String(preco.precoVistoria) : "");
-    setDocumentacao(preco ? String(preco.precoDocumentacao) : "");
+    setVistoria(gravado.precoVistoria);
+    setDocumentacao(gravado.precoDocumentacao);
     setEditando(true);
   };
   const confirmar = async () => {
+    if ([vistoria, documentacao].some(Number.isNaN)) { notify("Confira os valores."); return; }
+    /* Vai só o que mudou. Campo apagado tira o preço (antes ele era ignorado e o preço antigo ficava). */
     const corpo = {};
-    if (vistoria !== "") corpo.precoVistoria = Number(vistoria);
-    if (documentacao !== "") corpo.precoDocumentacao = Number(documentacao);
-    if (Object.keys(corpo).length === 0) { notify("Informe pelo menos um valor"); return; }
-    if (Object.values(corpo).some((v) => !Number.isFinite(v) || v < 0)) { notify("Informe valores válidos"); return; }
+    if (vistoria !== gravado.precoVistoria) corpo.precoVistoria = vistoria ?? 0;
+    if (documentacao !== gravado.precoDocumentacao) corpo.precoDocumentacao = documentacao ?? 0;
+    if (Object.keys(corpo).length === 0) {
+      if (vistoria == null && documentacao == null) notify("Informe pelo menos um valor"); else setEditando(false);
+      return;
+    }
     setSalvando(true);
     const ok = await salvarPreco(empreendimento, corpo);
     setSalvando(false);
@@ -13491,12 +14378,12 @@ function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPr
       </td>
       <td style={{ padding: "8px 10px" }}>
         {editando
-          ? <input type="number" min="0" step="0.01" style={{ ...inp, width: 120, padding: "5px 8px" }} placeholder="0,00" value={vistoria} onChange={(e) => setVistoria(e.target.value)} autoFocus />
+          ? <CampoDinheiro style={{ ...inp, width: 120, padding: "5px 8px" }} valor={vistoria} aoMudar={setVistoria} autoFocus aria-label={`Preço da vistoria em ${empreendimento}`} />
           : (preco?.precoVistoria ? fmtReal(preco.precoVistoria) : <span style={{ color: "#9AA6B5" }}>—</span>)}
       </td>
       <td style={{ padding: "8px 10px" }}>
         {editando
-          ? <input type="number" min="0" step="0.01" style={{ ...inp, width: 120, padding: "5px 8px" }} placeholder="0,00" value={documentacao} onChange={(e) => setDocumentacao(e.target.value)} />
+          ? <CampoDinheiro style={{ ...inp, width: 120, padding: "5px 8px" }} valor={documentacao} aoMudar={setDocumentacao} aria-label={`Preço da documentação em ${empreendimento}`} />
           : (preco?.precoDocumentacao ? fmtReal(preco.precoDocumentacao) : <span style={{ color: "#9AA6B5" }}>—</span>)}
       </td>
       <td style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>
@@ -13711,7 +14598,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
       // Nome exibido: prioriza a grafia cadastrada em "Preço por empreendimento" (é a que a
       // Gerência definiu como padrão); sem isso, a primeira grafia que aparecer decide.
       cruzamento[k] = { chaveEmp, empreendimento: nomeCanonicoPorChave[chaveEmp] || bruto, servico,
-        qtd: 0, qtdPagos: 0, qtdGerencia: 0, qtdLancados: 0, cobrado: 0, recebido: 0,
+        qtd: 0, qtdPagos: 0, qtdGerencia: 0, qtdLancados: 0, cobrado: 0, recebido: 0, aReceber: 0, aMais: 0, antigaSemPagamento: 0,
         custo: 0, custoArt: 0, qtdArts: 0, lucroExtra: 0 };
     }
     return cruzamento[k];
@@ -13724,6 +14611,11 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     l.cobrado += f.valor;
     if (f.origemValor === "lancado") l.qtdLancados += 1;
     l.recebido += f.recebido;
+    l.aReceber += f.aReceber;
+    l.aMais += f.aMais;
+    /* Base antiga sem o pagamento anotado: conta na receita, não é dívida, e sem dizer isso
+       "receita − recebido" não fecharia com "a receber". */
+    if (ehHistorico(c)) l.antigaSemPagamento += Math.max(0, arred(f.valor - f.recebido));
     /* A ART da documentação custa quando é emitida (documentação pronta); paga antes disso,
        a receita já entra e o custo vem depois. */
     if (servico === "documentacao") { if (f.realizado) l.custo += artValor; return; }
@@ -13800,6 +14692,9 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
 
   const totalGeral = linhasFiltradas.reduce((s, l) => s + l.total, 0);
   const totalRecebido = linhasFiltradas.reduce((s, l) => s + l.recebido, 0);
+  const totalAReceber = arred(linhasFiltradas.reduce((s, l) => s + l.aReceber, 0));
+  const totalAMais = arred(linhasFiltradas.reduce((s, l) => s + l.aMais, 0));
+  const totalAntigaSemPagamento = arred(linhasFiltradas.reduce((s, l) => s + l.antigaSemPagamento, 0));
   const totalServicos = linhasFiltradas.reduce((s, l) => s + l.qtd, 0);
   const totalCusto = linhasFiltradas.reduce((s, l) => s + l.custo, 0);
   const totalLucro = totalGeral - totalCusto;
@@ -13901,8 +14796,15 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
               <KpiCard label="Lucro extra (vistoria da Gerência)" valor={fmtReal(totalLucroExtra)} cor="#2E7D32"
                 percentual={fmtPct(totalLucroExtra, totalLucro)} />
             )}
-            <KpiCard label="A receber" valor={fmtReal(totalGeral - totalRecebido)} cor="#B26A00" percentual={fmtPct(totalGeral - totalRecebido, totalGeral)} />
+            <KpiCard label="A receber" valor={fmtReal(totalAReceber)} cor="#B26A00" percentual={fmtPct(totalAReceber, totalGeral)} />
           </div>
+          {(totalAMais > 0 || totalAntigaSemPagamento > 0) && (
+            <p style={{ fontSize: 12.5, color: "#65758b", margin: "-6px 0 16px" }}>
+              Fora do "A receber":
+              {totalAntigaSemPagamento > 0 && <> {fmtReal(totalAntigaSemPagamento)} de serviços da base antiga sem o pagamento anotado (já recebidos).</>}
+              {totalAMais > 0 && <> {fmtReal(totalAMais)} pagos a mais por clientes, a devolver — veja em Agendamento › Cobrança.</>}
+            </p>
+          )}
 
           {barras.length > 0 && (
             <div style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 12, padding: "14px 16px", marginBottom: 16 }}>
@@ -13997,7 +14899,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
           )}
 
           <div style={{ marginTop: 12, fontSize: 12.5, color: "#65758b" }}>
-            A receber: <strong style={{ color: "#B26A00" }}>{fmtReal(totalGeral - totalRecebido)}</strong>
+            A receber: <strong style={{ color: "#B26A00" }}>{fmtReal(totalAReceber)}</strong>
           </div>
 
           {semPreco.length > 0 && (
@@ -14184,13 +15086,13 @@ function useRecebimentos() {
     return () => { recebimentosEstado.ouvintes.delete(ouvir); };
   }, []);
   const { token, contas, comprovantes, carregado } = recebimentosEstado;
-  const anexar = async (clienteId, arquivo) => {
+  const anexar = async (clienteId, arquivo, { confirmado = false } = {}) => {
     let dataUrl = await lerArquivoComoDataUrl(arquivo);
     let mimeType = arquivo.type || "application/pdf";
     /* Mesma redução do comprovante de despesa: print do Pix e foto de celular ficam legíveis em 1600px. */
     if (mimeType.startsWith("image/") && !/hei[cf]/.test(mimeType)) { dataUrl = await redimensionar(dataUrl, 1600); mimeType = "image/jpeg"; }
     const nome = mimeType === "image/jpeg" ? String(arquivo.name || "comprovante").replace(/\.[^.]+$/, "") + ".jpg" : arquivo.name;
-    const r = await apiFetch(`/api/clientes/${clienteId}/comprovantes`, { method: "POST", token, body: { nomeArquivo: nome, mimeType, arquivoBase64: dataUrl } });
+    const r = await apiFetch(`/api/clientes/${clienteId}/comprovantes`, { method: "POST", token, body: { nomeArquivo: nome, mimeType, arquivoBase64: dataUrl, confirmado } });
     recebimentosEstado.comprovantes = [r.comprovante, ...recebimentosEstado.comprovantes];
     avisarRecebimentos();
     return r.comprovante;
@@ -14382,30 +15284,33 @@ function useAvisoLimiteMei({ ativo, token, clientes, docs, precos, notify }) {
    - "cobrado" (competência): serviço REALIZADO ou JÁ PAGO, pela data do serviço (sem data
      agendada, a do pagamento). Agendado e pré-cadastro sem pagamento não são faturamento —
      antes entravam pelo preço de tabela e inflavam o MEI;
-   - "recebido" (caixa): o que entrou, pela data em que entrou. É o que bate com o extrato. Baixa
-     antiga, de antes de o sistema gravar a data do pagamento, cai na data do serviço (e a tela
-     diz quantas são, em semDataPagamento). */
+   - "recebido" (caixa): cada pagamento no mês em que entrou — o que veio em duas partes fica nos dois
+     meses —, e cada devolução como saída no mês dela. É o que bate com o extrato, e por isso conta
+     também o que entrou de um atendimento cancelado depois (deCancelados). Baixa antiga, de antes de o
+     sistema gravar a data do pagamento, cai na data do serviço (e a tela diz quantas são, em
+     semDataPagamento).
+   "lancamentos" é a lista por trás do total: { c, f, valor, dia, semData, pagamento }. */
 function receitaDoPeriodo({ clientes = [], docs = [], precos = [], receitas = [], periodo, base = "cobrado", aPartirDe = "" }) {
-  const precoPorChave = {};
-  precos.forEach((p) => { precoPorChave[normalizarChaveEmpreendimento(p.empreendimento)] = p; });
+  const precoPorChave = indexarPrecos(precos);
   const caixa = base === "recebido";
-  const fichas = clientes.filter((c) => c.status !== "Cancelado")
-    .map((c) => ({ c, f: fichaFinanceira(c, docDoCliente(c, docs), precoPorChave) }));
-  const dataQueVale = ({ f }) => (caixa ? f.dataPagamento || f.dataServico : f.dataServico || f.dataPagamento);
-  const noRecorte = (x) => dentroDoPeriodo(dataQueVale(x), periodo) && (!aPartirDe || String(dataQueVale(x)) >= aPartirDe);
-  const escolhidos = fichas.filter((x) => (caixa ? x.f.recebido > 0 : x.f.faturado) && noRecorte(x));
-  const valorFicha = (f) => (caixa ? f.recebido : f.valor);
-  const deAtendimentos = escolhidos.reduce((s, x) => s + valorFicha(x.f), 0);
-  const fichaPorId = {};
-  fichas.forEach((x) => { fichaPorId[x.c.id] = x.f; });
+  const fichas = clientes.map((c) => ({ c, f: fichaFinanceira(c, docDoCliente(c, docs), precoPorChave) }));
+  const todos = caixa
+    ? fichas.flatMap(({ c, f }) => (f.cancelado && !c.pagamentos?.length ? []
+      : movimentosDe(c, { recebido: f.recebido, dia: f.dataPagamento, forma: f.formaPagamento, conta: c.contaRecebimento }, diaLocalDe)
+        .map((p) => ({ c, f, valor: p.valor, dia: p.dia || f.dataServico, semData: !p.dia, pagamento: p }))))
+    : fichas.filter(({ f }) => f.faturado).map(({ c, f }) => ({ c, f, valor: f.valor, dia: f.dataServico || f.dataPagamento, semData: false, pagamento: null }));
+  const lancamentos = todos.filter((x) => dentroDoPeriodo(x.dia, periodo) && (!aPartirDe || String(x.dia) >= aPartirDe));
+  const deAtendimentos = arred(lancamentos.reduce((s, x) => s + x.valor, 0));
 
   const avulsas = receitas.filter((x) => dentroDoPeriodo(x.data, periodo) && (!aPartirDe || String(x.data) >= aPartirDe));
   const valorAvulsa = (x) => (caixa && !x.recebido ? 0 : Number(x.valor) || 0);
   const deAvulsas = avulsas.reduce((s, x) => s + valorAvulsa(x), 0);
   /* Valor de um atendimento na base escolhida — usado no rateio por serviço e empreendimento.
      Quem não entrou no recorte (ainda não faturado, ou de outro mês) vale zero aqui. */
-  const contados = new Set(escolhidos.map((x) => x.c.id));
-  const valorDe = (c) => (contados.has(c.id) && fichaPorId[c.id] ? valorFicha(fichaPorId[c.id]) : 0);
+  const valorPorCliente = new Map();
+  lancamentos.forEach((x) => valorPorCliente.set(x.c.id, (valorPorCliente.get(x.c.id) || 0) + x.valor));
+  const valorDe = (c) => valorPorCliente.get(c.id) || 0;
+  const atendimentos = [...new Map(lancamentos.map((x) => [x.c.id, x.c])).values()];
   /* O que está agendado no período e ainda não foi realizado: mostrado à parte, nunca somado. */
   const previsto = fichas.filter((x) => x.f.previsto && dentroDoPeriodo(x.f.dataServico, periodo))
     .reduce((s, x) => s + x.f.valor, 0);
@@ -14413,14 +15318,16 @@ function receitaDoPeriodo({ clientes = [], docs = [], precos = [], receitas = []
      mês a mês sem repetir a conta. Registro sem data fica só no total. */
   const porMes = {};
   const somarNoMes = (iso, v) => { const m = String(iso || "").slice(0, 7); if (/^\d{4}-\d{2}$/.test(m)) porMes[m] = (porMes[m] || 0) + v; };
-  escolhidos.forEach((x) => somarNoMes(dataQueVale(x), valorFicha(x.f)));
+  lancamentos.forEach((x) => somarNoMes(x.dia, x.valor));
   avulsas.forEach((x) => somarNoMes(x.data, valorAvulsa(x)));
   return {
     total: deAtendimentos + deAvulsas, deAtendimentos, deAvulsas, porMes,
-    atendimentos: escolhidos.map((x) => x.c), avulsas, valorDe, valorAvulsa, previsto,
-    vistorias: escolhidos.filter((x) => ehTrabalhoDeVistoria(x.c)).length,
-    semDataPagamento: caixa ? escolhidos.filter((x) => !x.f.dataPagamento).length : 0,
-    semValorLancado: caixa ? 0 : escolhidos.filter((x) => x.f.origemValor !== "lancado").length,
+    atendimentos, avulsas, valorDe, valorAvulsa, previsto, lancamentos,
+    vistorias: atendimentos.filter((c) => ehTrabalhoDeVistoria(c) && !STATUS_FORA_DO_FINANCEIRO.includes(c.status)).length,
+    semDataPagamento: lancamentos.filter((x) => x.semData).length,
+    semValorLancado: caixa ? 0 : lancamentos.filter((x) => x.f.origemValor !== "lancado").length,
+    deCancelados: caixa ? arred(lancamentos.filter((x) => x.f.cancelado).reduce((s, x) => s + x.valor, 0)) : 0,
+    devolvido: caixa ? arred(-lancamentos.filter((x) => x.valor < 0).reduce((s, x) => s + x.valor, 0)) : 0,
   };
 }
 
@@ -14549,7 +15456,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
   const atual = editando ? (fin.despesas.find((d) => d.id === inicial.id) || inicial) : null;
   const [f, setF] = useState(() => {
     const base = { ...DESPESA_VAZIA, data: Fin.hojeIso(), ...(inicial || {}) };
-    base.valor = base.valor === 0 && comDeslocamento ? "" : String(base.valor ?? "").replace(".", ",");
+    base.valor = base.valor == null || base.valor === "" || (Number(base.valor) === 0 && comDeslocamento) ? null : Number(base.valor);
     base.percentualEmpresarial = base.percentualEmpresarial == null ? "" : String(base.percentualEmpresarial);
     if (comDeslocamento) {
       base.categoria ||= "Deslocamento";
@@ -14578,8 +15485,9 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
   const clientesOrdenados = useMemo(() => clientes
     .filter((c) => c.status !== "Cancelado")
     .sort((a, b) => String(b.dataDesejada || "").localeCompare(String(a.dataDesejada || ""))), [clientes]);
-  const numero = (v) => { const n = Number(String(v ?? "").replace(/\./g, "").replace(",", ".")); return Number.isFinite(n) ? n : NaN; };
+  /* Litros, preço do litro e percentual têm casas decimais de verdade (5,890): aqui o ponto não é milhar. */
   const numeroSimples = (v) => { const n = Number(String(v ?? "").replace(",", ".")); return Number.isFinite(n) ? n : NaN; };
+  const km = (campo) => (f.deslocamento[campo] === "" || f.deslocamento[campo] == null ? null : Number(f.deslocamento[campo]));
 
   const escolherCliente = (id) => {
     const c = clientes.find((x) => x.id === id);
@@ -14588,25 +15496,26 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
 
   /* Prévia do cálculo da viagem, com a mesma regra da tela de Deslocamentos. */
   const previaDesl = comDeslocamento ? Fin.calculoDeslocamento({
-    valor: numero(f.valor) || 0, finalidade: f.finalidade, percentualEmpresarial: numeroSimples(f.percentualEmpresarial),
-    deslocamento: { kmInicial: numeroSimples(f.deslocamento.kmInicial), kmFinal: numeroSimples(f.deslocamento.kmFinal) },
+    valor: f.valor || 0, finalidade: f.finalidade, percentualEmpresarial: numeroSimples(f.percentualEmpresarial),
+    deslocamento: { kmInicial: km("kmInicial"), kmFinal: km("kmFinal") },
   }, Fin.custoMedioPorKm(fin.despesas.filter(Fin.ehDeslocamento))) : null;
   const completarAbastecimento = () => {
-    const extra = Fin.completarAbastecimento({ valor: numero(f.valor) || "", litros: f.deslocamento.litros, precoLitro: f.deslocamento.precoLitro });
-    if (extra.valor != null) set("valor", String(extra.valor).replace(".", ","));
+    const extra = Fin.completarAbastecimento({ valor: f.valor || "", litros: f.deslocamento.litros, precoLitro: f.deslocamento.precoLitro });
+    if (extra.valor != null) set("valor", extra.valor);
     if (extra.litros != null) setDesl("litros", String(extra.litros).replace(".", ","));
     if (extra.precoLitro != null) setDesl("precoLitro", String(extra.precoLitro).replace(".", ","));
   };
 
   const salvar = async () => {
     setErro("");
-    const valor = f.valor === "" && comDeslocamento ? 0 : numero(f.valor);
+    const valor = f.valor == null && comDeslocamento ? 0 : f.valor;
     if (!Number.isFinite(valor) || valor < 0 || (!comDeslocamento && valor === 0)) { setErro("Informe o valor."); return; }
     if (!f.categoria) { setErro("Escolha a categoria."); return; }
     if (comDeslocamento) {
-      const ini = numeroSimples(f.deslocamento.kmInicial), fim = numeroSimples(f.deslocamento.kmFinal);
-      if (f.deslocamento.kmInicial !== "" && f.deslocamento.kmFinal !== "" && fim < ini) { setErro("A quilometragem final é menor que a inicial."); return; }
-      if (valor === 0 && !(fim > ini)) { setErro("Informe o valor abastecido ou a quilometragem da viagem."); return; }
+      const ini = km("kmInicial"), fim = km("kmFinal");
+      if (Number.isNaN(ini) || Number.isNaN(fim)) { setErro("Confira a quilometragem."); return; }
+      if (ini != null && fim != null && fim < ini) { setErro("A quilometragem final é menor que a inicial."); return; }
+      if (valor === 0 && !(ini != null && fim > ini)) { setErro("Informe o valor abastecido ou a quilometragem da viagem."); return; }
     }
     const corpo = {
       ...f, valor,
@@ -14616,7 +15525,7 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
          de alguma coisa legível na linha. */
       descricao: f.descricao.trim() || [f.subcategoria || f.categoria, f.fornecedor].filter(Boolean).join(" — "),
       deslocamento: comDeslocamento ? Object.fromEntries(Object.entries(f.deslocamento).map(([k, v]) =>
-        [k, ["kmInicial", "kmFinal", "litros", "precoLitro"].includes(k) ? (v === "" ? null : numeroSimples(v)) : v])) : null,
+        [k, ["kmInicial", "kmFinal"].includes(k) ? km(k) : ["litros", "precoLitro"].includes(k) ? (v === "" ? null : numeroSimples(v)) : v])) : null,
     };
     delete corpo.anexos;
     setSalvando(true);
@@ -14703,9 +15612,8 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
           {/* 2. Valor */}
           <div style={cell()}>
             <label style={lab}>{comDeslocamento ? "Valor abastecido (R$) — deixe em branco se não abasteceu" : "Valor (R$)"}</label>
-            <input style={{ ...inp, fontSize: 20, fontWeight: 700 }} inputMode="decimal" placeholder="0,00" value={f.valor}
-              disabled={!!atual?.origem}
-              onChange={(e) => set("valor", e.target.value.replace(/[^\d,.]/g, ""))} />
+            <CampoDinheiro style={{ ...inp, fontSize: 20, fontWeight: 700 }} valor={f.valor} aoMudar={(v) => set("valor", v)}
+              disabled={!!atual?.origem} aria-label="Valor da despesa" />
             {atual?.origem && (
               <span style={{ fontSize: 11.5, color: "#2C75B5" }}>
                 Valor calculado pelo sistema ({ROTULO_ORIGEM_DESPESA[atual.origem] || atual.origem}). Nota e comprovante continuam editáveis.
@@ -14757,8 +15665,10 @@ function ModalDespesa({ inicial = null, modo = "despesa", fin, clientes = [], us
               <div style={grade}>
                 <Field label="Veículo" value={f.deslocamento.veiculo} onChange={(v) => setDesl("veiculo", v)} placeholder="Ex.: Onix placa ABC1D23" />
                 <Field label="Motorista" value={f.deslocamento.motorista} onChange={(v) => setDesl("motorista", v)} />
-                <Field label="Km inicial" value={f.deslocamento.kmInicial} onChange={(v) => setDesl("kmInicial", v.replace(/[^\d,.]/g, ""))} />
-                <Field label="Km final" value={f.deslocamento.kmFinal} onChange={(v) => setDesl("kmFinal", v.replace(/[^\d,.]/g, ""))} />
+                <div style={cell()}><label style={lab}>Km inicial</label>
+                  <CampoDinheiro unidade="km" style={inp} valor={km("kmInicial")} aoMudar={(v) => setDesl("kmInicial", v)} placeholder="Ex.: 45.230" aria-label="Km inicial" /></div>
+                <div style={cell()}><label style={lab}>Km final</label>
+                  <CampoDinheiro unidade="km" style={inp} valor={km("kmFinal")} aoMudar={(v) => setDesl("kmFinal", v)} placeholder="Ex.: 45.310" aria-label="Km final" /></div>
                 <Field label="Origem" value={f.deslocamento.origem} onChange={(v) => setDesl("origem", v)} />
                 <Field label="Destino" value={f.deslocamento.destino} onChange={(v) => setDesl("destino", v)} />
                 <Field label="Motivo da viagem" value={f.deslocamento.motivo} onChange={(v) => setDesl("motivo", v)} full />
@@ -15702,6 +16612,13 @@ function AbaFinIndicadores({ fin, clientes = [], docs = [], precos = [], token }
           {caixa.semDataPagamento} pagamento(s) antigo(s) sem data registrada caem na data do serviço. Os novos já gravam o dia em que o dinheiro entrou.
         </AvisoFin>
       )}
+      {(caixa.deCancelados !== 0 || caixa.devolvido > 0) && (
+        <AvisoFin tom="info">
+          No recebido do período:
+          {caixa.deCancelados !== 0 && <> {Fin.brl(caixa.deCancelados)} são de atendimentos cancelados (o dinheiro entrou na conta).</>}
+          {caixa.devolvido > 0 && <> Já descontados {Fin.brl(caixa.devolvido)} devolvidos a clientes.</>}
+        </AvisoFin>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12 }}>
         <KpiCard label="Faturado (realizado ou pago)" valor={Fin.brl(competencia.total)} Icon={TrendingUp} />
@@ -15963,14 +16880,14 @@ function AbaFinRelatorios({ fin, clientes = [], docs = [], precos = [], notify, 
 /* ============================================================
    Receitas — o Financeiro de sempre + o que não passa por vistoria
    ============================================================ */
-function CardOutrasReceitas({ fin }) {
-  const vazio = { data: Fin.hojeIso(), descricao: "", valor: "", servico: "Reforma", clienteNome: "", empreendimento: "", recebido: true, numeroNf: "", observacoes: "" };
+function CardOutrasReceitas({ fin, notify }) {
+  const vazio = { data: Fin.hojeIso(), descricao: "", valor: null, servico: "Reforma", clienteNome: "", empreendimento: "", recebido: true, numeroNf: "", observacoes: "" };
   const [f, setF] = useState(null);
   const [excluindo, setExcluindo] = useState(null);
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const salvar = async () => {
-    const valor = Number(String(f.valor).replace(/\./g, "").replace(",", "."));
-    if (await fin.salvarReceita({ ...f, valor }, f.id)) setF(null);
+    if (!(f.valor > 0)) { notify("Informe o valor da receita."); return; }
+    if (await fin.salvarReceita(f, f.id)) setF(null);
   };
   return (
     <Card icon={Wallet} titulo="Outras receitas (reformas, projetos, consultoria)">
@@ -15984,7 +16901,10 @@ function CardOutrasReceitas({ fin }) {
           <Grid>
             <Field label="Data" type="date" value={f.data} onChange={(v) => set("data", v)} />
             <Field label="Descrição" value={f.descricao} onChange={(v) => set("descricao", v)} />
-            <Field label="Valor (R$)" value={String(f.valor).replace(".", ",")} onChange={(v) => set("valor", v.replace(/[^\d,.]/g, ""))} />
+            <div style={cell()}>
+              <label style={lab}>Valor (R$)</label>
+              <CampoDinheiro style={inp} valor={f.valor} aoMudar={(v) => set("valor", v)} aria-label="Valor da receita" />
+            </div>
             <div style={cell()}>
               <label style={lab}>Serviço</label>
               <select style={inp} value={f.servico} onChange={(e) => set("servico", e.target.value)}>
@@ -16005,6 +16925,15 @@ function CardOutrasReceitas({ fin }) {
           </div>
         </div>
       )}
+      {fin.receitas.some((x) => x.conferirValor) && (
+        <div style={{ marginTop: 12 }}>
+          <AvisoFin tom="atencao">
+            <strong>Confira {fin.receitas.filter((x) => x.conferirValor).length} valor(es) abaixo.</strong> Até 26/12/2026, abrir uma receita com
+            centavos e salvar podia multiplicar o valor (R$ 1.500,55 virava R$ 150.055,00). Se estiver errado, corrija no lápis;
+            se estiver certo, toque em "O valor está certo".
+          </AvisoFin>
+        </div>
+      )}
       {fin.receitas.length > 0 && (
         <div style={{ overflowX: "auto", marginTop: 12 }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, minWidth: 560 }}>
@@ -16014,10 +16943,16 @@ function CardOutrasReceitas({ fin }) {
                   <td style={{ padding: "7px 8px", whiteSpace: "nowrap" }}>{Fin.dataBr(x.data)}</td>
                   <td style={{ padding: "7px 8px" }}><strong style={{ color: AZUL_MARINHO }}>{x.descricao}</strong>
                     <div style={{ fontSize: 11.5, color: "#65758b" }}>{[x.servico, x.clienteNome, x.empreendimento].filter(Boolean).join(" · ")}</div></td>
-                  <td style={{ padding: "7px 8px", textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>{Fin.brl(x.valor)}</td>
+                  <td style={{ padding: "7px 8px", textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>
+                    {Fin.brl(x.valor)}
+                    {x.conferirValor && (
+                      <button className="btn-mini" style={{ display: "block", marginLeft: "auto", marginTop: 4 }}
+                        onClick={async () => { if (await fin.salvarReceita({ valor: x.valor }, x.id)) notify("Valor conferido ✓"); }}>O valor está certo</button>
+                    )}
+                  </td>
                   <td style={{ padding: "7px 8px" }}>{x.recebido ? <SeloFin texto="Recebido" cor="#1B7F4B" fundo="#E6F4EC" /> : <SeloFin texto="A receber" cor="#B26A00" fundo="#FFF4E0" />}</td>
                   <td style={{ padding: "7px 8px", whiteSpace: "nowrap", textAlign: "right" }}>
-                    <button className="icon-btn" title="Editar" onClick={() => setF({ ...x })}><Edit3 size={14} color={AZUL_MEDIO} /></button>
+                    <button className="icon-btn" title="Editar" onClick={() => setF({ ...x, valor: Number(x.valor) || null })}><Edit3 size={14} color={AZUL_MEDIO} /></button>
                     <button className="icon-btn" title="Excluir" onClick={() => setExcluindo(x)}><Trash2 size={14} color="#C62828" /></button>
                   </td>
                 </tr>
@@ -16038,21 +16973,27 @@ function CardOutrasReceitas({ fin }) {
    O regime e o limite são o que a Gerência informa. Os campos do Simples Nacional ficam
    guardados para a próxima versão e não alimentam cálculo nenhum — o pedido é explícito:
    nada de decisão tributária automática. */
-function AbaFinConfig({ fin, clientes = [], docs = [], precos = [] }) {
+function AbaFinConfig({ fin, clientes = [], docs = [], precos = [], notify }) {
   const [f, setF] = useState(() => ({ regime: "MEI", limiteAnual: Fin.LIMITE_MEI_PADRAO, baseFaturamento: "cobrado", ...fin.config }));
   useEffect(() => { setF({ regime: "MEI", limiteAnual: Fin.LIMITE_MEI_PADRAO, baseFaturamento: "cobrado", ...fin.config }); }, [fin.config]);
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
-  const numOuVazio = (v) => (v === "" || v == null ? null : Number(String(v).replace(/\./g, "").replace(",", ".")));
+  const DINHEIRO = ["limiteAnual", "receita12Meses", "folhaPagamento", "proLabore", "dasEstimado"];
   const ano = new Date().getFullYear();
   const proporcional = Fin.limiteProporcionalMei(f.dataAbertura, ano, Number(f.limiteAnual) || Fin.LIMITE_MEI_PADRAO);
-  const salvar = () => fin.salvarConfig({
-    ...f,
-    limiteAnual: numOuVazio(f.limiteAnual), aliquotaEfetiva: numOuVazio(f.aliquotaEfetiva), receita12Meses: numOuVazio(f.receita12Meses),
-    folhaPagamento: numOuVazio(f.folhaPagamento), proLabore: numOuVazio(f.proLabore), fatorR: numOuVazio(f.fatorR), dasEstimado: numOuVazio(f.dasEstimado),
-  });
-  const campoNum = (rotulo, k, placeholder) => (
+  const salvar = () => {
+    const numeros = Object.fromEntries([...DINHEIRO, "aliquotaEfetiva", "fatorR"].map((k) => [k, lerValor(f[k])]));
+    if (Object.values(numeros).some(Number.isNaN)) { notify("Confira os números: um deles não deu para entender."); return; }
+    fin.salvarConfig({ ...f, ...numeros });
+  };
+  /* Alíquota e Fator R são percentual e fração (6,54 e 0,28): continuam em campo comum. */
+  const campoNum = (rotulo, k, placeholder) => (DINHEIRO.includes(k) ? (
+    <div style={cell()}>
+      <label style={lab}>{rotulo}</label>
+      <CampoDinheiro style={inp} valor={f[k] === "" || f[k] == null ? null : Number(f[k])} aoMudar={(v) => set(k, v)} placeholder={placeholder} aria-label={rotulo} />
+    </div>
+  ) : (
     <Field label={rotulo} value={f[k] == null ? "" : String(f[k]).replace(".", ",")} placeholder={placeholder} onChange={(v) => set(k, v.replace(/[^\d,.]/g, ""))} />
-  );
+  ));
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Configurações Fiscais</h2>
@@ -16119,14 +17060,12 @@ function AbaFinConfig({ fin, clientes = [], docs = [], precos = [] }) {
      antigo contava como recebido e o Setor de cobrança como em aberto — é a primeira coisa que
      fazia as contas não baterem. Marcar aqui grava no cadastro (sem inventar data);
    - pago sem data: baixa antiga, não dá para achar no extrato — informe o dia, se souber;
+   - pagou a mais, ou pagou e cancelou: dinheiro que pode ter de voltar para o cliente;
    - realizado sem valor lançado: entra pelo registro da vistoria ou pelo preço de tabela até alguém lançar;
    - realizado e não pago: o que está para receber, do mais antigo para o mais novo. */
 function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCliente, notify }) {
-  const precoPorChave = useMemo(() => {
-    const mapa = {};
-    precos.forEach((p) => { mapa[normalizarChaveEmpreendimento(p.empreendimento)] = p; });
-    return mapa;
-  }, [precos]);
+  const [perguntar, pergunta] = usePergunta();
+  const precoPorChave = useMemo(() => indexarPrecos(precos), [precos]);
   const linhas = useMemo(() => clientes.filter((c) => c.status !== "Cancelado").map((c) => {
     const doc = docDoCliente(c, docs);
     return { c, f: fichaFinanceira(c, doc, precoPorChave) };
@@ -16135,11 +17074,23 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
   const [trabalhando, setTrabalhando] = useState(false);
 
   const divergentes = linhas.filter((x) => x.f.divergente);
-  const semData = linhas.filter((x) => x.f.situacao !== "Pendente" && !x.f.dataPagamento && !ehHistorico(x.c));
+  /* A data falta em cada pagamento, não no cadastro: quem pagou em duas partes pode ter uma com e outra
+     sem. "p" é a linha do pagamento; null, a baixa antiga que não tem linha. */
+  const semData = linhas.filter((x) => !ehHistorico(x.c)).flatMap((x) => {
+    const semDia = (x.c.pagamentos || []).filter((p) => !p.pagoEm && p.valor > 0);
+    if (semDia.length) return semDia.map((p) => ({ ...x, p, chave: p.id, valor: p.valor }));
+    return !x.c.pagamentos?.length && x.f.recebido > 0 && !x.f.dataPagamento ? [{ ...x, p: null, chave: x.c.id, valor: x.f.recebido }] : [];
+  });
   const semValor = linhas.filter((x) => x.f.realizado && x.f.origemValor !== "lancado" && !ehHistorico(x.c));
-  const emAberto = linhas.filter((x) => x.f.faturado && x.f.aReceber > 0 && !ehHistorico(x.c))
-    .sort((a, b) => String(a.f.dataServico || "9999").localeCompare(String(b.f.dataServico || "9999")));
-  const totalAReceber = emAberto.reduce((soma, x) => soma + x.f.aReceber, 0);
+  /* O mesmo número do Setor de cobrança, de Receitas e dos Indicadores (contasAReceber). */
+  const receber = useMemo(() => contasAReceber(clientes, docs, precoPorChave), [clientes, docs, precoPorChave]);
+  const totalAReceber = receber.total;
+  const emAberto = [...receber.lista].sort((a, b) => String(a.f.dataServico || "9999").localeCompare(String(b.f.dataServico || "9999")));
+  const devolver = clientes.map((c) => ({ c, s: saldoDoCliente(c), cancelado: STATUS_FORA_DO_FINANCEIRO.includes(c.status) }))
+    .map((x) => ({ ...x, valor: x.cancelado ? x.s.recebido : x.s.aMais })).filter((x) => x.valor > 0);
+  const listaSemData = useListaLonga(semData, 100);
+  const listaSemValor = useListaLonga(semValor, 100);
+  const listaEmAberto = useListaLonga(emAberto, 100);
   const diasDesde = (iso) => {
     const p = partesDaData(iso);
     if (!p) return null;
@@ -16148,18 +17099,26 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
   };
 
   /* Pago com data desconhecida: pagoEm null de propósito — inventar "hoje" poria esse dinheiro
-     no caixa do mês errado. */
+     no caixa do mês errado. Sem valor lançado, vai junto o do registro da vistoria, para o pagamento
+     ter número. */
   const marcarPago = async (lista) => {
     setTrabalhando(true);
     let ok = 0;
-    for (const x of lista) { if (await updCliente(x.c.id, { pagamento: "Pago", pagoEm: null })) ok += 1; }
+    for (const x of lista) {
+      const valor = x.f.origemValor === "registro" ? { valorCobrado: x.f.valor } : {};
+      if (await updCliente(x.c.id, { ...valor, pagamento: "Pago", pagoEm: null })) ok += 1;
+    }
     setTrabalhando(false);
     notify(`${ok} cadastro(s) marcado(s) como pago ✓`);
   };
   const gravarData = async (x) => {
-    const dia = datas[x.c.id];
+    const dia = datas[x.chave];
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dia || ""))) { notify("Escolha a data do pagamento."); return; }
-    if (await updCliente(x.c.id, { pagoEm: dia })) notify("Data do pagamento gravada ✓");
+    if (!x.p) { if (await updCliente(x.c.id, { pagoEm: dia })) notify("Data do pagamento gravada ✓"); return; }
+    try {
+      await Pagamentos.corrigir(x.c.id, x.p.id, { valor: x.p.valor, pagoEm: dia, formaPagamento: x.p.forma || null, contaRecebimento: x.p.conta || null });
+      notify("Data do pagamento gravada ✓");
+    } catch (e) { notify(e.message); }
   };
 
   const th = { textAlign: "left", padding: "7px 9px", color: AZUL_MARINHO, borderBottom: `2px solid ${CINZA_BORDA}`, whiteSpace: "nowrap", fontSize: 12.5 };
@@ -16170,10 +17129,12 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
+      {pergunta}
       <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Conferência de pagamentos</h2>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12 }}>
         <KpiCard label='"Pago" só no registro' valor={divergentes.length} Icon={AlertTriangle} cor={divergentes.length ? "#C62828" : "#1B7F4B"} />
         <KpiCard label="Pago sem data" valor={semData.length} Icon={CalendarDays} cor={semData.length ? "#B26A00" : "#1B7F4B"} />
+        <KpiCard label="Pagou a mais ou cancelou" valor={devolver.length} Icon={Undo2} cor={devolver.length ? "#B26A00" : "#1B7F4B"} />
         <KpiCard label="Realizado sem valor lançado" valor={semValor.length} Icon={DollarSign} cor={semValor.length ? "#B26A00" : "#1B7F4B"} />
         <KpiCard label="A receber" valor={fmtReal(totalAReceber)} Icon={Clock} cor="#B26A00" percentual={`${emAberto.length} atendimento(s)`} />
       </div>
@@ -16202,7 +17163,7 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
               </table>
             </div>
             <button className="btn-solid" style={{ marginTop: 10, width: "auto" }} disabled={trabalhando}
-              onClick={() => { if (window.confirm(`Marcar os ${divergentes.length} cadastros como pagos? Faça isso só depois de conferir no extrato.`)) marcarPago(divergentes); }}>
+              onClick={async () => { if (await perguntar({ titulo: `Marcar os ${divergentes.length} como pagos?`, mensagem: "Faça isso só depois de conferir no extrato que o dinheiro de todos entrou.", confirmar: "Marcar todos" })) marcarPago(divergentes); }}>
               {trabalhando ? <Loader2 size={14} className="spin" /> : <Check size={14} />} Marcar todos como pagos
             </button>
           </>
@@ -16218,14 +17179,38 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
               <thead><tr>{["Cliente", "Data do serviço", "Recebido", "Data do pagamento", ""].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
-              <tbody>{semData.slice(0, 200).map((x) => (
-                <tr key={x.c.id}>
+              <tbody>{listaSemData.visiveis.map((x) => (
+                <tr key={x.chave}>
                   <td style={td}>{nome(x.c)}</td>
                   <td style={td}>{fmtData(x.f.dataServico)}</td>
-                  <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtReal(x.f.recebido)}</td>
-                  <td style={td}><input type="date" style={{ ...inp, padding: "5px 8px" }} max={hojeLocal()} value={datas[x.c.id] || ""}
-                    onChange={(e) => setDatas((d) => ({ ...d, [x.c.id]: e.target.value }))} /></td>
+                  <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtReal(x.valor)}{x.p?.forma ? <div style={{ fontSize: 11.5, color: "#65758b" }}>{x.p.forma}</div> : null}</td>
+                  <td style={td}><input type="date" style={{ ...inp, padding: "5px 8px" }} max={hojeLocal()} value={datas[x.chave] || ""} aria-label={`Data do pagamento de ${x.c.nome}`}
+                    onChange={(e) => setDatas((d) => ({ ...d, [x.chave]: e.target.value }))} /></td>
                   <td style={{ ...td, textAlign: "right" }}><button className="btn-mini" onClick={() => gravarData(x)}><Save size={12} /> Gravar</button></td>
+                </tr>
+              ))}</tbody>
+            </table>
+            {listaSemData.rodape}
+          </div>
+        )}
+      </Card>
+
+      <Card icon={Undo2} titulo={`Pagou a mais ou cancelou (${devolver.length})`}>
+        <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
+          Clientes de quem entrou mais do que foi cobrado, ou que pagaram e cancelaram. Devolveu? Registre em Agendamento › Cobrança, nas
+          abas "Pagou a mais" e "Cancelados com valor pago", com o botão <strong>Já devolvi</strong>. Se o dinheiro fica com a FN, não precisa fazer nada.
+        </p>
+        {devolver.length === 0 ? <p style={{ fontSize: 13, color: "#1B7F4B", margin: 0 }}>Nenhum caso. ✓</p> : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead><tr>{["Cliente", "Situação", "Cobrado", "Entrou", "Pode ter de voltar"].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <tbody>{devolver.map((x) => (
+                <tr key={x.c.id}>
+                  <td style={td}>{nome(x.c)}</td>
+                  <td style={td}><Selo valor={x.cancelado ? x.c.status : "Pagou a mais"} /></td>
+                  <td style={{ ...td, whiteSpace: "nowrap" }}>{x.s.cobrado == null ? "—" : fmtReal(x.s.cobrado)}</td>
+                  <td style={{ ...td, whiteSpace: "nowrap", color: "#1B7F4B" }}>{fmtReal(x.s.recebido)}</td>
+                  <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700, color: "#B26A00" }}>{fmtReal(x.valor)}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -16243,7 +17228,7 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
               <thead><tr>{["Cliente", "Data do serviço", "Valor usado hoje", "De onde vem"].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
-              <tbody>{semValor.slice(0, 200).map((x) => (
+              <tbody>{listaSemValor.visiveis.map((x) => (
                 <tr key={x.c.id}>
                   <td style={td}>{nome(x.c)}</td>
                   <td style={td}>{fmtData(x.f.dataServico)}</td>
@@ -16252,17 +17237,21 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
                 </tr>
               ))}</tbody>
             </table>
+            {listaSemValor.rodape}
           </div>
         )}
       </Card>
 
       <Card icon={Clock} titulo={`A receber (${emAberto.length}) — ${fmtReal(totalAReceber)}`}>
-        <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>Serviço realizado e ainda não quitado, do mais antigo para o mais novo.</p>
+        <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
+          Serviço realizado e ainda não quitado, do mais antigo para o mais novo. É o mesmo "A receber" do Setor de cobrança, de Receitas e dos
+          Indicadores: sem a base antiga e sem as vistorias que ainda não aconteceram.
+        </p>
         {emAberto.length === 0 ? <p style={{ fontSize: 13, color: "#1B7F4B", margin: 0 }}>Nada em aberto. ✓</p> : (
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
               <thead><tr>{["Cliente", "Data do serviço", "Há", "Valor", "Já entrou", "Falta"].map((h) => <th key={h} style={th}>{h}</th>)}</tr></thead>
-              <tbody>{emAberto.slice(0, 300).map((x) => {
+              <tbody>{listaEmAberto.visiveis.map((x) => {
                 const dias = diasDesde(x.f.dataServico);
                 return (
                   <tr key={x.c.id}>
@@ -16276,6 +17265,7 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
                 );
               })}</tbody>
             </table>
+            {listaEmAberto.rodape}
           </div>
         )}
       </Card>
@@ -16288,17 +17278,28 @@ function AbaConferenciaPagamentos({ clientes = [], docs = [], precos = [], updCl
    ============================================================
    O extrato da conta do Mercado Pago (lido da API dele, no servidor — /api/financeiro/conciliacao)
    lado a lado com o que o sistema registrou. O que precisa de alguém aparece primeiro:
-   - entrou sem link (Pix direto na chave da conta): diga de que cadastro é. A sugestão vem do CPF
-     do pagador, quando o Mercado Pago informa, de baixa à mão com o mesmo valor e do valor em
-     aberto na ficha;
-   - link pago sem baixa: o aviso do Mercado Pago (webhook) não chegou;
-   - estorno: o dinheiro voltou e o cadastro ainda diz Pago — o webhook não desfaz baixa;
+   - entrou sem link (Pix direto na chave da conta): diga de que cadastro é, ou que não é de cliente
+     (com o motivo). A sugestão vem do CPF do pagador, quando o Mercado Pago informa, de baixa à mão
+     com o mesmo valor e do valor em aberto na ficha;
+   - pago e fora do cadastro: o aviso do Mercado Pago (webhook) não chegou, ou alguém voltou o
+     cadastro para "Pendente";
+   - pagou a mais: o link antigo e o novo pagos, por exemplo. O servidor soma tudo o que entrou do
+     cliente e diz a sobra;
+   - estorno: o dinheiro voltou, e o servidor já ajustou o cadastro;
    - no sistema sem pagamento: baixa à mão como "Mercado Pago" que nenhum pagamento confirma.
    "Vincular" e "Dar baixa" mandam só o id do pagamento: valor e data o servidor confere no
-   Mercado Pago. A planilha do contador é a mesma conta do Financeiro (receitaDoPeriodo, caixa). */
+   Mercado Pago. Cadastro sem valor cobrado lançado pede esse valor antes (codigo "falta_valor"): sem
+   ele não dá para saber se o Pix quita tudo ou é uma parte. As pendências dos outros meses vêm de
+   /conciliacao/pendencias. A planilha do contador é a mesma conta do Financeiro (receitaDoPeriodo,
+   caixa), com uma linha por pagamento. */
 const FORMA_MERCADO_PAGO = {
   credit_card: "Cartão de crédito", debit_card: "Cartão de débito", account_money: "Saldo Mercado Pago",
   ticket: "Boleto", bank_transfer: "Transferência", atm: "Lotérica",
+};
+/* O estado de um pagamento que não está aprovado nem devolvido, em português. */
+const SITUACAO_MERCADO_PAGO = {
+  in_mediation: "Em disputa com o cliente", in_process: "Em análise no Mercado Pago", pending: "Aguardando o Mercado Pago",
+  authorized: "Autorizado, ainda não capturado", rejected: "Recusado",
 };
 const formaDoMercadoPago = (p) => (p.meio === "pix" ? "Pix" : FORMA_MERCADO_PAGO[p.forma] || p.forma || "—");
 const soDigitosDe = (s) => String(s || "").replace(/\D/g, "");
@@ -16346,6 +17347,8 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
   const [trabalhando, setTrabalhando] = useState(null);
   const [gerandoPlanilha, setGerandoPlanilha] = useState(false);
   const [zipando, setZipando] = useState(null);
+  const [porMes, setPorMes] = useState([]);
+  const [perguntar, pergunta] = usePergunta();
   const rec = useRecebimentos();
 
   /* O mês corrente vai só até hoje: o Mercado Pago não tem amanhã, e a planilha do mês aberto é parcial. */
@@ -16359,17 +17362,17 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
     const { de, ate } = intervalo(m);
     setCarregando(true);
     setFalha("");
-    try { setDados(await apiFetch(`/api/financeiro/conciliacao?de=${de}&ate=${ate}`, { token })); }
-    catch (e) { setDados(null); setFalha(e.message); }
+    try {
+      setDados(await apiFetch(`/api/financeiro/conciliacao?de=${de}&ate=${ate}`, { token }));
+      /* Pendência de mês passado ficava escondida até alguém abrir aquele mês. Vem depois da tela
+         pronta, porque são várias consultas ao Mercado Pago; se falhar, o mês aberto continua valendo. */
+      apiFetch("/api/financeiro/conciliacao/pendencias", { token }).then((r) => setPorMes(r.meses || []), () => {});
+    } catch (e) { setDados(null); setFalha(e.message); }
     setCarregando(false);
   };
   useEffect(() => { buscar(mes); }, [mes]);
 
-  const precoPorChave = useMemo(() => {
-    const mapa = {};
-    precos.forEach((p) => { mapa[normalizarChaveEmpreendimento(p.empreendimento)] = p; });
-    return mapa;
-  }, [precos]);
+  const precoPorChave = useMemo(() => indexarPrecos(precos), [precos]);
   const fichas = useMemo(() => clientes.filter((c) => c.status !== "Cancelado")
     .map((c) => ({ c, f: fichaFinanceira(c, docDoCliente(c, docs), precoPorChave) })), [clientes, docs, precoPorChave]);
 
@@ -16378,27 +17381,34 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
   const semCadastro = pagamentos.filter((p) => p.situacao === "sem_cadastro");
   const faltaBaixa = pagamentos.filter((p) => p.situacao === "falta_baixa");
   const estornos = pagamentos.filter((p) => p.situacao === "estornado");
-  const duplicados = pagamentos.filter((p) => p.situacao === "duplicado");
   const outros = pagamentos.filter((p) => p.situacao === "outro");
+  const naoSaoDeCliente = pagamentos.filter((p) => p.situacao === "nao_e_cliente");
+  /* Um cliente aparece uma vez, mesmo com dois pagamentos no mês. */
+  const pagaramAMais = [...new Map(pagamentos.filter((p) => p.sobra > 0).map((p) => [p.clienteId, p])).values()];
   const conferidos = pagamentos.filter((p) => p.situacao === "conferido" || p.situacao === "marketplace");
-  /* Contas conferidas pelo comprovante (a conta secundária): o que entrou nelas no mês, pela data do
-     pagamento — a mesma ficha do Financeiro em regime de caixa —, e quem está sem comprovante. */
-  const recebidosNoMes = fichas.filter(({ f }) => f.recebido > 0 && String(f.dataPagamento || "").startsWith(mes));
+  /* O que entrou no mês, pagamento por pagamento: a mesma conta do Financeiro em regime de caixa. */
+  const receitaDoMes = useMemo(() => {
+    const [ano, mm] = mes.split("-").map(Number);
+    return receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo: { granularidade: "mes", ano, indice: mm - 1 }, base: "recebido" });
+  }, [clientes, docs, precos, fin.receitas, mes]);
+  /* Contas conferidas pelo comprovante (a conta secundária): o que entrou nelas no mês, e quem está
+     sem comprovante — um para cada pagamento, não um por cliente. */
   const idsPorComprovante = new Set(rec.contasPorComprovante.map((c) => c.id));
-  const naContaSecundaria = recebidosNoMes.filter(({ c }) => idsPorComprovante.has(c.contaRecebimento))
-    .sort((a, b) => String(a.f.dataPagamento).localeCompare(String(b.f.dataPagamento)));
-  const semComprovante = naContaSecundaria.filter(({ c }) => rec.comprovantesDe(c.id).length === 0);
+  const naContaSecundaria = receitaDoMes.lancamentos.filter((x) => x.valor > 0 && idsPorComprovante.has(x.pagamento.conta))
+    .sort((a, b) => String(a.dia).localeCompare(String(b.dia)));
+  const semComprovante = naContaSecundaria.filter(({ c }) => rec.comprovantesDe(c.id).length < Math.max(1, pagamentosPorComprovante(c, rec.contas).length));
   /* O recebido do mês por conta. "Conta não informada" é baixa antiga, ou forma que não pediu
      conta (boleto, cartão): só aparece para ninguém achar que o total sumiu. */
+  const contaDoPagamento = (p) => (p.conta ? rec.nomeDaConta(p.conta) || "Conta removida"
+    : p.forma === "Mercado Pago" ? rec.nomeDaConta(CONTA_MP_PJ) || "Mercado Pago PJ (CNPJ)" : "");
   const totalPorConta = {};
-  recebidosNoMes.forEach(({ c, f }) => {
-    const chave = c.contaRecebimento ? (rec.nomeDaConta(c.contaRecebimento) || "Conta removida")
-      : c.formaPagamento === "Mercado Pago" ? rec.nomeDaConta(CONTA_MP_PJ) || "Mercado Pago PJ (CNPJ)"
-      : c.formaPagamento === "Dinheiro" ? "Dinheiro" : "Conta não informada";
-    totalPorConta[chave] = (totalPorConta[chave] || 0) + f.recebido;
+  receitaDoMes.lancamentos.forEach(({ valor, pagamento }) => {
+    const chave = contaDoPagamento(pagamento) || (pagamento.forma === "Dinheiro" ? "Dinheiro" : "Conta não informada");
+    totalPorConta[chave] = arred((totalPorConta[chave] || 0) + valor);
   });
-  const pendencias = semCadastro.length + faltaBaixa.length + duplicados.length + soNoSistema.length
-    + estornos.filter((p) => p.pagoNoCadastro).length + semComprovante.length;
+  const pendencias = semCadastro.length + faltaBaixa.length + soNoSistema.length + pagaramAMais.length + semComprovante.length;
+  const outrosMeses = porMes.filter((m) => m.mes !== mes && m.quantidade > 0);
+  const nomeDoMes = (m) => `${MESES_LONGOS[Number(m.slice(5)) - 1]}/${m.slice(0, 4)}`;
   const porForma = {};
   pagamentos.filter((p) => p.status === "approved").forEach((p) => { const k = formaDoMercadoPago(p); porForma[k] = (porForma[k] || 0) + p.valor; });
 
@@ -16444,13 +17454,35 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
       || (digitos.length >= 4 && soDigitosDe(c.cpf).includes(digitos))).slice(0, 8);
   };
 
-  const registrar = async (p, clienteId) => {
+  const registrar = async (p, clienteId, valorCobrado) => {
     setTrabalhando(p.id);
     try {
-      await apiFetch("/api/financeiro/conciliacao/baixar", { method: "POST", token, body: { paymentId: p.id, clienteId: clienteId || undefined } });
+      await apiFetch("/api/financeiro/conciliacao/baixar", { method: "POST", token, body: { paymentId: p.id, clienteId: clienteId || undefined, valorCobrado } });
       notify(clienteId ? "Pagamento vinculado ao cadastro ✓" : "Baixa registrada ✓");
       await Promise.all([buscar(), recarregarClientes ? recarregarClientes() : null]);
-    } catch (e) { notify(`Não foi possível registrar: ${e.message}`); }
+    } catch (e) {
+      setTrabalhando(null);
+      if (e.corpo?.codigo !== "falta_valor" || valorCobrado) { notify(`Não foi possível registrar: ${e.message}`); return; }
+      const ficha = fichas.find((x) => x.c.id === clienteId)?.f;
+      const combinado = await perguntar({ titulo: "Quanto foi cobrado?", mensagem: e.message, pedirValor: "Valor combinado com o cliente (R$)", valorInicial: ficha?.valor > 0 ? ficha.valor : p.valor, confirmar: "Vincular" });
+      if (combinado) await registrar(p, clienteId, combinado);
+      return;
+    }
+    setTrabalhando(null);
+  };
+  /* Dinheiro próprio, venda de equipamento, empréstimo: sai da pendência com o motivo, e dá para voltar. */
+  const marcarFora = async (p, desfazer = false) => {
+    const motivo = desfazer ? null : await perguntar({
+      titulo: "Não é de cliente?", mensagem: `${fmtReal(p.valor)} de ${fmtDataHora(p.aprovadoEm)} sai da lista do que falta conferir e não conta como receita de vistoria.`,
+      pedirMotivo: "O que é este dinheiro? (ex.: dinheiro próprio, venda de equipamento)", confirmar: "Não é de cliente",
+    });
+    if (!desfazer && !motivo) return;
+    setTrabalhando(p.id);
+    try {
+      await apiFetch("/api/financeiro/conciliacao/nao-e-cliente", { method: "POST", token, body: desfazer ? { paymentId: p.id, desfazer: true } : { paymentId: p.id, motivo } });
+      notify(desfazer ? "Voltou para a lista ✓" : "Anotado ✓");
+      await buscar();
+    } catch (e) { notify(`Não foi possível gravar: ${e.message}`); }
     setTrabalhando(null);
   };
 
@@ -16458,31 +17490,23 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
      conta, dinheiro) mais as outras receitas recebidas — a mesma conta do Financeiro em regime de
      caixa —, com a tarifa e o número do pagamento do Mercado Pago quando houver. */
   const baixarPlanilha = async () => {
-    const [ano, mm] = mes.split("-").map(Number);
     setGerandoPlanilha(true);
     try {
       const r = await apiFetch("/api/cobrancas", { token });
-      const doMp = {};
-      (r.cobrancas || []).filter((b) => b.status === "paga").forEach((b) => {
-        const x = doMp[b.clienteId] || (doMp[b.clienteId] = { taxa: 0, ids: [] });
-        x.taxa += Number(b.taxa) || 0;
-        if (b.mpPaymentId) x.ids.push(b.mpPaymentId);
-      });
-      const receita = receitaDoPeriodo({ clientes, docs, precos, receitas: fin.receitas, periodo: { granularidade: "mes", ano, indice: mm - 1 }, base: "recebido" });
-      const arred = (v) => Math.round((Number(v) || 0) * 100) / 100;
-      const linhas = receita.atendimentos.map((c) => {
-        const f = fichaFinanceira(c, docDoCliente(c, docs), precoPorChave);
-        const mp = doMp[c.id];
-        const valor = arred(receita.valorDe(c));
+      const cobrancaPorId = new Map((r.cobrancas || []).map((b) => [b.id, b]));
+      const receita = receitaDoMes;
+      const linhas = receita.lancamentos.map(({ c, f, valor, dia, pagamento: p }) => {
+        const devolucao = valor < 0;
+        const mp = !devolucao && p.cobrancaId ? cobrancaPorId.get(p.cobrancaId) : null;
         const taxa = arred(mp?.taxa);
         const comprovantes = rec.comprovantesDe(c.id).length;
         return {
-          data: f.dataPagamento || f.dataServico, cliente: c.nome, documento: c.cpf, servico: c.servico || "",
-          empreendimento: [c.empreendimento, c.blocoTorre].filter(Boolean).join(" · "), forma: f.formaPagamento || (mp ? "Mercado Pago" : ""),
+          data: dia, cliente: c.nome, documento: c.cpf, servico: `${c.servico || ""}${f.cancelado ? " (cancelado)" : ""}`,
+          empreendimento: [c.empreendimento, c.blocoTorre].filter(Boolean).join(" · "), forma: p.forma || "",
           /* Em que extrato o contador procura: a conta da baixa, ou a PJ quando veio pelo Mercado Pago. */
-          conta: rec.nomeDaConta(c.contaRecebimento) || (mp || f.formaPagamento === "Mercado Pago" ? rec.nomeDaConta(CONTA_MP_PJ) || "Mercado Pago PJ (CNPJ)" : ""),
-          comprovante: comprovantes ? `Sim (${comprovantes})` : mp ? "Mercado Pago" : "Não",
-          valor, taxa, liquido: arred(valor - taxa), ids: (mp?.ids || []).join(", "), origem: "Atendimento",
+          conta: contaDoPagamento(p),
+          comprovante: devolucao ? "" : p.mpPaymentId ? "Mercado Pago" : comprovantes ? `Sim (${comprovantes})` : "Não",
+          valor, taxa, liquido: arred(valor - taxa), ids: p.mpPaymentId || "", origem: devolucao ? "Devolução ao cliente" : "Atendimento",
         };
       });
       receita.avulsas.filter((x) => receita.valorAvulsa(x) > 0).forEach((x) => linhas.push({
@@ -16507,19 +17531,21 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
   /* Os comprovantes do Pix do mês num ZIP, uma pasta por conta — o que o contador pede junto com
      a planilha. Um por vez, como o ZIP de despesas: em paralelo o Drive devolve erro de cota. */
   const baixarComprovantesDoMes = async () => {
-    const lista = recebidosNoMes.flatMap(({ c, f }) => rec.comprovantesDe(c.id).map((a) => ({ c, f, a })));
+    /* Uma vez por cliente: quem pagou em duas partes no mês teria os mesmos arquivos em dobro. */
+    const entradas = [...new Map(receitaDoMes.lancamentos.filter((x) => x.valor > 0).map((x) => [x.c.id, x])).values()];
+    const lista = entradas.flatMap((x) => rec.comprovantesDe(x.c.id).map((a) => ({ ...x, a })));
     if (!lista.length) { notify("Nenhum comprovante anexado aos recebimentos deste mês."); return; }
     const limpo = (s) => String(s || "").replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 80);
     setZipando({ feito: 0, total: lista.length });
     const arquivos = [];
     let falhas = 0;
-    for (const [i, { c, f, a }] of lista.entries()) {
+    for (const [i, { c, valor, dia, pagamento, a }] of lista.entries()) {
       try {
         const blob = await rec.baixar(a);
         const extensao = (String(a.nomeArquivo).match(/\.[a-z0-9]{2,5}$/i)?.[0] || (a.mimeType === "application/pdf" ? ".pdf" : ".jpg")).toLowerCase();
-        const conta = limpo(rec.nomeDaConta(c.contaRecebimento) || "Conta não informada");
+        const conta = limpo(contaDoPagamento(pagamento) || "Conta não informada");
         arquivos.push({
-          caminho: `${conta}/${f.dataPagamento} - ${limpo(c.nome)} - ${fmtReal(f.recebido).replace(/\s/g, " ")} - ${i + 1}${extensao}`,
+          caminho: `${conta}/${dia} - ${limpo(c.nome)} - ${fmtReal(valor).replace(/\s/g, " ")} - ${i + 1}${extensao}`,
           dados: new Uint8Array(await blob.arrayBuffer()),
         });
       } catch { falhas += 1; }
@@ -16556,6 +17582,7 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
+      {pergunta}
       <h2 style={{ margin: 0, fontSize: 18, color: AZUL_MARINHO }}>Conciliação Mercado Pago</h2>
       <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>
         O que entrou na conta do Mercado Pago da FN, conferido com os cadastros. Pagamento por link entra sozinho; o que entrou sem link
@@ -16591,8 +17618,18 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
             <KpiCard label="Entrou no Mercado Pago" valor={fmtReal(dados.totais.bruto)} Icon={DollarSign} percentual={`${dados.totais.quantidade} pagamento(s)`} />
             <KpiCard label="Tarifas do Mercado Pago" valor={fmtReal(dados.totais.taxa)} Icon={Receipt} cor="#B26A00" />
             <KpiCard label="Caiu na conta (líquido)" valor={fmtReal(dados.totais.liquido)} Icon={Wallet} cor="#1B7F4B" />
-            <KpiCard label="Precisa de conferência" valor={pendencias} Icon={AlertTriangle} cor={pendencias ? "#C62828" : "#1B7F4B"} />
+            <KpiCard label={`Precisa de conferência em ${nomeDoMes(mes)}`} valor={pendencias} Icon={AlertTriangle} cor={pendencias ? "#C62828" : "#1B7F4B"} />
           </div>
+          {outrosMeses.length > 0 && (
+            <AvisoFin tom="atencao">
+              Também falta conferir em outros meses:{" "}
+              {outrosMeses.map((m) => (
+                <button key={m.mes} className="btn-mini" style={{ margin: "2px 6px 2px 0" }} onClick={() => setMes(m.mes)}>
+                  {nomeDoMes(m.mes)}: {m.quantidade} ({fmtReal(m.valor)})
+                </button>
+              ))}
+            </AvisoFin>
+          )}
           {Object.keys(porForma).length > 0 && (
             <p style={{ fontSize: 12.5, color: "#4a5a70", margin: 0 }}>
               {Object.entries(porForma).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${fmtReal(v)}`).join(" · ")}
@@ -16643,26 +17680,37 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
                         ))}
                       </div>
                     )}
-                    <button className="btn-solid" style={{ marginTop: 6, width: "auto" }} disabled={!escolhido || trabalhando === p.id}
-                      onClick={() => { if (window.confirm(`Vincular ${fmtReal(p.valor)} ao cadastro de ${escolhido.nome}?`)) registrar(p, escolhido.id); }}>
-                      {trabalhando === p.id ? <Loader2 size={13} className="spin" /> : <Link2 size={13} />} {escolhido ? `Vincular a ${escolhido.nome}` : "Escolha o cadastro"}
-                    </button>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+                      <button className="btn-solid" style={{ width: "auto" }} disabled={!escolhido || trabalhando === p.id}
+                        onClick={async () => { if (await perguntar({ titulo: "Vincular este pagamento?", mensagem: `${fmtReal(p.valor)} entra no cadastro de ${escolhido.nome}${escolhido.empreendimento ? ` (${escolhido.empreendimento})` : ""}.`, confirmar: "Vincular" })) registrar(p, escolhido.id); }}>
+                        {trabalhando === p.id ? <Loader2 size={13} className="spin" /> : <Link2 size={13} />} {escolhido ? `Vincular a ${escolhido.nome}` : "Escolha o cadastro"}
+                      </button>
+                      <button className="btn-mini" style={{ background: "#fff", color: "#4a5a70", border: `1px solid ${CINZA_BORDA}` }} disabled={trabalhando === p.id} onClick={() => marcarFora(p)}>
+                        Não é de cliente
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
             }))}
           </Card>
 
-          <Card icon={Clock} titulo={`Pago pelo link, sem baixa no sistema (${faltaBaixa.length})`}>
+          <Card icon={Clock} titulo={`Pago no Mercado Pago, sem baixa no cadastro (${faltaBaixa.length})`}>
             <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
-              O cliente pagou o link, mas o aviso do Mercado Pago não chegou ao sistema. "Dar baixa" faz o que o aviso faria.
+              O cliente pagou, mas o aviso do Mercado Pago não chegou ao sistema, ou alguém voltou o cadastro para "Pendente". "Dar baixa"
+              registra o pagamento com a data e o valor certos.
             </p>
-            {faltaBaixa.length === 0 ? nadaA("Todos os links pagos já têm baixa.") : tabela(["Data", "Valor", "Cadastro", ""], faltaBaixa.map((p) => (
+            {faltaBaixa.length === 0 ? nadaA("Tudo o que foi pago está no cadastro.") : tabela(["Data", "Valor", "Cadastro", ""], faltaBaixa.map((p) => (
               <tr key={p.id}>
                 <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)}</td>
                 <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700 }}>{fmtReal(p.valor)}</td>
                 <td style={td}>
                   {cadastro(p)}
+                  {p.cadastroReaberto && (
+                    <div style={{ fontSize: 11.5, color: "#A12020" }}>
+                      Este pagamento já estava no cadastro, e alguém o voltou para "Pendente". O dinheiro continua na conta.
+                    </div>
+                  )}
                   {p.linkCancelado && (
                     <div style={{ fontSize: 11.5, color: "#A12020" }}>
                       O link tinha sido cancelado por uma baixa à mão. Confira se o cliente não pagou duas vezes antes de dar baixa.
@@ -16678,25 +17726,34 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
             )))}
           </Card>
 
-          {(estornos.length > 0 || duplicados.length > 0 || outros.length > 0) && (
-            <Card icon={Undo2} titulo={`Estornos e casos para olhar (${estornos.length + duplicados.length + outros.length})`}>
+          {pagaramAMais.length > 0 && (
+            <Card icon={Undo2} titulo={`Pagaram a mais (${pagaramAMais.length})`}>
+              <p style={{ fontSize: 13, color: "#65758b", margin: "0 0 10px" }}>
+                Somando tudo o que entrou destes clientes, passou do que foi cobrado — pagaram duas vezes, ou o link antigo e o novo. Devolva
+                a diferença pelo painel do Mercado Pago (o sistema anota sozinho) ou por Pix, e aí registre em Agendamento › Cobrança › "Pagou a mais".
+              </p>
+              {tabela(["Último pagamento", "Cadastro", "A devolver"], pagaramAMais.map((p) => (
+                <tr key={p.clienteId}>
+                  <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)} · {fmtReal(p.valor)}</td>
+                  <td style={td}>{cadastro(p)}</td>
+                  <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700, color: "#B26A00" }}>{fmtReal(p.sobra)}</td>
+                </tr>
+              )))}
+            </Card>
+          )}
+
+          {(estornos.length > 0 || outros.length > 0) && (
+            <Card icon={Undo2} titulo={`Devolvidos e casos para olhar (${estornos.length + outros.length})`}>
               <div style={{ display: "grid", gap: 8 }}>
-                {estornos.filter((p) => p.pagoNoCadastro).length > 0 && (
-                  <AvisoFin tom="erro">
-                    Dinheiro devolvido ao cliente e o cadastro ainda diz Pago. Ajuste no Setor de cobrança (Pendente ou Parcial), senão o
-                    Financeiro conta uma receita que voltou.
-                  </AvisoFin>
+                {estornos.length > 0 && (
+                  <AvisoFin tom="info">O que o Mercado Pago devolveu ao cliente já saiu do recebido no cadastro dele, no dia da devolução.</AvisoFin>
                 )}
-                {duplicados.length > 0 && (
-                  <AvisoFin tom="atencao">O mesmo link foi pago duas vezes. Devolva o pagamento repetido pelo painel do Mercado Pago.</AvisoFin>
-                )}
-                {tabela(["Data", "Valor", "Situação", "Cadastro"], [...estornos, ...duplicados, ...outros].map((p) => (
+                {tabela(["Data", "Valor", "Situação", "Cadastro"], [...estornos, ...outros].map((p) => (
                   <tr key={p.id}>
                     <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)}</td>
                     <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtReal(p.valor)}</td>
                     <td style={td}>
-                      {p.situacao === "estornado" ? `Estornado${p.valorEstornado ? ` (${fmtReal(p.valorEstornado)})` : ""}` : p.situacao === "duplicado" ? "Pago duas vezes" : p.status}
-                      {p.pagoNoCadastro && <div style={{ fontSize: 11.5, color: "#A12020" }}>ainda Pago no cadastro</div>}
+                      {p.situacao === "estornado" ? `Devolvido${p.valorEstornado ? ` (${fmtReal(p.valorEstornado)})` : ""}` : SITUACAO_MERCADO_PAGO[p.status] || p.status}
                     </td>
                     <td style={td}>{p.clienteNome ? cadastro(p) : quemPagou(p)}</td>
                   </tr>
@@ -16719,6 +17776,21 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
               </tr>
             )))}
           </Card>
+
+          {naoSaoDeCliente.length > 0 && (
+            <Card icon={Wallet} titulo={`Não são de cliente (${naoSaoDeCliente.length})`}>
+              {tabela(["Data", "Valor", "O que é", ""], naoSaoDeCliente.map((p) => (
+                <tr key={p.id}>
+                  <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtDataHora(p.aprovadoEm)}</td>
+                  <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtReal(p.valor)}</td>
+                  <td style={td}>{p.motivoFora}<div style={{ fontSize: 11.5, color: "#65758b" }}>{[p.foraPor, p.foraEm ? fmtDataHora(p.foraEm) : ""].filter(Boolean).join(" · ")}</div></td>
+                  <td style={{ ...td, textAlign: "right" }}>
+                    <button className="btn-mini" disabled={trabalhando === p.id} onClick={() => marcarFora(p, true)}><Undo2 size={12} /> É de cliente</button>
+                  </td>
+                </tr>
+              )))}
+            </Card>
+          )}
 
           <Card icon={Check} titulo={`Conferidos (${conferidos.length})`}>
             {conferidos.length === 0 ? <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>Nenhum pagamento conferido neste mês.</p> : (
@@ -16764,13 +17836,13 @@ function AbaConciliacaoMercadoPago({ token, fin, clientes = [], docs = [], preco
             </div>
           )}
           {naContaSecundaria.length === 0 ? <p style={{ fontSize: 13, color: "#65758b", margin: 0 }}>Nenhum recebimento nessas contas neste mês.</p>
-            : tabela(["Pago em", "Valor", "Cadastro", "Conta", "Comprovante"], naContaSecundaria.map(({ c, f }) => (
-              <tr key={c.id}>
-                <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtData(f.dataPagamento)}</td>
-                <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700 }}>{fmtReal(f.recebido)}</td>
+            : tabela(["Pago em", "Valor", "Cadastro", "Conta", "Comprovante"], naContaSecundaria.map(({ c, valor, dia, pagamento }) => (
+              <tr key={pagamento.id}>
+                <td style={{ ...td, whiteSpace: "nowrap" }}>{fmtData(dia)}</td>
+                <td style={{ ...td, whiteSpace: "nowrap", fontWeight: 700 }}>{fmtReal(valor)}</td>
                 <td style={td}>{cadastro({ clienteNome: c.nome, servico: c.servico, empreendimento: [c.empreendimento, c.blocoTorre].filter(Boolean).join(" · ") })}</td>
-                <td style={td}>{rec.nomeDaConta(c.contaRecebimento)}</td>
-                <td style={{ ...td, minWidth: 220 }}><BlocoComprovanteRecebimento cliente={c} podeAgir notify={notify} /></td>
+                <td style={td}>{rec.nomeDaConta(pagamento.conta)}</td>
+                <td style={{ ...td, minWidth: 220 }}><BlocoComprovanteRecebimento cliente={c} podeAgir notify={notify} perguntar={perguntar} /></td>
               </tr>
             )))}
         </Card>
@@ -16853,7 +17925,7 @@ function AbaFinanceiroDespesas({ sub, fin, clientes = [], docs = [], precos = []
   if (sub === "fin-ia") return <AbaCreditosIA apiFetch={apiFetch} token={token} notify={notify} />;
   if (sub === "fin-config") return (
     <div style={{ display: "grid", gap: 16 }}>
-      <AbaFinConfig fin={fin} clientes={clientes} docs={docs} precos={precos} />
+      <AbaFinConfig fin={fin} clientes={clientes} docs={docs} precos={precos} notify={notify} />
       <CardValoresCustos token={token} apiFetch={apiFetch} notify={notify} />
       <CardContasRecebimento notify={notify} />
     </div>
@@ -17080,7 +18152,8 @@ function AbaGerenciaIndicadores({ clientes = [], docs = [], precos = [], usuario
   /* Cancelamento se mede sobre o que foi pedido, e "ativos" já vem sem os cancelados. A base antiga
      só trouxe serviço prestado: entraria só no total e faria a taxa parecer menor. */
   const pedidosDoPeriodo = clientes.filter((c) => ehTrabalhoDeVistoria(c) && !ehHistorico(c) && origem !== "historico" && dentroDoPeriodo(dataDeReferencia(c, docs), periodo));
-  const aReceberTotal = useMemo(() => resumirAtendimentos(ativos, docs, precoPorChave, PERIODO_TUDO).aReceber, [ativos, docs, precoPorChave]);
+  /* O número único do sistema (contasAReceber), sem depender do filtro de período nem de origem. */
+  const aReceberTotal = useMemo(() => contasAReceber(clientes, docs, precoPorChave).total, [clientes, docs, precoPorChave]);
   const agora = new Date();
   const hojeISO = paraChaveISO(agora);
   const limiteFuturo = paraChaveISO(new Date(agora.getFullYear(), agora.getMonth() + MESES_DATA_DISTANTE, agora.getDate()));
@@ -18236,7 +19309,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, perfil,
       <div style={{ display: "grid", gap: 16 }}>
         <AbaGerenciaFinanceiro docs={docs} clientes={clientes} precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef}
           adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} usuarios={usuarios} token={token} />
-        {fin && <CardOutrasReceitas fin={fin} />}
+        {fin && <CardOutrasReceitas fin={fin} notify={notify} />}
       </div>
     );
   }
@@ -18960,7 +20033,7 @@ function CartaoAtendimentoCliente({ doc, cpf, notify, emailConhecido }) {
 
   return (
     <>
-      {doc.status === "Laudo enviado por e-mail" && (
+      {(doc.laudoDisponivel || doc.status === "Laudo enviado por e-mail") && (
         <AcessoLaudoFinal cpf={cpf} notify={notify} aoDescobrirFoto={setFotoCliente} emailConhecido={emailConhecido} />
       )}
       {doc.status === STATUS_DOC_CONCLUIDA && <AcessoDocumentosArt cpf={cpf} notify={notify} emailConhecido={emailConhecido} />}
@@ -19326,6 +20399,7 @@ STATUS_COR["Vistoria agendada"] = { cor: "#6A3FB2", bg: "#F1EBFB" };
 STATUS_COR["Laudo em análise"] = { cor: "#B26A00", bg: "#FFF4E0" };
 /* Rótulo que o cliente vê no lugar de "Laudo em análise" — ver ROTULO_PUBLICO no backend. */
 STATUS_COR["Vistoria realizada"] = { cor: "#2E7D32", bg: "#E6F4EA" };
+STATUS_COR["Laudo disponível"] = { cor: "#2E7D32", bg: "#E6F4EA" }; // aprovado, com o e-mail ainda por sair
 STATUS_COR["Laudo enviado por e-mail"] = { cor: "#2E7D32", bg: "#E6F4EA" };
 STATUS_COR["Cancelado"] = { cor: "#C62828", bg: "#FCEAEA" };
 /* Etapas operacionais da vistoria (ETAPAS_VISTORIA), usadas nos indicadores do Agendamento. */
@@ -19530,7 +20604,8 @@ function temComissao(v) {
    preço de venda online, que esse sim é numérico. */
 function precoParaNumero(valor) {
   if (valor === null || valor === undefined || valor === "") return null;
-  const n = parseFloat(String(valor).replace(/[^0-9,.-]/g, "").replace(/\.(?=.*\.)/g, "").replace(",", "."));
+  /* "a partir de R$ 1.500" → 1500: tira o texto e lê com a regra única (lerValor). */
+  const n = lerValor(String(valor).replace(/[^0-9,.]/g, "").replace(/^[.,]+|[.,]+$/g, ""));
   return Number.isNaN(n) ? null : n;
 }
 
@@ -20534,16 +21609,17 @@ function CardOportunidadesParceiro({ leads, carregando, onVisualizar, onEnviarPr
 }
 
 function ModalEnviarProposta({ lead, onFechar, onEnviar }) {
-  const [valorNormal, setValorNormal] = useState("");
+  const [valorNormal, setValorNormal] = useState(null);
   const [descontoPercentual, setDescontoPercentual] = useState("");
-  const [valorFinal, setValorFinal] = useState("");
+  const [valorFinal, setValorFinal] = useState(null);
   const [prazo, setPrazo] = useState("");
   const [formaPagamento, setFormaPagamento] = useState("");
   const [observacoes, setObservacoes] = useState("");
   const [enviando, setEnviando] = useState(false);
 
   const enviar = async () => {
-    if (!valorFinal || Number(valorFinal) <= 0) { alert("Informe o valor final da proposta."); return; }
+    if (!(valorFinal > 0)) { alert("Informe o valor final da proposta."); return; }
+    if (Number.isNaN(valorNormal)) { alert("Confira o valor normal."); return; }
     setEnviando(true);
     await onEnviar({ valorNormal, descontoPercentual, valorFinal, prazo, formaPagamento, observacoes });
     setEnviando(false);
@@ -20557,9 +21633,11 @@ function ModalEnviarProposta({ lead, onFechar, onEnviar }) {
           <button className="icon-btn" onClick={onFechar}><X size={16} /></button>
         </div>
         <Grid>
-          <Field label="Valor normal (R$)" type="number" value={valorNormal} onChange={setValorNormal} />
+          <div style={cell()}><label style={lab}>Valor normal (R$)</label>
+            <CampoDinheiro style={inp} valor={valorNormal} aoMudar={setValorNormal} aria-label="Valor normal" /></div>
           <Field label="Desconto (%)" type="number" value={descontoPercentual} onChange={setDescontoPercentual} />
-          <Field label="Valor final (R$)" type="number" value={valorFinal} onChange={setValorFinal} full />
+          <div style={cell(true)}><label style={lab}>Valor final (R$)</label>
+            <CampoDinheiro style={inp} valor={valorFinal} aoMudar={setValorFinal} aria-label="Valor final" /></div>
           <Field label="Prazo" value={prazo} onChange={setPrazo} placeholder="Ex.: 10 dias úteis" />
           <Field label="Forma de pagamento" value={formaPagamento} onChange={setFormaPagamento} placeholder="Ex.: 50% entrada + 50% na entrega" />
         </Grid>
@@ -20802,9 +21880,9 @@ function EditorCatalogoParceiro({ itens = [], carregando, onSalvar, onExcluir, l
                 só como vitrine/orçamento, igual sempre foi. */}
             <div style={{ ...cell(true), marginTop: 10 }}>
               <label style={lab}>Preço de venda online (opcional)</label>
-              <input style={{ ...inp, maxWidth: 160 }} type="number" min="0" step="0.01" placeholder="Ex.: 380,00"
-                value={editando.preco_venda ?? ""}
-                onChange={(e) => setEditando((ed) => ({ ...ed, preco_venda: e.target.value }))} />
+              <CampoDinheiro style={{ ...inp, maxWidth: 160 }} placeholder="Ex.: 380,00" aria-label="Preço de venda online"
+                valor={editando.preco_venda == null || editando.preco_venda === "" ? null : Number(editando.preco_venda)}
+                aoMudar={(v) => setEditando((ed) => ({ ...ed, preco_venda: v ?? "" }))} />
               <p style={{ fontSize: 12, color: "#8593a8", margin: "6px 0 0" }}>
                 Preenchido, o cliente pode comprar este item direto pelo carrinho (PIX/cartão, via Mercado Pago). Em branco, o item continua só sob consulta/orçamento.
               </p>
@@ -20881,7 +21959,7 @@ function imoveisParaRevistoria(resultados) {
     const chave = partes.join("|").toLowerCase().replace(/\s+/g, " ");
     const item = mapa.get(chave) || { chave, rotulo: partes.filter(Boolean).join(" · ") || "Seu imóvel", atendimento: null, emAndamento: false };
     if (d.podePedirRevistoria && !item.atendimento) item.atendimento = d;
-    if (d.status !== "Laudo enviado por e-mail") item.emAndamento = true;
+    if (d.status !== "Laudo enviado por e-mail" && !d.laudoDisponivel) item.emAndamento = true;
     mapa.set(chave, item);
   }
   return [...mapa.values()].map((i) => ({
@@ -21157,9 +22235,11 @@ function ModalVistoriaOutroImovel({ cliente, onFechar, onEnviar }) {
 const ETAPAS_ATENDIMENTO_CLIENTE = ["Cadastro realizado", "Agendado", "Vistoria realizada", "Laudo enviado por e-mail"];
 const ehAguardandoAgendamento = (status) => status === STATUS_AGUARDANDO_AGENDAMENTO || status === "Em análise";
 function FluxogramaAtendimentoCliente({ status }) {
-  const indiceAtual = ehAguardandoAgendamento(status) ? 0 : ETAPAS_ATENDIMENTO_CLIENTE.indexOf(status);
+  /* A última etapa tem dois nomes, conforme o e-mail já saiu ou não. */
+  const nomes = status === "Laudo disponível" ? [...ETAPAS_ATENDIMENTO_CLIENTE.slice(0, -1), status] : ETAPAS_ATENDIMENTO_CLIENTE;
+  const indiceAtual = ehAguardandoAgendamento(status) ? 0 : nomes.indexOf(status);
   if (indiceAtual < 0) return null;
-  const etapas = ETAPAS_ATENDIMENTO_CLIENTE.map((label, i) => ({ label, cor: AZUL_MEDIO, ativa: i <= indiceAtual }));
+  const etapas = nomes.map((label, i) => ({ label, cor: AZUL_MEDIO, ativa: i <= indiceAtual }));
   return (
     <div style={{ display: "flex", alignItems: "flex-start", gap: 0, marginBottom: 10 }}>
       {etapas.map((e, i) => (
@@ -21962,7 +23042,7 @@ function PainelCliente({ session, onLogout, onSessaoAtualizada, recemCadastrado 
                   </div>
                   {b.status === "paga" ? (
                     <span style={{ background: "#E6F4EC", color: "#1B7F4B", borderRadius: 20, padding: "4px 12px", fontSize: 12.5, fontWeight: 700 }}>
-                      ✓ Pago{b.pagoEm ? ` em ${fmtData(b.pagoEm)}` : ""}
+                      ✓ Pago{b.pagoEm ? ` em ${fmtData(diaLocalDe(b.pagoEm))}` : ""}{b.valorEstornado > 0 ? ` · ${fmtReal(b.valorEstornado)} devolvidos` : ""}
                     </span>
                   ) : (
                     <a className="btn-solid" href={b.link} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
@@ -23110,7 +24190,7 @@ function TabelaDados({ rows }) {
    centralizado quando cabe e começa do topo quando não cabe, sem cortar nada. */
 const overlay = { position: "fixed", inset: 0, background: "rgba(18,51,91,.45)", display: "grid", placeItems: "center", zIndex: 50, padding: "clamp(10px, 3vw, 20px)", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch" };
 const modal = { background: "#fff", borderRadius: 14, padding: "clamp(16px, 4.5vw, 22px)", width: "100%", maxWidth: 440, minWidth: 0 };
-const toastStyle = { position: "fixed", bottom: 22, left: "50%", transform: "translateX(-50%)", background: AZUL_MARINHO, color: "#fff", padding: "10px 18px", borderRadius: 30, display: "flex", alignItems: "center", gap: 8, fontSize: 14, zIndex: 60, boxShadow: "0 8px 24px rgba(0,0,0,.2)" };
+const toastStyle = { position: "fixed", bottom: 22, left: "50%", transform: "translateX(-50%)", width: "max-content", maxWidth: "min(560px, calc(100vw - 24px))", background: AZUL_MARINHO, color: "#fff", padding: "10px 18px", borderRadius: 20, display: "flex", alignItems: "center", gap: 8, fontSize: 14, zIndex: 60, boxShadow: "0 8px 24px rgba(0,0,0,.2)" };
 
 const estilos = `
   * { box-sizing: border-box; }
@@ -23136,10 +24216,14 @@ const estilos = `
   .tab { background:none; border:none; border-bottom:3px solid transparent; padding:11px 14px; font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:7px; }
   .btn-ghost { background:rgba(255,255,255,.1); color:#fff; border:none; padding:8px 13px; border-radius:8px; font-size:13px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; }
   .btn-ghost:hover { background:rgba(255,255,255,.2); }
+  /* O btn-ghost nasceu para o cabeçalho azul. Nos cartões brancos, onde ninguém lhe deu uma cor, o
+     botão existia e não se via (texto branco no branco): "Trocar foto", "Desfazer", "Filtros"… */
+  main .btn-ghost { background:#F1F4F8; color:#12335B; }
+  main .btn-ghost:hover { background:#E3E9F1; }
   .btn-solid { background:${AZUL_MEDIO}; color:#fff; border:none; padding:8px 14px; border-radius:8px; font-size:13px; font-weight:700; cursor:pointer; display:flex; align-items:center; gap:6px; }
   /* Desligado precisa parecer desligado: sem isto o "Salvar" travado da cobrança tinha a mesma
      cara do ativo, e o clique simplesmente não fazia nada. */
-  .btn-solid:disabled { opacity:.55; cursor:default; }
+  .btn-solid:disabled, .btn-ghost:disabled { opacity:.55; cursor:default; }
   .btn-add { width:100%; padding:14px; border:1.5px dashed ${AZUL_MEDIO}; background:#f6f9fd; color:${AZUL_MEDIO}; border-radius:12px; font-size:15px; font-weight:600; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px; }
   .btn-add:hover { background:#eef4fb; }
   .btn-mini { background:${AZUL_MEDIO}; color:#fff; border:none; padding:5px 12px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer; }
@@ -23208,7 +24292,12 @@ const estilos = `
     main { padding:0 !important; max-width:100% !important; }
     .laudo-print { border:none !important; border-radius:0 !important; }
   }
+  .topo-equipe { position:sticky; top:0; z-index:20; }
   @media (max-width: 640px) {
+    /* Em Laudos o cabeçalho tem três linhas a mais (os botões, o aviso dos documentos e as sub-abas):
+       fixo, cobria mais da metade do celular, e sobrava uma fresta para preencher os itens. */
+    .topo-equipe.em-laudos { display:contents; }
+    .topo-equipe.em-laudos > .faixa-vistoria { position:sticky; top:0; z-index:20; }
     .icon-btn { padding:8px; }
     .btn-ghost, .btn-solid, .btn-mini { padding:9px 12px; font-size:13px; }
     .tab { padding:10px 11px; font-size:13px; }

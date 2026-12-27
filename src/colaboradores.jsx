@@ -20,6 +20,7 @@ import {
   UserX, UserCheck, KeyRound, ArrowRight, RefreshCcw, ChevronLeft,
 } from "lucide-react";
 import { MeusDocumentosTecnico } from "./documentacao-construtora.jsx";
+import CampoDinheiro from "./campo-dinheiro.jsx";
 
 const AZUL_MEDIO = "#2C75B5";
 const AZUL_MARINHO = "#12335B";
@@ -40,8 +41,6 @@ const hojeIso = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
-/* "1.500,00" → "1500.00": o servidor só troca a vírgula, e o ponto de milhar virava NaN. */
-const paraNumero = (v) => String(v || "").trim().replace(/\./g, "").replace(",", ".");
 const MESES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
 const rotuloMes = (m) => (m ? `${MESES[Number(m.slice(5, 7)) - 1]}/${m.slice(0, 4)}` : "");
 
@@ -527,7 +526,7 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
   const [registro, setRegistro] = useState(u.registro_profissional || "");
   const [assinatura, setAssinatura] = useState(null);
   const salarioAtual = (folhaDoMes.folha?.salariosPersonalizados || []).find((s) => String(s.usuarioId) === String(u.id));
-  const [salario, setSalario] = useState(salarioAtual?.valor != null ? String(salarioAtual.valor).replace(".", ",") : "");
+  const [salario, setSalario] = useState(salarioAtual?.valor != null ? Number(salarioAtual.valor) : null);
   useEffect(() => {
     if (salarioAtual?.valor != null) setSalario(String(salarioAtual.valor).replace(".", ","));
   }, [salarioAtual?.valor]);
@@ -550,7 +549,8 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
     setAssinatura(null);
   });
   const salvarSalario = () => rodar("salario", async () => {
-    await apiFetch(`/api/folha/salarios/${u.id}`, { method: "PUT", token, body: { valor: salario.trim() === "" ? null : paraNumero(salario), ativo: true } });
+    if (Number.isNaN(salario)) throw new Error("Confira o valor do salário.");
+    await apiFetch(`/api/folha/salarios/${u.id}`, { method: "PUT", token, body: { valor: salario, ativo: true } });
     notify("Salário fixo salvo ✓");
     folhaDoMes.recarregar();
   });
@@ -636,7 +636,7 @@ function SubPerfil({ u, token, apiFetch, notify, atualizarUsuario, salvarPerfilT
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div style={{ width: 180 }}>
             <label style={lab}>Valor mensal (R$)</label>
-            <input style={inp} inputMode="decimal" value={salario} onChange={(e) => setSalario(e.target.value)} placeholder="0,00" />
+            <CampoDinheiro style={inp} valor={salario} aoMudar={setSalario} aria-label="Salário mensal" />
           </div>
           <button className="btn-solid" style={{ width: "auto" }} onClick={salvarSalario} disabled={!!salvando}>{salvando === "salario" ? "Salvando…" : "Salvar salário"}</button>
           {salarioAtual?.ativo !== false && (salarioAtual || u.role === "atendimento") && (
@@ -673,7 +673,7 @@ const gerarSenha = () => {
 function ModalNovoColaborador({ onFechar, criarUsuario, salvarPerfilTecnico, token, apiFetch, notify, aoCriar }) {
   const [area, setArea] = useState(AREAS[0]);
   const [verOutras, setVerOutras] = useState(false);
-  const [f, setF] = useState({ nome: "", email: "", senha: gerarSenha(), qualificacao: "", registro: "", salario: "" });
+  const [f, setF] = useState({ nome: "", email: "", senha: gerarSenha(), qualificacao: "", registro: "", salario: null });
   const [salvando, setSalvando] = useState(false);
   const [erro, setErro] = useState("");
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
@@ -685,7 +685,7 @@ function ModalNovoColaborador({ onFechar, criarUsuario, salvarPerfilTecnico, tok
     if (!f.nome.trim()) return setErro("Informe o nome.");
     if (!/^\S+@\S+\.\S+$/.test(f.email.trim())) return setErro("Informe um e-mail válido — é com ele que a pessoa entra no sistema.");
     if (f.senha.length < 8) return setErro("A senha provisória precisa ter pelo menos 8 caracteres.");
-    if (pedeSalario && f.salario.trim() && !(Number(paraNumero(f.salario)) > 0)) return setErro("Salário inválido.");
+    if (pedeSalario && f.salario != null && !(f.salario > 0)) return setErro("Salário inválido.");
     setSalvando(true);
     try {
       const r = await criarUsuario({ nome: f.nome.trim(), email: f.email.trim(), senha: f.senha, role: area.role });
@@ -695,8 +695,8 @@ function ModalNovoColaborador({ onFechar, criarUsuario, salvarPerfilTecnico, tok
         try { await salvarPerfilTecnico(id, { qualificacao: f.qualificacao.trim(), registro: f.registro.trim() }); }
         catch (e) { notify(`Colaborador criado, mas os dados técnicos não salvaram: ${e.message}`); }
       }
-      if (id && pedeSalario && f.salario.trim()) {
-        try { await apiFetch(`/api/folha/salarios/${id}`, { method: "PUT", token, body: { valor: paraNumero(f.salario), ativo: true } }); }
+      if (id && pedeSalario && f.salario != null) {
+        try { await apiFetch(`/api/folha/salarios/${id}`, { method: "PUT", token, body: { valor: f.salario, ativo: true } }); }
         catch (e) { notify(`Colaborador criado, mas o salário não salvou: ${e.message}`); }
       }
       aoCriar(id);
@@ -751,7 +751,7 @@ function ModalNovoColaborador({ onFechar, criarUsuario, salvarPerfilTecnico, tok
           )}
           {pedeSalario && (
             <div><label style={lab}>Salário fixo mensal {area.role === "atendimento" ? "(vazio = padrão)" : "(opcional)"}</label>
-              <input style={inp} inputMode="decimal" value={f.salario} onChange={(e) => set("salario", e.target.value)} placeholder="0,00" /></div>
+              <CampoDinheiro style={inp} valor={f.salario} aoMudar={(v) => set("salario", v)} aria-label="Salário fixo mensal" /></div>
           )}
         </div>
         <p style={{ fontSize: 12, color: "#8593a8", margin: "10px 0 0" }}>
