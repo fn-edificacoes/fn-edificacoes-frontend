@@ -20319,7 +20319,9 @@ function PaginaAvaliarPublica({ id, tipo, servico }) {
   }, [enviado]);
 
   return (
-    <div style={{ minHeight: "100vh", background: CINZA_CLARO, display: "flex", justifyContent: "center", padding: "40px 16px" }}>
+    <div style={{ minHeight: "100vh", background: CINZA_CLARO, display: "flex", justifyContent: "center", padding: "40px 16px", fontFamily: "'Inter', system-ui, sans-serif" }}>
+      {/* Sem esta tag, o "Enviar avaliação" saía como botão cinza do navegador (ver a tela de login). */}
+      <style>{estilos}</style>
       <div style={{ maxWidth: 480, width: "100%" }}>
         <div style={{ textAlign: "center", marginBottom: 20, fontWeight: 800, fontSize: 20, color: AZUL_MARINHO }}>
           FN Edificações
@@ -20352,7 +20354,7 @@ function PaginaAvaliarPublica({ id, tipo, servico }) {
                   </div>
                 ))}
               </div>
-              <textarea style={{ ...inp, marginTop: 14, resize: "vertical" }} rows={3}
+              <textarea style={{ ...inp, width: "100%", marginTop: 14, resize: "vertical" }} rows={3}
                 placeholder="Quer contar mais alguma coisa? (opcional)"
                 value={comentario} onChange={(e) => setComentario(e.target.value)} />
               <PerguntaMostrarNoSite valor={mostrarNoSite} onChange={setMostrarNoSite} />
@@ -20469,7 +20471,7 @@ function AvaliarServico({ doc, notify, fotoCliente, cpf }) {
         ))}
       </div>
 
-      <textarea style={{ ...inp, marginTop: 12, resize: "vertical" }} rows={2} placeholder="Quer contar mais alguma coisa? (opcional)"
+      <textarea style={{ ...inp, width: "100%", marginTop: 12, resize: "vertical" }} rows={2} placeholder="Quer contar mais alguma coisa? (opcional)"
         value={comentario} onChange={(e) => setComentario(e.target.value)} />
       <PerguntaMostrarNoSite valor={mostrarNoSite} onChange={setMostrarNoSite} />
 
@@ -21375,6 +21377,7 @@ function PaginaPortfolioParceiro({ parceiroId }) {
 
   return (
     <div style={{ minHeight: "100vh", background: CINZA_CLARO, fontFamily: "'Inter', system-ui, sans-serif" }}>
+      <style>{estilos}</style>
       <header style={{ background: AZUL_MARINHO, color: "#fff" }}>
         <div style={{ maxWidth: 780, margin: "0 auto", padding: "26px 18px", display: "flex", alignItems: "center", gap: 14 }}>
           {parceiro.logo && <img src={parceiro.logo} alt={parceiro.empresa} style={{ width: 56, height: 56, borderRadius: 10, background: "#fff", objectFit: "contain", flexShrink: 0 }} />}
