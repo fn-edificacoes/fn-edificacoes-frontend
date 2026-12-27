@@ -40,7 +40,7 @@ export function planilhaDeRecebimentos(linhas) {
     ["Valor recebido", (l) => l.valor], ["Tarifa Mercado Pago", (l) => l.taxa], ["Valor líquido", (l) => l.liquido],
     ["Pagamento no Mercado Pago", (l) => l.ids || ""], ["Origem", (l) => l.origem || ""],
     ["Nota fiscal emitida", (l) => l.nota || ""], ["Data da nota", (l) => Fin.dataBr(l.notaEm)],
-    ["Observação", (l) => (l.semData ? "Baixa antiga sem a data do pagamento: a data é a do serviço" : l.semTarifa ? "Tarifa não informada pelo Mercado Pago" : "")],
+    ["Observação", (l) => (l.semData ? "Baixa antiga sem a data do pagamento: a data é a do serviço" : l.semTarifa ? "Tarifa não registrada no sistema: ver no extrato do Mercado Pago" : "")],
   ], "Recebimentos");
 }
 export const nomeDaPlanilha = (mes) => `recebimentos-fn-${mes}.xlsx`;
@@ -72,7 +72,7 @@ const pdfDoMes = ({ apiUrl, token, mes, linhas }) => buscarBinario({
   apiUrl, token, caminho: "/api/financeiro/prestacao-contas/pdf", method: "POST",
   body: { mes, linhas: linhas.map((l) => ({
     data: l.data, cliente: l.cliente, documento: l.documento, servico: l.servico, empreendimento: l.empreendimento, forma: l.formaCompleta,
-    valor: l.valor, taxa: l.taxa, numero: l.ids, nota: l.nota, semData: !!l.semData,
+    valor: l.valor, taxa: l.taxa, numero: l.ids, nota: l.nota, semData: !!l.semData, semTarifa: !!l.semTarifa,
   })) },
 });
 
@@ -218,6 +218,8 @@ export function PrestacaoContas({ linhas, rec, apiUrl, token, notify, carregando
 
   const fazer = async (qual, acao) => {
     if (!doMes.length) { notify(`Nenhum recebimento em ${nomeDoMes(mes)}.`); return; }
+    /* Sem as tarifas o arquivo sairia com elas zeradas, e no papel ninguém saberia. */
+    if (falha) { notify("As tarifas do Mercado Pago não carregaram, e o arquivo sairia com elas zeradas. Toque em \"Tentar de novo\" e gere outra vez."); return; }
     setOcupado(qual);
     try { await acao(); } catch (e) { notify(e.message || "Não foi possível gerar o arquivo agora. Tente de novo em instantes."); }
     setOcupado(null);
