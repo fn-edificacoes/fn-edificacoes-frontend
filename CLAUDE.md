@@ -438,7 +438,9 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   dinheiro. 409 `confirmar` vira pergunta e reenvio.
 - Setor de cobrança: filtros **Pagou a mais** e **Cancelados com valor pago** (dinheiro que pode ter de voltar), com
   aviso no sino. Pago antigo sem data nasce com o campo vazio — preencher "hoje" inventaria a data. A aba **Antes
-  da vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado.
+  da vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado — inclusive quem
+  não tem técnico nem data. A busca procura no filtro aberto e, sem ninguém nele, em todos os outros (a tela abre em
+  "Falta lançar", e a resposta "Nada nesta situação" fazia parecer que era preciso agendar para cobrar).
 - **A sugestão de valor também é a ficha.** `sugestaoDeCobranca(cliente, doc, precoPorChave)` devolve
   o que a ficha usaria sem lançamento — registro da vistoria → preço de tabela (cada serviço pelo seu preço, no valor do
   dia do pedido: `precoNaEpoca`; revistoria sem preço próprio fica em "Falta lançar") — e a origem, que a linha mostra embaixo do

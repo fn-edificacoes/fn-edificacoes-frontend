@@ -6908,10 +6908,15 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
 
   const listas = { lancar: faltaLancar, aberto: emAberto, quitadas, todas: naJanela, antecipar: antecipaveis, antiga: baseAntiga, amais: pagouAMais, cancelados: canceladosPagos };
   const termo = busca.trim().toLowerCase();
-  const doFiltro = listas[filtro] || naJanela;
-  const lista = (termo
-    ? doFiltro.filter((c) => `${c.nome} ${c.empreendimento} ${c.blocoTorre}`.toLowerCase().includes(termo))
-    : [...doFiltro]
+  const casaComBusca = (c) => `${c.nome} ${c.empreendimento} ${c.blocoTorre}`.toLowerCase().includes(termo);
+  const doFiltro = (listas[filtro] || naJanela).filter((c) => !termo || casaComBusca(c));
+  /* Quem digita um nome quer achar a pessoa, esteja ela em que botão estiver. A tela abre em "Falta lançar", e quem
+     ainda não tem técnico nem data só está em "Antes da vistoria": a busca respondia "Nada nesta situação", e a
+     Gerência entendeu que precisava agendar para poder cobrar (27/12/2026). */
+  const buscouFora = !!termo && doFiltro.length === 0;
+  const lista = (buscouFora
+    ? [...new Map(Object.values(listas).flat().map((c) => [c.id, c])).values()].filter(casaComBusca)
+    : doFiltro
   ).sort((a, b) => `${a.dataDesejada}${a.horarioDesejado}`.localeCompare(`${b.dataDesejada}${b.horarioDesejado}`));
   const { visiveis, rodape } = useListaLonga(lista, 60, `${filtro}|${termo}`);
 
@@ -6945,7 +6950,7 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
           preços do empreendimento. Confira (pode alterar), diga como ficou o pagamento, com a data e a
           forma, e clique em <strong>Lançar</strong>. Pagou em partes? Registre cada parte com a data dela.
           Na hora o Financeiro e os Indicadores passam a usar o valor lançado — não precisa esperar o laudo.
-          Cliente que pagou antes da vistoria: use a aba <strong>Antes da vistoria</strong>.
+          Para cobrar antes da vistoria, mesmo sem técnico e sem data marcada, use o botão <strong>Antes da vistoria</strong>.
         </p>
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 8 }}>
@@ -6996,9 +7001,16 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
         )}
 
         {carregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
+        {!carregando && buscouFora && lista.length > 0 && (
+          <p role="status" style={{ fontSize: 12.5, color: "#4a5a70", margin: "0 0 12px" }}>
+            Ninguém com "{busca.trim()}" em <strong>{CHIPS.find(([chave]) => chave === filtro)?.[1]}</strong>. Achei nos outros botões:
+          </p>
+        )}
         {!carregando && lista.length === 0 && (
           <p style={{ color: "#8593a8", fontSize: 14 }}>
-            {naJanela.length === 0
+            {termo
+              ? `Ninguém com "${busca.trim()}" no Setor de cobrança. Pedido de ART/TRT de reforma se cobra na aba Documentação.`
+              : naJanela.length === 0
               ? "Nenhuma vistoria passou do horário ainda — a lista aparece uma hora depois do horário agendado."
               : "Nada nesta situação."}
           </p>
