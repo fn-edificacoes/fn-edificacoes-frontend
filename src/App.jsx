@@ -15659,7 +15659,7 @@ function AvisoFin({ tom = "atencao", children }) {
 function AlertasFinanceiro({ despesas = [], ehGerencia = false, repetidas = 0 }) {
   const cobradas = despesas.filter(Fin.contaNaDocumentacao);
   const semDoc = cobradas.filter((d) => !(d.anexos?.length)).length;
-  const semCnpj = cobradas.filter((d) => String(d.numeroNf || "").trim() && d.nfCnpjFn !== true).length;
+  const semCnpj = cobradas.filter((d) => Fin.pendenciasDocumentais(d).includes("notaSemCnpj")).length;
   const pessoais = despesas.filter((d) => d.finalidade === "pessoal" && d.statusAprovacao !== "Rejeitada").length;
   const aguardando = despesas.filter((d) => d.statusAprovacao === "Aguardando conferência").length;
   const corrigir = despesas.filter((d) => d.statusAprovacao === "Necessita correção").length;
