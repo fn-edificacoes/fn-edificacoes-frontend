@@ -199,7 +199,7 @@ export function AvisoAnexoArtMultipla({ token, apiFetch, notify }) {
       <label style={{ display: "flex", gap: 9, alignItems: "flex-start", fontSize: 13, color: "#4a5a70", cursor: "pointer", marginBottom: 10 }}>
         <input type="checkbox" checked={marcado} onChange={(e) => { setMarcado(e.target.checked); setErroAceite(""); }}
           style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }} />
-        <span>Li e concordo com o anexo da ART/TRT múltipla.</span>
+        <span>Li e concordo com o anexo da ART/TRT múltipla de vistoria.</span>
       </label>
       <button type="button" style={btn} disabled={enviando} onClick={concordar}>
         {enviando ? <Loader2 size={14} className="spin" /> : <CheckCircle size={14} />} Concordo

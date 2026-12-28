@@ -872,7 +872,7 @@ const ROTULO_SERVICO = {
 };
 const EXPLICACAO_SERVICO = {
   [SERVICO_OPCOES[0]]: "Vai receber as chaves do imóvel novo? Um técnico da FN vistoria o apartamento e você recebe o laudo. Se a sua construtora pede ART de vistoria, ela já faz parte deste serviço — não precisa pedir à parte.",
-  [SERVICO_DOCUMENTACAO]: "Vai reformar o apartamento? É o documento que o condomínio ou a construtora pede para liberar a obra de reforma. Não é a ART da vistoria de entrega de chaves.",
+  [SERVICO_DOCUMENTACAO]: "Vai reformar o apartamento? É o documento que o condomínio ou a construtora pede para liberar a obra de reforma. É sempre individual, só do seu imóvel. Não é a ART da vistoria de entrega de chaves.",
   [SERVICO_OPCOES[2]]: "Laudo técnico, perícia ou outro serviço. Conte o que precisa nas observações.",
 };
 const rotuloServico = (s) => ROTULO_SERVICO[s] || s;
@@ -939,7 +939,10 @@ const novoCadastroCliente = () => ({
 const VERSAO_POLITICA_PRIVACIDADE = "2026-12.2";
 /* Anexo da ART/TRT múltipla (nov/2026), com aceite próprio no cadastro — igual no backend. Na "2026-12" cada
    cliente passou a receber só a própria cópia; quem aceitou a "2026-11" não é perguntado de novo. */
-const VERSAO_ANEXO_ART_MULTIPLA = "2026-12";
+const VERSAO_ANEXO_ART_MULTIPLA = "2026-12.2";
+/* Só a ART de vistoria pode ser coletiva; a de reforma é sempre individual. O formulário público só pede o
+   anexo a quem escolhe a vistoria — a mesma regra do backend (temArtDeVistoria). */
+const pedeAnexoArt = (servico) => servico === SERVICO_OPCOES[0];
 
 async function redimensionar(dataUrl, max = 1024) {
   /* Foto que já está no Drive chega como URL, não como base64 (ver laudo-fotos.js no
@@ -10265,7 +10268,7 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
       const patch = Object.fromEntries(Object.entries(editando).filter(([k, v]) => !Object.is(v, aoAbrir.current?.[k])));
       if (donoEditando) delete patch.pagamento;
       ok = Object.keys(patch).length ? await updDoc(editando.id, patch) : true;
-    } else ok = await addDoc(editando);
+    } else ok = await addDoc(ehServicoDocumentacao(donoEditando) ? { ...editando, tipoArt: "Individual" } : editando);
     setSalvando(false);
     if (!ok) return;
     setEditando(null);
@@ -10424,8 +10427,9 @@ function TabelaRegistrosVistoriaDoc({ docs, addDoc, updDoc, delDoc, carregando, 
               </div>
               <div style={cell()}>
                 <label style={lab}>Tipo de ART/TRT</label>
-                <select style={inp} value={editando.tipoArt} onChange={(e) => setEditando({ ...editando, tipoArt: e.target.value })}>
-                  {TIPO_ART_OPCOES.map((o) => <option key={o} value={o}>{o}</option>)}
+                <select style={inp} value={ehServicoDocumentacao(donoEditando) ? "Individual" : editando.tipoArt} onChange={(e) => setEditando({ ...editando, tipoArt: e.target.value })}>
+                  {/* A ART de reforma é sempre individual; coletiva é só a de vistoria. */}
+                  {(ehServicoDocumentacao(donoEditando) ? ["Individual"] : TIPO_ART_OPCOES).map((o) => <option key={o} value={o}>{o}</option>)}
                 </select>
               </div>
               {!(donoEditando && ehTrabalhoDeVistoria(donoEditando)) && <div style={cell()}>
@@ -20690,7 +20694,7 @@ function AbaCliente({ notify, onLogin }) {
     if (!form.senha.trim() || form.senha.length < 8) { notify("Crie uma senha de no mínimo 8 caracteres para acessar seu portal"); return; }
     if (!form.email.trim()) { notify("Informe um e-mail para criar a senha do portal"); return; }
     if (!form.aceiteTermos) { notify("Marque o aceite da política de privacidade para continuar"); return; }
-    if (!form.aceiteAnexoArt) { notify("Marque o aceite do anexo da ART/TRT múltipla para continuar"); return; }
+    if (pedeAnexoArt(form.servico) && !form.aceiteAnexoArt) { notify("Marque o aceite do anexo da ART/TRT múltipla para continuar"); return; }
     if (form.dataDesejada && form.dataDesejada < paraChaveISO(new Date())) { notify("A data desejada precisa ser de hoje em diante — confira o ano"); return; }
     if (form.dataDesejada && !confirmarDataDistante(form.dataDesejada)) return;
     const construtoraFinal = construtoraSel === OUTROS ? construtoraOutros.trim() : construtoraSel;
@@ -20704,7 +20708,9 @@ function AbaCliente({ notify, onLogin }) {
           ...form, instagram: normalizarInstagram(form.instagram),
           construtora: construtoraFinal.toUpperCase(), empreendimento: empreendimentoFinal.toUpperCase(),
           precisaCadastroEmpreendimento, aceiteVersao: VERSAO_POLITICA_PRIVACIDADE,
-          aceiteAnexoArtVersao: VERSAO_ANEXO_ART_MULTIPLA,
+          /* Quem marcou o anexo e depois trocou para reforma não leva o aceite junto. */
+          aceiteAnexoArt: pedeAnexoArt(form.servico) && form.aceiteAnexoArt,
+          aceiteAnexoArtVersao: pedeAnexoArt(form.servico) ? VERSAO_ANEXO_ART_MULTIPLA : undefined,
         },
       });
       setCadastroRealizado(form.servico);
@@ -20909,15 +20915,15 @@ function AbaCliente({ notify, onLogin }) {
           </span>
         </label>
 
-        <label style={{ display: "flex", gap: 9, alignItems: "flex-start", marginTop: 10, fontSize: 13, color: "#4a5a70", cursor: "pointer" }}>
+        {pedeAnexoArt(form.servico) && <label style={{ display: "flex", gap: 9, alignItems: "flex-start", marginTop: 10, fontSize: 13, color: "#4a5a70", cursor: "pointer" }}>
           <input type="checkbox" checked={form.aceiteAnexoArt} onChange={(e) => setF("aceiteAnexoArt", e.target.checked)}
             style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }} />
           <span>
-            Li e concordo com o <a href="?pagina=privacidade#anexo-art-multipla" target="_blank" rel="noopener noreferrer" style={{ color: AZUL_MEDIO }}>anexo da ART/TRT múltipla</a>:
+            Li e concordo com o <a href="?pagina=privacidade#anexo-art-multipla" target="_blank" rel="noopener noreferrer" style={{ color: AZUL_MEDIO }}>anexo da ART/TRT múltipla de vistoria</a>:
             se a minha vistoria entrar numa ART/TRT coletiva, meu nome, CPF e unidade ficam no mesmo documento dos outros clientes
             incluídos nele, que vai inteiro para a construtora. Cada cliente recebe só a própria cópia, com os dados dos outros cobertos.
           </span>
-        </label>
+        </label>}
 
         <button className="btn-solid" style={{ marginTop: 12 }} onClick={enviar} disabled={enviando}>
           {enviando ? <Loader2 size={15} className="spin" /> : <Plus size={15} />} Enviar cadastro
@@ -21537,6 +21543,10 @@ function PaginaPrivacidade() {
               Para baratear a vistoria, a FN pode registrar a ART (ou TRT) de várias pessoas do mesmo
               empreendimento num documento só, a chamada ART/TRT múltipla ou coletiva. É o conselho
               profissional que define o formato desse documento, não a FN.
+            </p>
+            <p style={texto}>
+              <strong>Este anexo vale só para a ART/TRT de vistoria.</strong> A ART/TRT de reforma é sempre individual: traz
+              só os dados do próprio cliente e nunca entra num documento coletivo.
             </p>
             <p style={texto}>
               Ao concordar com este anexo, você está ciente e autoriza que, se a sua vistoria entrar numa
