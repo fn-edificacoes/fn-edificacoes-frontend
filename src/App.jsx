@@ -870,10 +870,29 @@ const ROTULO_SERVICO = {
   [SERVICO_DOCUMENTACAO]: "ART/TRT de reforma",
   [SERVICO_OPCOES[2]]: "Outro serviço",
 };
-const EXPLICACAO_SERVICO = {
-  [SERVICO_OPCOES[0]]: "Vai receber as chaves do imóvel novo? Um técnico da FN vistoria o apartamento e você recebe o laudo. Se a sua construtora pede ART de vistoria, ela já faz parte deste serviço — não precisa pedir à parte.",
-  [SERVICO_DOCUMENTACAO]: "Vai reformar o apartamento? É o documento que o condomínio ou a construtora pede para liberar a obra de reforma. É sempre individual, só do seu imóvel. Não é a ART da vistoria de entrega de chaves.",
-  [SERVICO_OPCOES[2]]: "Laudo técnico, perícia ou outro serviço. Conte o que precisa nas observações.",
+/* O cadastro público tem uma tela por serviço (28/12/2026): primeiro a pessoa diz a situação dela, depois
+   vê só o que é daquele serviço. A frase sobre "ART de vistoria", que ficava na escolha da reforma,
+   confundia os clientes. "trocar" é a saída de quem entrou no serviço errado. */
+const TELA_SERVICO = {
+  [SERVICO_OPCOES[0]]: {
+    situacao: "Vou receber as chaves do meu imóvel novo",
+    resumo: "Um técnico da FN confere o imóvel, e você recebe o laudo.",
+    passos: ["Você preenche o cadastro abaixo.", "A FN confirma com você a data, o horário e o técnico.", "O técnico vistoria o imóvel, e você recebe o laudo pelo portal do cliente."],
+    destaque: "A construtora pediu ART de vistoria? Ela já está incluída neste serviço. Você não precisa pedir separado.",
+    trocar: { pergunta: "Já tem as chaves e vai fazer uma obra?", servico: SERVICO_OPCOES[1], botao: "Ir para ART/TRT de reforma" },
+  },
+  [SERVICO_DOCUMENTACAO]: {
+    situacao: "Vou fazer uma obra ou reforma no meu imóvel",
+    resumo: "A FN prepara a ART/TRT, o documento que o condomínio ou a construtora pede para liberar a obra.",
+    passos: ["Você preenche o cadastro abaixo.", "A equipe da FN prepara a sua ART/TRT de reforma.", "Quando ficar pronta, você baixa os documentos no portal do cliente."],
+    destaque: "A ART/TRT de reforma é individual: feita só para o seu imóvel.",
+    trocar: { pergunta: "Ainda vai receber as chaves do imóvel?", servico: SERVICO_OPCOES[0], botao: "Ir para Vistoria de entrega de chaves" },
+  },
+  [SERVICO_OPCOES[2]]: {
+    situacao: "Preciso de um laudo técnico, perícia ou outro serviço",
+    resumo: "Conte o que você precisa, e a equipe da FN entra em contato.",
+    passos: ["Você preenche o cadastro abaixo e conta o que precisa.", "A equipe da FN entra em contato para entender o caso e combinar o atendimento."],
+  },
 };
 const rotuloServico = (s) => ROTULO_SERVICO[s] || s;
 const ehServicoDocumentacao = (c) => c?.servico === SERVICO_DOCUMENTACAO;
@@ -20194,33 +20213,53 @@ function CardAssinaturaGerencia({ assinatura, salvarAssinatura, removerAssinatur
   );
 }
 
-/* Escolha do serviço no cadastro público: um cartão por serviço, com o que ele é. Era um
+/* Cadastro público, passo 1: a escolha do serviço, pela situação da pessoa e não pelo nome técnico. Era um
    <select> com "Documentação ART/TRT" ao lado da vistoria, e quem ia receber as chaves e
    precisava da ART de vistoria escolhia a ART de reforma — o pedido caía na Documentação e
    ninguém agendava a vistoria. */
-function EscolhaDeServico({ valor, onChange }) {
+function EscolhaDeServico({ onEscolher }) {
   return (
-    <div style={{ display: "grid", gap: 8 }}>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 }}>
-        {SERVICO_OPCOES.map((o) => {
-          const ativo = valor === o;
-          return (
-            <button key={o} type="button" onClick={() => onChange(o)} aria-pressed={ativo}
-              style={{ textAlign: "left", background: ativo ? "#EAF2FB" : "#fff", border: `2px solid ${ativo ? AZUL_MEDIO : CINZA_BORDA}`, borderRadius: 10, padding: "10px 12px", cursor: "pointer", display: "grid", gap: 4 }}>
-              <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5, color: AZUL_MARINHO }}>
-                <span style={{ width: 14, height: 14, borderRadius: "50%", border: `2px solid ${ativo ? AZUL_MEDIO : "#9AA7B8"}`, background: ativo ? AZUL_MEDIO : "#fff", boxShadow: ativo ? "inset 0 0 0 2px #fff" : "none", flexShrink: 0 }} />
-                {rotuloServico(o)}
-              </span>
-              <span style={{ fontSize: 12, color: "#4a5a70", lineHeight: 1.45 }}>{EXPLICACAO_SERVICO[o]}</span>
-            </button>
-          );
-        })}
+    <div style={{ display: "grid", gap: 10 }}>
+      {SERVICO_OPCOES.map((o) => (
+        <button key={o} type="button" onClick={() => onEscolher(o)}
+          style={{ textAlign: "left", background: "#fff", border: `2px solid ${CINZA_BORDA}`, borderRadius: 12, padding: "14px 16px", cursor: "pointer", display: "flex", alignItems: "center", gap: 12, fontFamily: "inherit" }}>
+          <span style={{ display: "grid", gap: 4, flex: 1, minWidth: 0 }}>
+            <span style={{ fontWeight: 700, fontSize: 15.5, color: AZUL_MARINHO }}>{TELA_SERVICO[o].situacao}</span>
+            <span style={{ fontSize: 13, color: "#4a5a70", lineHeight: 1.45 }}>{TELA_SERVICO[o].resumo}</span>
+            <span style={{ fontSize: 12.5, fontWeight: 700, color: AZUL_MEDIO }}>{rotuloServico(o)}</span>
+          </span>
+          <ChevronRight size={20} color={AZUL_MEDIO} style={{ flexShrink: 0 }} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* Passo 2: o alto da tela do serviço escolhido — como funciona e a saída para quem escolheu errado. */
+function ApresentacaoDoServico({ servico, onVoltar, onTrocar }) {
+  const t = TELA_SERVICO[servico];
+  return (
+    <div style={{ marginBottom: 18 }}>
+      <button type="button" onClick={onVoltar}
+        style={{ background: "none", border: "none", padding: "4px 0", marginBottom: 10, color: AZUL_MEDIO, fontWeight: 700, fontSize: 13.5, cursor: "pointer", fontFamily: "inherit" }}>
+        ← Escolher outro serviço
+      </button>
+      <p style={{ fontSize: 14, color: "#4a5a70", margin: "0 0 12px", lineHeight: 1.5 }}>{t.resumo}</p>
+      <div style={{ background: "#EAF2FB", borderRadius: 10, padding: "12px 14px", color: AZUL_MARINHO, fontSize: 13.5, lineHeight: 1.5 }}>
+        <strong>Como funciona</strong>
+        <ol style={{ margin: "6px 0 0", paddingLeft: 20 }}>
+          {t.passos.map((x) => <li key={x}>{x}</li>)}
+        </ol>
+        {t.destaque && <p style={{ margin: "10px 0 0", fontWeight: 700 }}>{t.destaque}</p>}
       </div>
-      {valor === SERVICO_DOCUMENTACAO && (
-        <div style={{ background: "#FFF4E0", color: "#8A5300", borderRadius: 8, padding: "8px 10px", fontSize: 12.5 }}>
-          <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-          A construtora pediu <strong>ART de vistoria</strong> para a entrega das chaves? Então escolha <strong>Vistoria de entrega de chaves</strong> — a ART de vistoria vem junto com ela.
-        </div>
+      {t.trocar && (
+        <p style={{ fontSize: 13, color: "#4a5a70", margin: "10px 0 0" }}>
+          {t.trocar.pergunta}{" "}
+          <button type="button" onClick={() => onTrocar(t.trocar.servico)}
+            style={{ background: "none", border: "none", padding: 0, color: AZUL_MEDIO, fontWeight: 700, fontSize: 13, cursor: "pointer", textDecoration: "underline", fontFamily: "inherit" }}>
+            {t.trocar.botao}
+          </button>
+        </p>
       )}
     </div>
   );
@@ -20627,8 +20666,30 @@ function CartaoAtendimentoCliente({ doc, cpf, notify, emailConhecido }) {
 const OUTROS = "__outros__";
 
 function AbaCliente({ notify, onLogin }) {
-  const [form, setForm] = useState(novoCadastroCliente());
+  /* A tela do serviço entra no histórico do navegador: no celular, "voltar" leva à escolha do serviço em vez
+     de sair do site, e o que já foi digitado continua no formulário. */
+  const servicoDoHistorico = (estado) => (SERVICO_OPCOES.includes(estado?.fnServico) ? estado.fnServico : null);
+  const [servicoAberto, setServicoAberto] = useState(() => servicoDoHistorico(window.history.state));
+  const [form, setForm] = useState(() => ({ ...novoCadastroCliente(), ...(servicoAberto ? { servico: servicoAberto } : {}) }));
   const [enviando, setEnviando] = useState(false);
+  const topoRef = useRef(null);
+  const mostrarServico = (servico) => {
+    setServicoAberto(servico);
+    if (servico) { setForm((f) => ({ ...f, servico })); setCadastroRealizado(null); }
+  };
+  const irParaOTopo = () => setTimeout(() => topoRef.current?.scrollIntoView({ block: "start" }), 0);
+  useEffect(() => {
+    const aoNavegar = (e) => { mostrarServico(servicoDoHistorico(e.state)); irParaOTopo(); };
+    window.addEventListener("popstate", aoNavegar);
+    return () => window.removeEventListener("popstate", aoNavegar);
+  }, []);
+  const escolherServico = (servico) => {
+    /* Trocar de um serviço para outro não empilha: "voltar" sempre cai na escolha. */
+    window.history[servicoAberto ? "replaceState" : "pushState"]({ fnServico: servico }, "");
+    mostrarServico(servico);
+    irParaOTopo();
+  };
+  const voltarParaEscolha = () => { window.history.replaceState(null, ""); mostrarServico(null); irParaOTopo(); };
 
   const [refEmpreendimentos, setRefEmpreendimentos] = useState([]);
   const [refTipologias, setRefTipologias] = useState([]);
@@ -20713,7 +20774,10 @@ function AbaCliente({ notify, onLogin }) {
           aceiteAnexoArtVersao: pedeAnexoArt(form.servico) ? VERSAO_ANEXO_ART_MULTIPLA : undefined,
         },
       });
+      window.history.replaceState(null, "");
+      setServicoAberto(null);
       setCadastroRealizado(form.servico);
+      irParaOTopo();
       setForm(novoCadastroCliente());
       setConstrutoraSel(""); setEmpreendimentoSel(""); setConstrutoraOutros(""); setEmpreendimentoOutros("");
       // Já criou senha no cadastro: entra direto no portal, sem precisar logar de novo.
@@ -20728,7 +20792,8 @@ function AbaCliente({ notify, onLogin }) {
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      <Card icon={Users} titulo="Cadastre-se">
+      <div ref={topoRef} style={{ scrollMarginTop: 12 }}>
+      <Card icon={Users} titulo={servicoAberto ? rotuloServico(servicoAberto) : "Cadastre-se"}>
         {cadastroRealizado && (
           <div style={{ background: "#E6F4EA", border: "1px solid #A5D6B0", borderRadius: 10, padding: "12px 14px", marginBottom: 16 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#2E7D32", fontWeight: 700, fontSize: 14.5, marginBottom: 4 }}>
@@ -20737,6 +20802,8 @@ function AbaCliente({ notify, onLogin }) {
             <div style={{ fontSize: 13.5, color: "#33683c" }}>
               {cadastroRealizado === SERVICO_DOCUMENTACAO
                 ? "Sua solicitação de ART/TRT de reforma já foi para a nossa equipe de Documentação. Entre com seu e-mail e senha para acompanhar — quando ficar pronta, você baixa os documentos por lá."
+                : cadastroRealizado === SERVICO_OPCOES[2]
+                ? "Recebemos seu pedido. A equipe da FN entra em contato para entender o que você precisa. Entre com seu e-mail e senha para acompanhar."
                 : "Recebemos seus dados e seu cadastro está aguardando agendamento: nossa equipe escolhe o técnico e confirma a data com você. Entre com seu e-mail e senha para acompanhar o status."}
             </div>
             {/* Só aparece quando o cadastro não abriu o portal sozinho (lá a loja já vem aberta). */}
@@ -20748,14 +20815,15 @@ function AbaCliente({ notify, onLogin }) {
             </button>
           </div>
         )}
-        <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-          Preencha seus dados para agendar uma vistoria, laudo técnico ou outro serviço da FN Edificações. Nossa equipe entra em contato para confirmar o atendimento.
-        </p>
+        {!servicoAberto && !cadastroRealizado && (
+          <>
+            <p style={{ fontSize: 15, fontWeight: 700, color: AZUL_MARINHO, margin: "0 0 12px" }}>O que você precisa?</p>
+            <EscolhaDeServico onEscolher={escolherServico} />
+          </>
+        )}
+        {servicoAberto && <>
+        <ApresentacaoDoServico servico={servicoAberto} onVoltar={voltarParaEscolha} onTrocar={escolherServico} />
         <Grid>
-          <div style={cell(true)}>
-            <label style={lab}>Qual serviço você precisa?</label>
-            <EscolhaDeServico valor={form.servico} onChange={(v) => setF("servico", v)} />
-          </div>
           <Field label="Nome completo" value={form.nome} onChange={(v) => setF("nome", somenteLetras(v))} full />
           <div style={cell(false)}>
             <label style={lab}>CPF (11 dígitos)</label>
@@ -20903,7 +20971,8 @@ function AbaCliente({ notify, onLogin }) {
             </>
           )}
         </Grid>
-        <Area label="Observações (opcional)" value={form.observacoes} onChange={(v) => setFMaiusc("observacoes", v)} rows={2} placeholder="EX.: MELHOR HORÁRIO PARA CONTATO, DETALHES DO IMÓVEL..." />
+        <Area label={form.servico === SERVICO_OPCOES[2] ? "Conte o que você precisa" : "Observações (opcional)"} value={form.observacoes} onChange={(v) => setFMaiusc("observacoes", v)} rows={form.servico === SERVICO_OPCOES[2] ? 4 : 2}
+          placeholder={form.servico === SERVICO_OPCOES[2] ? "EX.: LAUDO DE INFILTRAÇÃO, PERÍCIA..." : "EX.: MELHOR HORÁRIO PARA CONTATO, DETALHES DO IMÓVEL..."} />
 
         <label style={{ display: "flex", gap: 9, alignItems: "flex-start", marginTop: 14, fontSize: 13, color: "#4a5a70", cursor: "pointer" }}>
           <input type="checkbox" checked={form.aceiteTermos} onChange={(e) => setF("aceiteTermos", e.target.checked)}
@@ -20928,7 +20997,9 @@ function AbaCliente({ notify, onLogin }) {
         <button className="btn-solid" style={{ marginTop: 12 }} onClick={enviar} disabled={enviando}>
           {enviando ? <Loader2 size={15} className="spin" /> : <Plus size={15} />} Enviar cadastro
         </button>
+        </>}
       </Card>
+      </div>
 
       <SecaoFeedbackVitrine notify={notify} />
       {/* O card "Benefícios Exclusivos FN" (logos dos parceiros) que ficava aqui saiu a pedido da

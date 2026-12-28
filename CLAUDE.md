@@ -497,9 +497,10 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   **ART individual**: com gente marcada, emite uma ART por pessoa (construtora que não aceita a
   coletiva); a linha mostra o selo "Individual" e o nome no lugar da ocupação, e ela não entra na
   "Economia vs. individual".
-- Serviços no cadastro público: `EscolhaDeServico` (cartões com `ROTULO_SERVICO`/`EXPLICACAO_SERVICO`).
+- Serviços no cadastro público (28/12/2026): `EscolhaDeServico` pergunta a situação da pessoa e cada serviço abre a sua tela
+  (`ApresentacaoDoServico`, textos em `TELA_SERVICO`). A tela aberta fica em `history.state.fnServico`: o "voltar" cai na escolha.
   O valor gravado continua o de `SERVICO_OPCOES`; "Documentação ART/TRT" aparece como **ART/TRT de
-  reforma**, com aviso para quem precisa de ART de vistoria escolher a vistoria. No card do pedido
+  reforma**. No card do pedido
   (`CardDocumentosArt`), **Mudar para Vistoria** chama `converterParaVistoria` (rota do backend).
 - `AbaFolhaPagamento` (Financeiro › Folha de pagamento, só Gerência): por mês, vistoriador pela
   regra 100/80 calculada **no servidor**, salário fixo do Atendimento (R$ 400) e extras. "Pagar"
