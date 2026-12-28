@@ -302,6 +302,11 @@ function mapClienteDaApi(c) {
     criadoEm: c.criado_em || null,
     /* ART/TRT: o dia em que os dois documentos ficaram anexados. Trocar um arquivo depois não muda. */
     documentacaoProntaEm: c.documentacao_pronta_em || null,
+    /* ART/TRT de reforma por e-mail: o primeiro envio conta no indicador; o último, o endereço e a falha vão no cartão. */
+    docEmail: {
+      primeiroEm: c.doc_email_primeiro_em || null, ultimoEm: c.doc_email_ultimo_em || null, para: c.doc_email_para || "",
+      envios: Number(c.doc_email_envios) || 0, pendente: !!c.doc_email_pendente, erro: c.doc_email_erro || "",
+    },
   };
 }
 /* O laudo (registro em "docs") de um cadastro. O vínculo é o cliente_id: casar por CPF
@@ -3253,9 +3258,20 @@ function AppInterno({ session, onLogout }) {
   useEffect(() => { carregarDocumentosArt(); }, []);
   useAtualizacaoSozinha(() => podeVerDocs && buscarSozinha("/api/documentos-art", token, (r) => setDocumentosArt(r.documentos || [])));
   const enviarDocumentoArt = async (dados) => {
-    await apiFetch("/api/documentos-art", { method: "POST", token, body: dados });
-    notify("Documento anexado ✓");
+    const r = await apiFetch("/api/documentos-art", { method: "POST", token, body: dados });
+    const e = r?.email;
+    notify(!e ? "Documento anexado ✓"
+      : e.enviado ? `Documento anexado ✓ RT enviada para ${e.para}`
+      : e.enviando ? "Documento anexado ✓ A RT está sendo enviada ao cliente por e-mail."
+      : `Documento anexado ✓ Mas o e-mail ao cliente não saiu: ${e.erro}`);
     await Promise.all([carregarDocumentosArt(), carregarClientes()]);
+  };
+  const enviarRtPorEmail = async (clienteId) => {
+    try {
+      const r = await apiFetch(`/api/documentos-art/cliente/${clienteId}/enviar-email`, { method: "POST", token });
+      notify(`RT enviada para ${r.email} ✓`);
+    } catch (e) { notify(e.message); }
+    await carregarClientes();
   };
 
   /* ---- Qualidade: avaliações que os clientes deixaram (nota + comentário) ---- */
@@ -4936,7 +4952,7 @@ function AppInterno({ session, onLogout }) {
 
         {abaTop === "documentacao" && (
           <AbaDocumentacao token={token} docs={docs} addDoc={addDoc} updDoc={updDoc} delDoc={delDoc} carregando={docsCarregando} notify={notify} clientes={clientesAtivos} updCliente={updCliente} excluirCliente={delCliente} perfil={perfil}
-            documentosArt={documentosArt} enviarDocumentoArt={enviarDocumentoArt} excluirDocumentoArt={excluirDocumentoArt} precos={precos}
+            documentosArt={documentosArt} enviarDocumentoArt={enviarDocumentoArt} enviarRtPorEmail={enviarRtPorEmail} excluirDocumentoArt={excluirDocumentoArt} precos={precos}
             clientesProntos={clientesJaCarregados.current} documentosArtProntos={documentosArtProntos} converterParaVistoria={converterParaVistoria} />
         )}
         {abaTop === "arts" && (
@@ -9949,10 +9965,38 @@ function DadosParaDocumentacao({ cliente, notify }) {
   );
 }
 
+/* A RT no e-mail do cliente: quando foi, para onde, e o botão de mandar (de novo). */
+function EnvioDaRt({ cliente, documentos, enviar }) {
+  const [enviando, setEnviando] = useState(false);
+  const e = cliente.docEmail || {};
+  const trocado = e.ultimoEm && documentos.some((d) => new Date(d.enviadoEm) > new Date(e.ultimoEm));
+  const [cor, texto] = e.erro ? ["#C62828", `O e-mail não saiu: ${e.erro}`]
+    : trocado ? ["#B26A00", `Um arquivo foi trocado depois do envio de ${fmtDataHora(e.ultimoEm)}. Reenvie para o cliente receber o novo.`]
+    : e.ultimoEm ? ["#2E7D32", `Enviada para ${e.para} em ${fmtDataHora(e.ultimoEm)}${e.envios > 1 ? ` · ${e.envios} envios` : ""}`]
+    : e.pendente ? ["#B26A00", "Na fila para sair por e-mail."]
+    : ["#65758b", "Ainda não foi enviada por e-mail."];
+  const mandar = async () => {
+    if (!window.confirm(`Enviar a RT e a placa de obra para ${cliente.email || "o e-mail do cadastro"}?`)) return;
+    setEnviando(true);
+    await enviar(cliente.id);
+    setEnviando(false);
+  };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+      <span style={{ flex: 1, minWidth: 200, fontSize: 12.5, color: cor, overflowWrap: "anywhere" }}>
+        <Mail size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />{texto}
+      </span>
+      <button className="btn-ghost" style={{ color: AZUL_MEDIO, background: "#fff", padding: "6px 12px" }} onClick={mandar} disabled={enviando}>
+        {enviando ? <Loader2 size={14} className="spin" /> : <Send size={14} />} {e.ultimoEm ? "Reenviar por e-mail" : "Enviar por e-mail"}
+      </button>
+    </div>
+  );
+}
+
 /* sugestao: o valor da documentação que o Financeiro já conta enquanto ninguém lança
    (sugestaoDeCobranca — tabela do empreendimento, pelo nome normalizado). onSalvarCobranca:
    { salvar(id, patch), notify }, o mesmo contrato da LinhaCobranca do Setor de cobrança. */
-function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, excluirDocumento, onSalvarCobranca = null, mp = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
+function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valor: 0, origem: null }, enviarDocumento, enviarPorEmail, excluirDocumento, onSalvarCobranca = null, mp = null, atualizarEmpreendimento, empreendimentosComPreco = [], notify, onExcluirCadastro, onConverterParaVistoria = null }) {
   const [enviandoTipo, setEnviandoTipo] = useState(null);
   const [convertendo, setConvertendo] = useState(false);
   const converter = async () => {
@@ -10070,6 +10114,8 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
         })}
       </div>
 
+      {completo && cliente.status === STATUS_DOC_CONCLUIDA && enviarPorEmail && <EnvioDaRt cliente={cliente} documentos={documentos} enviar={enviarPorEmail} />}
+
       {/* Pagamento é responsabilidade deste setor — por isso fica editável aqui. É a mesma linha do
           Setor de cobrança (LinhaCobranca): valor sugerido, situação, data e forma. Antes havia só o
           seletor Pendente/Pago, e a ART/TRT entrava no Financeiro pelo preço de tabela — sem tabela
@@ -10108,7 +10154,7 @@ function CardDocumentosArt({ cliente, pedido, documentos = [], sugestao = { valo
   );
 }
 
-function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
+function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, notify, clientes = [], updCliente, excluirCliente, perfil, documentosArt = [], enviarDocumentoArt, enviarRtPorEmail, excluirDocumentoArt, clientesProntos, documentosArtProntos, precos = [], converterParaVistoria = null }) {
 
   /* Cobrança da ART/TRT pela mesma regra da vistoria: sugestão da ficha (tabela de documentação
      do empreendimento), e o lançamento grava valor, situação, data e forma no cadastro — é dali
@@ -10195,7 +10241,7 @@ function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, noti
             ) : (
               <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
                 Clientes que pediram Documentação ART/TRT pelo portal — vêm direto pra cá, sem passar pelo Agendamento (não têm vistoria).
-                Anexe os dois documentos finais: eles ficam guardados no Drive e o cliente baixa pelo portal informando CPF e e-mail.
+                Anexe os dois documentos finais: eles vão sozinhos para o e-mail do cliente, ficam guardados no Drive e também podem ser baixados pelo portal.
               </p>
             )}
             {!filtrados && quantosAntigos > 0 && (
@@ -10224,7 +10270,7 @@ function AbaDocumentacao({ token, docs, addDoc, updDoc, delDoc, carregando, noti
               {lista.map((p) => (
                 <CardDocumentosArt key={p.cliente.id} cliente={p.cliente} pedido={p} documentos={p.documentos}
                   sugestao={sugestaoDeCobranca(p.cliente, docDoCliente(p.cliente, docs), precoPorChave)}
-                  enviarDocumento={enviarDocumentoArt} excluirDocumento={excluirDocumentoArt}
+                  enviarDocumento={enviarDocumentoArt} enviarPorEmail={enviarRtPorEmail} excluirDocumento={excluirDocumentoArt}
                   onSalvarCobranca={updCliente ? { salvar: salvarCobranca, notify } : null} mp={cobra ? mp : null}
                   atualizarEmpreendimento={(id, empreendimento) => updCliente(id, { empreendimento })}
                   empreendimentosComPreco={precos.filter((p) => p.precoDocumentacao > 0).map((p) => p.empreendimento)}

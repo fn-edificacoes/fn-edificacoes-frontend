@@ -18,7 +18,7 @@
    Arquivo à parte, como a Rede Nacional: o App.jsx entrega os cadastros e as regras que são dele
    (o que é pedido em aberto, ficha financeira, dia local). */
 import React, { useMemo, useRef, useState } from "react";
-import { AlertTriangle, BarChart3, CalendarCheck, Clock, DollarSign, FileSignature, FolderOpen, HardHat } from "lucide-react";
+import { AlertTriangle, BarChart3, CalendarCheck, Clock, DollarSign, FileSignature, FolderOpen, HardHat, MailCheck, MailWarning, Send } from "lucide-react";
 
 const AZUL_MEDIO = "#2C75B5";
 const AZUL_MARINHO = "#12335B";
@@ -66,7 +66,11 @@ export function lerPedidos({ clientes, documentos, tipos, emAberto, ehAntigo, fi
     const entregue = antigo || f.realizado;
     const pedidoEm = antigo ? "" : diaLocal(cliente.criadoEm);
     const prontaEm = entregue ? diaLocal(antigo ? cliente.dataDesejada : cliente.documentacaoProntaEm) : "";
+    /* A RT por e-mail: conta o primeiro envio, para o reenvio não mudar o mês dela. */
+    const enviadaEm = cliente.docEmail?.primeiroEm ? diaLocal(cliente.docEmail.primeiroEm) : "";
     return {
+      enviadaEm, emailFalhou: !!cliente.docEmail?.erro,
+      semEnvio: !antigo && !enviadaEm && !aberto && tipos.every((t) => meus.some((d) => d.tipo === t)),
       cliente, documentos: meus, antigo, aberto, entregue, pedidoEm, prontaEm,
       faltaAssinada: aberto && !meus.some((d) => d.tipo === tipos[0]),
       faltaPlaca: aberto && !meus.some((d) => d.tipo === tipos[1]),
@@ -85,7 +89,10 @@ export function lerPedidos({ clientes, documentos, tipos, emAberto, ehAntigo, fi
 const emOrdem = (data) => (a, b) => (data(a) || "9999").localeCompare(data(b) || "9999") || a.cliente.id.localeCompare(b.cliente.id);
 const porPedido = emOrdem((p) => p.cliente.criadoEm);
 const porEntrega = emOrdem((p) => p.prontaEm);
+const porEnvio = (a, b) => (b.cliente.docEmail?.primeiroEm || "").localeCompare(a.cliente.docEmail?.primeiroEm || "") || a.cliente.id.localeCompare(b.cliente.id);
 const GRUPOS = {
+  enviadas: { rotulo: "RTs enviadas por e-mail", serve: (p) => !!p.enviadaEm, ordem: porEnvio },
+  "sem-envio": { rotulo: "RTs prontas ainda não enviadas por e-mail", serve: (p) => p.semEnvio, ordem: porEntrega },
   abertos: { rotulo: "Pedidos em aberto", serve: (p) => p.aberto, ordem: porPedido },
   parados: { rotulo: `Esperando há ${DIAS_DEMAIS} dias ou mais`, serve: (p) => p.espera >= DIAS_DEMAIS, ordem: porPedido },
   assinada: { rotulo: "Falta o TRT assinado", serve: (p) => p.faltaAssinada, ordem: porPedido },
@@ -94,6 +101,8 @@ const GRUPOS = {
 };
 function grupoDe(filtro) {
   if (GRUPOS[filtro]) return GRUPOS[filtro];
+  const envio = /^envio:(\d{4}-\d{2})$/.exec(filtro || "")?.[1];
+  if (envio) return { rotulo: `RTs enviadas por e-mail em ${mesPorExtenso(envio)}`, serve: (p) => p.enviadaEm.startsWith(envio), ordem: porEnvio };
   const mes = /^mes:(\d{4}-\d{2})$/.exec(filtro || "")?.[1];
   return mes ? { rotulo: `Entregues em ${mesPorExtenso(mes)}`, serve: (p) => p.prontaEm.startsWith(mes), ordem: porEntrega } : null;
 }
@@ -129,6 +138,8 @@ export function resumirPedidos(pedidos, hoje) {
   const tempos = pedidos.filter((p) => p.levou != null && diasEntre(p.prontaEm, hoje) <= JANELA_DO_TEMPO).map((p) => p.levou);
   const anos = [...new Set([...Object.keys(entregues), mes].map((m) => m.slice(0, 4)))].sort();
   return {
+    enviadas: contar("enviadas"), enviadasNoMes: pedidos.filter((p) => p.enviadaEm.startsWith(mes)).length,
+    semEnvio: contar("sem-envio"), comFalha: pedidos.filter((p) => p.semEnvio && p.emailFalhou).length,
     abertos: contar("abertos"), parados: contar("parados"), assinada: contar("assinada"), placa: contar("placa"),
     maiorEspera: Math.max(0, ...pedidos.map((p) => p.espera || 0)),
     mes, noMes: entregues[mes] || 0, mesAnterior: entregues[somarMeses(mes, -1)] || 0,
@@ -192,7 +203,10 @@ const ESTILOS = `
   .idoc-mes:hover .idoc-faixa, .idoc-mes:focus-visible .idoc-faixa { background: ${CINZA_CLARO}; }
   .idoc-numero:focus-visible, .idoc-mes:focus-visible, .idoc-link:focus-visible { outline: 2.5px solid ${AZUL_MARINHO}; outline-offset: 2px; }
   .idoc-link { border: none; background: none; padding: 4px 0; color: ${AZUL_MEDIO}; font-family: inherit; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+  .idoc-envios { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   @media (max-width: 760px) {
+    .idoc-envios { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .idoc-envios > :last-child { grid-column: 1 / -1; }
     .idoc-fila { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .idoc-resultado { grid-template-columns: minmax(0, 1fr); gap: 16px; }
     .idoc-numeros { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -352,6 +366,21 @@ export default function IndicadorDocumentacao({ pedidos, hoje, filtro, aoFiltrar
         {numero("placa", {
           rotulo: "Falta só a placa de obra", quantos: r.placa, carregado: pronto && documentosProntos, Icon: HardHat, apoio: "o TRT já está anexado",
         })}
+      </div>
+
+      <div style={{ marginTop: 18 }}>
+        <Titulo dica="Cada cliente conta uma vez, mesmo com reenvio.">RTs enviadas por e-mail</Titulo>
+        <div className="idoc-envios">
+          {numero("enviadas", {
+            rotulo: "RTs enviadas", quantos: r.enviadas, Icon: MailCheck, cor: r.enviadas ? VERDE : AZUL_MARINHO, apoio: "total, desde o início do envio",
+          })}
+          {numero(`envio:${r.mes}`, { rotulo: `Enviadas em ${nomeDoMes(r.mes)}`, quantos: r.enviadasNoMes, Icon: Send, apoio: "neste mês" })}
+          {numero("sem-envio", {
+            rotulo: "Prontas e não enviadas", quantos: r.semEnvio, carregado: pronto && documentosProntos, Icon: MailWarning,
+            cor: r.comFalha ? VERMELHO : r.semEnvio ? AZUL_MARINHO : VERDE,
+            apoio: r.comFalha ? `${plural(r.comFalha, "e-mail falhou", "e-mails falharam")}` : r.semEnvio ? "envie pelo botão de cada pedido" : "todas enviadas ✓",
+          })}
+        </div>
       </div>
 
       <div className="idoc-resultado" style={{ marginTop: 18 }}>

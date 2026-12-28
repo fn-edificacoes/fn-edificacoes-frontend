@@ -156,6 +156,8 @@ receber. Tocar num número filtra a lista de pedidos; quem já estava nela fica 
 tempo de lançar o pagamento depois de anexar o último documento.
 
 - `documentacaoEmAberto` (App.jsx) é a regra única de pedido em aberto: o sino e o indicador usam a mesma.
+- **RTs enviadas por e-mail** (28/12/2026): conta `docEmail.primeiroEm`, uma vez por cliente (reenvio não muda). "Prontas e não
+  enviadas" são as que falharam e as de antes do envio automático; o botão de enviar/reenviar é o `EnvioDaRt`, no cartão.
 - O dia da entrega é `documentacaoProntaEm`, gravado pelo servidor na primeira vez em que os dois documentos
   ficam anexados. Não use a data dos anexos: trocar um arquivo levaria a entrega para outro mês.
 - A base antiga (`ehHistorico`) só conta nas entregas, no mês do serviço: não tem data de pedido, e a placa
