@@ -26,6 +26,7 @@ import { formaDoRecebimento } from "./prestacao-contas-regras.js";
 import AbaColaboradores from "./colaboradores.jsx";
 import ImportarTrts from "./importar-trt.jsx";
 import IndicadorVistorias from "./indicador-vistorias.jsx";
+import ReceitaPorServico from "./receita-por-servico.jsx";
 import { AgoraNaFn, RitmoDasVistorias } from "./indicadores-resumo.jsx";
 import IndicadorDocumentacao, { lerPedidos, usePedidosFiltrados, PrazoDoPedido } from "./indicador-documentacao.jsx";
 import AbaLaudosPrazos from "./laudos-prazos.jsx";
@@ -14838,7 +14839,7 @@ function agruparPorEmpreendimento(clientes = []) {
 function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], periodo = PERIODO_TUDO, custos = null, despesas = null }) {
   const [busca, setBusca] = useState("");
   const [ordem, setOrdem] = useState({ chave: "total", dir: "desc" });
-  const [metricaGrafico, setMetricaGrafico] = useState("total");
+  const [servicoVisto, setServicoVisto] = useState("todos");
 
   const nomeVistoriadorPorId = {};
   /* A Gerência também vai a campo, mas não recebe por vistoria: o pagamento dela seria a
@@ -14874,7 +14875,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
 
   const SERVICOS = [
     { chave: "vistoria", rotulo: "Vistoria de entrega de chaves", campoPreco: "precoVistoria" },
-    { chave: "documentacao", rotulo: SERVICO_DOCUMENTACAO, campoPreco: "precoDocumentacao" },
+    { chave: "documentacao", rotulo: ROTULO_SERVICO[SERVICO_DOCUMENTACAO], campoPreco: "precoDocumentacao" },
   ];
 
   // chave "empreendimento-normalizado||servico" -> { qtd, cobrado, recebido, custo… }
@@ -14887,16 +14888,23 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
       // Gerência definiu como padrão); sem isso, a primeira grafia que aparecer decide.
       cruzamento[k] = { chaveEmp, empreendimento: nomeCanonicoPorChave[chaveEmp] || bruto, servico,
         qtd: 0, qtdPagos: 0, qtdGerencia: 0, qtdLancados: 0, cobrado: 0, recebido: 0, aReceber: 0, aMais: 0, antigaSemPagamento: 0,
-        custo: 0, custoArt: 0, qtdArts: 0, lucroExtra: 0 };
+        custo: 0, custoArt: 0, qtdArts: 0, lucroExtra: 0, meses: {} };
     }
     return cruzamento[k];
   };
+  /* O mesmo dinheiro da linha, repartido por mês, para o gráfico de cada serviço. "" é o que não tem data. */
+  const somarNoMes = (l, dia, { receita = 0, custo = 0, qtd = 0 }) => {
+    const m = (l.meses[partesDaData(dia) ? String(dia).slice(0, 7) : ""] ||= { receita: 0, custo: 0, qtd: 0 });
+    m.receita += receita; m.custo += custo; m.qtd += qtd;
+  };
   let vistoriasSemCustoDefinido = 0, documentacoesSemTaxa = 0;
   const registrar = (c, servico, f) => {
+    const dia = dataDeReferencia(c, docs);
     const l = linhaDe(c.empreendimento?.trim() || "(sem empreendimento)", servico);
     l.qtd += 1;
     if (f.situacao === "Pago") l.qtdPagos += 1;
     l.cobrado += f.valor;
+    somarNoMes(l, dia, { receita: f.valor, qtd: 1 });
     if (f.origemValor === "lancado") l.qtdLancados += 1;
     l.recebido += f.recebido;
     l.aReceber += f.aReceber;
@@ -14909,7 +14917,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
        tela diz quantas são. Na base antiga a taxa não foi anotada, e não há o que cobrar de ninguém. */
     if (servico === "documentacao") {
       const taxa = taxaDaArtPorCliente[c.id];
-      if (taxa != null) l.custo += taxa;
+      if (taxa != null) { l.custo += taxa; somarNoMes(l, dia, { custo: taxa }); }
       else if (f.realizado && !ehHistorico(c)) documentacoesSemTaxa += 1;
       return;
     }
@@ -14918,7 +14926,8 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     const t = custoTecnicoPorCliente[c.id];
     /* Pago e ainda não vistoriado: o técnico ainda não tem o que receber. */
     if (!t) { if (f.realizado) vistoriasSemCustoDefinido += 1; return; }
-    if (t.daGerencia) { l.qtdGerencia += 1; l.lucroExtra += t.valorReferencia; } else l.custo += t.valor;
+    if (t.daGerencia) { l.qtdGerencia += 1; l.lucroExtra += t.valorReferencia; }
+    else { l.custo += t.valor; somarNoMes(l, dia, { custo: t.valor }); }
   };
 
 
@@ -14946,6 +14955,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     if (!dentroDoPeriodo(a.emitidaEm, periodo)) return;
     const l = linhaDe(a.empreendimento, "vistoria");
     l.custo += a.valor; l.custoArt += a.valor; l.qtdArts += 1;
+    somarNoMes(l, a.emitidaEm, { custo: a.valor });
   });
 
   /* Pagamento aos técnicos: o mesmo cálculo da tela Financeiro › Pagamento de técnicos. */
@@ -14980,9 +14990,8 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
     .sort((a, b) => b.total - a.total || a.empreendimento.localeCompare(b.empreendimento, "pt-BR"));
 
   const termoBusca = busca.trim().toLowerCase();
-  const linhasFiltradas = termoBusca
-    ? linhas.filter((l) => `${l.empreendimento} ${l.rotulo}`.toLowerCase().includes(termoBusca))
-    : linhas;
+  const linhasFiltradas = linhas.filter((l) => (servicoVisto === "todos" || l.servico === servicoVisto)
+    && (!termoBusca || `${l.empreendimento} ${l.rotulo}`.toLowerCase().includes(termoBusca)));
 
   const totalGeral = linhasFiltradas.reduce((s, l) => s + l.total, 0);
   const totalRecebido = linhasFiltradas.reduce((s, l) => s + l.recebido, 0);
@@ -15024,33 +15033,17 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
       : dir * ((Number(a[ordem.chave]) || 0) - (Number(b[ordem.chave]) || 0));
   });
 
-  // Painel "por empreendimento": soma os serviços de cada um pra dar uma leitura visual rápida.
-  const METRICAS_GRAFICO = {
-    total: { rotulo: "Total", cor: AZUL_MARINHO },
-    custo: { rotulo: "Custo", cor: "#C62828" },
-    recebido: { rotulo: "Recebido", cor: "#2E7D32" },
-    lucro: { rotulo: "Lucro", cor: "#6A4C93" },
-  };
-  const porEmpreendimento = {};
-  linhasFiltradas.forEach((l) => {
-    if (!porEmpreendimento[l.empreendimento]) {
-      porEmpreendimento[l.empreendimento] = { empreendimento: l.empreendimento, total: 0, custo: 0, recebido: 0, lucro: 0 };
-    }
-    const acc = porEmpreendimento[l.empreendimento];
-    acc.total += l.total; acc.custo += l.custo; acc.recebido += l.recebido; acc.lucro += l.lucro;
-  });
-  const todosEmpreendimentos = Object.values(porEmpreendimento);
-  const somaMetricaTotal = todosEmpreendimentos.reduce((s, b) => s + b[metricaGrafico], 0);
-  const barras = todosEmpreendimentos
-    .sort((a, b) => b[metricaGrafico] - a[metricaGrafico])
-    .slice(0, 8);
-  const maxBarra = Math.max(...barras.map((b) => b[metricaGrafico]), 1);
-
   return (
     <>
     <Card icon={TrendingUp} titulo={`Receita por empreendimento e serviço — ${rotuloPeriodo(periodo)}`}>
-      <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 14px" }}>
-        Uma linha por empreendimento e tipo de serviço. Entram os serviços <strong>realizados ou já pagos</strong>:
+      <p style={{ fontSize: 13.5, color: "#65758b", margin: "0 0 8px" }}>
+        Vistoria e ART/TRT de reforma separadas, cada uma com os seus custos.
+        {custos && (!custos.carregado || !despesas) && <em> Carregando os custos…</em>}
+      </p>
+      <details style={{ margin: "0 0 14px" }}>
+      <summary style={{ fontSize: 13, fontWeight: 700, color: "#2C75B5", cursor: "pointer" }}>Como esta conta é feita</summary>
+      <p style={{ fontSize: 13.5, color: "#65758b", margin: "8px 0 0" }}>
+        Na tabela, uma linha por empreendimento e tipo de serviço. Entram os serviços <strong>realizados ou já pagos</strong>:
         vistoria feita (o técnico finalizou), documentação pronta, ou pagamento confirmado pelo Atendimento — que conta
         na hora, sem esperar o laudo. É a mesma regra dos Indicadores e do Financeiro.
         Custos: técnico pela regra do dia ({fmtReal(custos?.config?.tecnicoPrimeiraDoDia ?? 100)} a 1ª vistoria,
@@ -15059,13 +15052,13 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
         período (uma por grupo de até {custos?.config?.artCapacidade ?? 50} pessoas) — a coluna "Lucro" já desconta tudo isso.
         Vistoria feita pela própria Gerência não entra como custo: não há pagamento a fazer, e o valor que
         caberia ao técnico aparece como <strong>lucro extra</strong>.
-        {custos && (!custos.carregado || !despesas) && <em> Carregando os custos…</em>}
         Os valores vêm do <strong>Setor de cobrança</strong> (Agendamento → Cobrança) e, na ART/TRT, do card
         da Documentação, onde se lança o que foi cobrado e como ficou o pagamento; o ponto verde marca as
         linhas que já têm valor lançado. O que ainda não foi lançado entra pelo valor do registro da vistoria
         ou, sem ele, pelo preço de tabela do empreendimento — o mesmo número que aparece sugerido na
         cobrança. "Recebido" soma o que está como Pago (valor cheio) e o que está como Parcial (só o que já entrou).
       </p>
+      </details>
 
       {semData > 0 && (
         <p style={{ fontSize: 12.5, color: "#B26A00", margin: "0 0 14px" }}>
@@ -15086,7 +15079,20 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
 
       {linhas.length > 0 && (
         <>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10, marginBottom: 16 }}>
+          {/* Um filtro só, no topo: vale para os números, os painéis e a tabela. */}
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+            <div role="group" aria-label="Serviço" style={{ display: "flex", gap: 4, flexWrap: "wrap", background: CINZA_CLARO, borderRadius: 10, padding: 3 }}>
+              {[["todos", "Todos"], ["vistoria", "Vistoria"], ["documentacao", ROTULO_SERVICO[SERVICO_DOCUMENTACAO]]].map(([k, rotulo]) => (
+                <button key={k} type="button" aria-pressed={servicoVisto === k} onClick={() => setServicoVisto(k)}
+                  style={{ border: 0, borderRadius: 8, padding: "7px 13px", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+                    background: servicoVisto === k ? "#fff" : "transparent", color: servicoVisto === k ? AZUL_MARINHO : "#5b6b80",
+                    boxShadow: servicoVisto === k ? "0 1px 3px rgba(18,51,91,.18)" : "none" }}>{rotulo}</button>
+              ))}
+            </div>
+            <input type="search" aria-label="Buscar por empreendimento ou serviço" style={{ ...inp, flex: "1 1 240px", minWidth: 0 }} placeholder="Buscar por empreendimento ou serviço…"
+              value={busca} onChange={(e) => setBusca(e.target.value)} />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginBottom: 16 }}>
             <KpiCard label="Receita total" valor={fmtReal(totalGeral)} cor={AZUL_MARINHO} percentual={fmtPct(totalGeral, totalGeral)} />
             <KpiCard label="Custo" valor={fmtReal(totalCusto)} cor="#C62828" percentual={fmtPct(totalCusto, totalGeral)} />
             <KpiCard label="Recebido" valor={fmtReal(totalRecebido)} cor="#2E7D32" percentual={fmtPct(totalRecebido, totalGeral)} />
@@ -15105,44 +15111,14 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
             </p>
           )}
 
-          {barras.length > 0 && (
-            <div style={{ border: `1px solid ${CINZA_BORDA}`, borderRadius: 12, padding: "14px 16px", marginBottom: 16 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
-                <strong style={{ fontSize: 13, color: AZUL_MARINHO }}>Por empreendimento</strong>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                  {Object.entries(METRICAS_GRAFICO).map(([k, m]) => (
-                    <button key={k} type="button" onClick={() => setMetricaGrafico(k)}
-                      style={{ padding: "4px 10px", borderRadius: 20, fontSize: 11.5, fontWeight: 600, cursor: "pointer",
-                        border: `1.5px solid ${metricaGrafico === k ? m.cor : CINZA_BORDA}`,
-                        background: metricaGrafico === k ? m.cor : "#fff", color: metricaGrafico === k ? "#fff" : "#4a5a70" }}>
-                      {m.rotulo}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div style={{ display: "grid", gap: 8 }}>
-                {barras.map((b) => (
-                  <div key={b.empreendimento} style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <div style={{ width: 140, fontSize: 12, color: "#4a5a70", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 }} title={b.empreendimento}>
-                      {b.empreendimento}
-                    </div>
-                    <div style={{ flex: 1, height: 16, borderRadius: 8, background: CINZA_CLARO, overflow: "hidden" }}>
-                      <div style={{ width: `${b[metricaGrafico] > 0 ? Math.max((b[metricaGrafico] / maxBarra) * 100, 2) : 0}%`, height: "100%", background: METRICAS_GRAFICO[metricaGrafico].cor, borderRadius: 8, transition: "width .3s" }} />
-                    </div>
-                    <div style={{ width: 128, textAlign: "right", fontSize: 12, fontWeight: 700, color: METRICAS_GRAFICO[metricaGrafico].cor, flexShrink: 0 }}>
-                      {fmtReal(b[metricaGrafico])} <span style={{ fontWeight: 600, opacity: 0.75 }}>({fmtPct(b[metricaGrafico], somaMetricaTotal)})</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+          {linhasFiltradas.length > 0 && (
+            <ReceitaPorServico linhas={linhasFiltradas} servicos={servicoVisto === "todos" ? undefined : [servicoVisto]}
+              carregandoCustos={{ vistoria: !!custos && !custos.carregado, documentacao: !despesas }}
+              aoEscolher={(nome) => setBusca((b) => (b === nome ? "" : nome))} />
           )}
 
-          <input style={{ ...inp, marginBottom: 14, width: "100%" }} placeholder="Buscar por empreendimento ou serviço…"
-            value={busca} onChange={(e) => setBusca(e.target.value)} />
-
           {linhasFiltradas.length === 0 && (
-            <p style={{ color: "#8593a8", fontSize: 14 }}>Nada encontrado para "{busca}".</p>
+            <p style={{ color: "#8593a8", fontSize: 14 }}>Nada encontrado{busca && <> para "{busca}"</>}.</p>
           )}
 
           {linhasFiltradas.length > 0 && (
