@@ -117,6 +117,7 @@ src/cobranca-mp.jsx         cobrança pelo Mercado Pago: Pix (QR Code, copia e c
 src/prestacao-contas.jsx    Financeiro › Prestação de contas: gráficos, PDF, planilha e comprovantes do mês | prestacao-contas-regras.js (puro)
 src/contratos.jsx           Contratos: aba da equipe, seção da ficha do cliente e "Meus contratos" no portal
 src/indicador-documentacao.jsx Documentação › TRTs de reforma: o que falta fazer, entregas por mês, tempo e a receber
+src/receita-por-servico.jsx Gerência › Financeiro › Receitas: um painel para a vistoria e outro para a ART/TRT de reforma (receita, custos, mês a mês, empreendimentos); só soma as linhas do CardReceitaEstimada
 src/indicador-vistorias.jsx Gerência › Indicadores: vistorias por mês/semana/dia, por vistoriador e por empreendimento
 src/indicadores-resumo.jsx  Gerência › Indicadores: "Como a FN está agora" e "Ritmo das vistorias"
 src/documentacao-construtora.jsx Meus documentos (técnico), anexo da ART, Minha ART (portal) e Gerência › Construtoras
