@@ -120,6 +120,10 @@ export function partesDaFolha(d) {
    a pendência sempre acima de zero. Dá para anexar o comprovante assim mesmo. */
 export const lancadaPeloSistema = (d) => !!d?.origem;
 export const contaNaDocumentacao = (d) => contaNosIndicadores(d) && !lancadaPeloSistema(d);
+/* ART, TRT e taxa de conselho: o conselho dá boleto e comprovante, não emite nota fiscal. O comprovante basta. */
+const SUB_TAXA_DE_CONSELHO = ["ART", "TRT", "Taxas de conselho profissional"];
+export const dispensaNota = (d) => d?.categoria === "Tributos e Taxas" && SUB_TAXA_DE_CONSELHO.includes(d?.subcategoria);
+const temAnexo = (d) => (d?.anexos?.length || 0) > 0;
 export const PENDENCIAS_DOC = {
   semComprovante: "Falta comprovante",
   semNota: "Sem nota fiscal",
@@ -128,14 +132,15 @@ export const PENDENCIAS_DOC = {
 export function pendenciasDocumentais(d) {
   if (lancadaPeloSistema(d)) return [];
   const p = [];
-  const temAnexo = (d?.anexos?.length || 0) > 0;
-  if (!temAnexo) p.push("semComprovante");
+  if (!temAnexo(d)) p.push("semComprovante");
+  if (dispensaNota(d)) return p;
   if (!String(d?.numeroNf || "").trim()) p.push("semNota");
   else if (d?.nfCnpjFn !== true) p.push("notaSemCnpj");
   return p;
 }
 export function statusDocumental(d) {
-  if (lancadaPeloSistema(d)) return { chave: "sistema", rotulo: "Lançada pelo sistema", ok: true, todas: ["sistema"] };
+  /* A ART que o sistema lançou fica completa quando alguém anexa o comprovante; sem ele, continua sem cobrança. */
+  if (lancadaPeloSistema(d) && !(dispensaNota(d) && temAnexo(d))) return { chave: "sistema", rotulo: "Lançada pelo sistema", ok: true, todas: ["sistema"] };
   const p = pendenciasDocumentais(d);
   if (!p.length) return { chave: "completo", rotulo: "Documento completo", ok: true, todas: ["completo"] };
   return { chave: p[0], rotulo: PENDENCIAS_DOC[p[0]], ok: false, todas: p };

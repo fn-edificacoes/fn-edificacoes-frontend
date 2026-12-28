@@ -408,6 +408,8 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   Dashboard, relatório e planilha do contador saem dessas mesmas funções.
 - **Pendência de documento** (`contaNaDocumentacao`): despesa que o próprio sistema lança (folha, ART, tarifa do Mercado
   Pago) não pede nota nem comprovante e tem o selo "Lançada pelo sistema" — com ela na conta, a pendência nunca zerava.
+- **ART, TRT e taxa de conselho** (`dispensaNota`, em Tributos e Taxas) não pedem nota fiscal, só comprovante: com ele
+  anexado o status é "Documento completo", também na ART que o sistema lançou.
 - **A mesma nota em duas despesas**: o servidor pergunta antes de gravar (`mandarComConfirmacao`), e as que já estavam
   repetidas aparecem em Notas e Comprovantes (`CardNotasRepetidas`), com "São despesas diferentes".
 - **Notas emitidas pela FN** (Notas e Comprovantes › "Emitidas para clientes", `NotasEmitidas`): cada receita que já
