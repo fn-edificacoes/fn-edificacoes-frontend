@@ -443,6 +443,8 @@ cadastro rápido (`ModalDespesa`) de qualquer tela.
   da vistoria** lista o que ainda não chegou à hora da visita, para registrar pagamento antecipado — inclusive quem
   não tem técnico nem data. A busca procura no filtro aberto e, sem ninguém nele, em todos os outros (a tela abre em
   "Falta lançar", e a resposta "Nada nesta situação" fazia parecer que era preciso agendar para cobrar).
+- **Cancelados com valor pago** mostra também o recebido **negativo** (devolveu mais do que entrou), com o aviso e o
+  "Desfazer" na linha da equipe: ele desce o recebido do mês e não aparecia em lista nenhuma (27/12/2026).
 - **A sugestão de valor também é a ficha.** `sugestaoDeCobranca(cliente, doc, precoPorChave)` devolve
   o que a ficha usaria sem lançamento — registro da vistoria → preço de tabela (cada serviço pelo seu preço, no valor do
   dia do pedido: `precoNaEpoca`; revistoria sem preço próprio fica em "Falta lançar") — e a origem, que a linha mostra embaixo do

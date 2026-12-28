@@ -6589,6 +6589,12 @@ function ListaDePagamentos({ cliente, saldo, cancelado, podeAgir, notify, pergun
               )}
             </span>
           )}
+          {saldo.recebido < 0 && (
+            <span style={{ background: "#FFF4E0", color: "#8a5300", borderRadius: 8, padding: "7px 11px" }}>
+              Saiu <strong>{fmtReal(-saldo.recebido)}</strong> a mais do que entrou. Se foi uma devolução só, clique em <strong>Desfazer</strong> na
+              que a equipe registrou. Se o dinheiro voltou duas vezes, peça a diferença ao cliente.
+            </span>
+          )}
           <button className="btn-mini" style={{ background: "#fff", color: AZUL_MEDIO, border: `1px solid ${CINZA_BORDA}` }} onClick={verHistorico}>
             {historico === "carregando" ? <Loader2 size={11} className="spin" /> : <Clock size={11} />} {Array.isArray(historico) ? "Fechar histórico" : "Histórico"}
           </button>
@@ -6903,8 +6909,9 @@ function AbaQualidadeCobranca({ clientes = [], todosClientes = clientes, docs = 
   /* Os dois casos em que a FN está com dinheiro que pode não ser dela. Entram os de ART/TRT também:
      não há outra tela que os junte. */
   const pagouAMais = clientes.filter((c) => !STATUS_FORA_DO_FINANCEIRO.includes(c.status) && saldoDoCliente(c).aMais > 0);
-  // "clientes" chega aqui sem os cancelados; estes saem da lista completa.
-  const canceladosPagos = todosClientes.filter((c) => STATUS_FORA_DO_FINANCEIRO.includes(c.status) && saldoDoCliente(c).recebido > 0);
+  /* "clientes" chega aqui sem os cancelados; estes saem da lista completa. Negativo entra também: é devolução a mais,
+     que desce o recebido do mês e não aparecia em lista nenhuma. */
+  const canceladosPagos = todosClientes.filter((c) => STATUS_FORA_DO_FINANCEIRO.includes(c.status) && saldoDoCliente(c).recebido !== 0);
 
   const listas = { lancar: faltaLancar, aberto: emAberto, quitadas, todas: naJanela, antecipar: antecipaveis, antiga: baseAntiga, amais: pagouAMais, cancelados: canceladosPagos };
   const termo = busca.trim().toLowerCase();
