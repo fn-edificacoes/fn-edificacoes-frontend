@@ -3655,6 +3655,18 @@ function AppInterno({ session, onLogout }) {
     }
   };
 
+  /* Tira os preços repetidos do mesmo prédio. São os que a conta já não usava (indexarPrecos): nenhum valor de
+     cliente nem de receita muda. */
+  const removerPrecosRepetidos = async (ids) => {
+    let ok = true;
+    try {
+      for (const id of ids) await apiFetch(`/api/precos-empreendimento/${encodeURIComponent(id)}`, { method: "DELETE", token });
+      notify("Pronto: agora cada prédio tem um preço só ✓");
+    } catch (e) { ok = false; notify(`Não foi possível tirar todos os preços repetidos: ${e.message}`); }
+    await carregarPrecos();
+    return ok;
+  };
+
   /* ---- Prospecção: carteira comercial de empreendimentos (só Gerência) ---- */
   const [prospeccao, setProspeccao] = useState([]);
   const [prospeccaoCarregando, setProspeccaoCarregando] = useState(false);
@@ -5017,7 +5029,7 @@ function AppInterno({ session, onLogout }) {
             salvarItemCatalogo={salvarItemCatalogoAdmin} excluirItemCatalogo={excluirItemCatalogoAdmin}
             vales={vales} valesCarregando={valesCarregando}
             vendas={vendas} vendasCarregando={vendasCarregando} atualizarVenda={atualizarVenda} recarregarVendas={carregarVendas}
-            precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef} carregarEmpreendimentosRef={carregarEmpreendimentosRef}
+            precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} removerPrecosRepetidos={removerPrecosRepetidos} empreendimentosRef={empreendimentosRef} carregarEmpreendimentosRef={carregarEmpreendimentosRef}
             padronizarEmpreendimento={padronizarEmpreendimento}
             prospeccao={prospeccao} prospeccaoCarregando={prospeccaoCarregando} atualizarProspeccao={atualizarProspeccao}
             publicarProspeccaoDrive={publicarProspeccaoDrive}
@@ -14565,7 +14577,7 @@ function CardVendasComissoes({ vendas, carregando, atualizarVenda, notify }) {
    pedidos de antes continuam com o preço da época. */
 const SERVICOS_COM_PRECO = [["precoVistoria", "Vistoria"], ["precoDocumentacao", "Documentação ART/TRT"], ["precoRevistoria", "Revistoria"]];
 const temAlgumPreco = (p) => !!p && SERVICOS_COM_PRECO.some(([campo]) => p[campo]);
-function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPreco, onRemover, notify }) {
+function LinhaPrecoEmpreendimento({ empreendimento, construtora, outrosNomes = [], preco, salvarPreco, onRemover, notify }) {
   const [editando, setEditando] = useState(false);
   const [valores, setValores] = useState({});
   const [desde, setDesde] = useState("");
@@ -14601,6 +14613,7 @@ function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPr
       <td style={{ padding: "8px 10px" }}>
         <div style={{ fontWeight: 600 }}>{empreendimento}</div>
         {construtora && <div style={{ fontSize: 11.5, color: "#8593a8" }}>{construtora}</div>}
+        {outrosNomes.length > 0 && <div style={{ fontSize: 11.5, color: "#8593a8" }}>Também escrito: {outrosNomes.join(", ")}</div>}
       </td>
       {SERVICOS_COM_PRECO.map(([campo, rotulo], i) => {
         const epocas = preco?.historico?.[campo] || [];
@@ -14662,48 +14675,64 @@ function LinhaPrecoEmpreendimento({ empreendimento, construtora, preco, salvarPr
   );
 }
 
-function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimentosRef = [], clientes = [], adicionarEmpreendimento, removerEmpreendimento, notify }) {
+function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, removerPrecosRepetidos, empreendimentosRef = [], clientes = [], adicionarEmpreendimento, removerEmpreendimento, notify }) {
   const [busca, setBusca] = useState("");
   const [soComPreco, setSoComPreco] = useState(false);
   const [novoNome, setNovoNome] = useState("");
   const [novaConstrutora, setNovaConstrutora] = useState("");
   const [salvandoNovo, setSalvandoNovo] = useState(false);
   const [removendo, setRemovendo] = useState(null);
+  const [vendoRepetidos, setVendoRepetidos] = useState(false);
+  const [limpando, setLimpando] = useState(false);
 
   /* A lista de empreendimentos vem da planilha do Drive (empreendimentos_ref). Junta com
      qualquer empreendimento que já tenha preço salvo ou que apareça em cadastros de cliente,
      pra não sumir nada que já estava em uso antes desta tela existir. */
-  const porNome = new Map();
-  empreendimentosRef.forEach((e) => {
-    const nome = (e.empreendimento || "").trim();
-    if (nome && !porNome.has(nome)) porNome.set(nome, e.construtora || "");
+  /* Uma linha por prédio, e não por grafia (28/12/2026): o cadastro do cliente grava em maiúsculas e a lista
+     oficial não, então "Walter Rangel" e "WALTER RANGEL" viravam duas linhas e um aviso de preço em dobro que
+     não saía nem depois de remover. O casamento é o de sempre, normalizarChaveEmpreendimento. */
+  const predios = new Map();
+  const juntar = (bruto, construtora, origem) => {
+    const nome = (bruto || "").trim();
+    if (!nome) return;
+    const chave = normalizarChaveEmpreendimento(nome) || nome;
+    if (!predios.has(chave)) predios.set(chave, { chave, construtora: "", nomes: [], naLista: [], precosAtivos: [] });
+    const g = predios.get(chave);
+    if (!g.construtora) g.construtora = construtora || "";
+    if (!g.nomes.includes(nome)) g.nomes.push(nome);
+    if (origem === "lista" && !g.naLista.includes(nome)) g.naLista.push(nome);
+  };
+  empreendimentosRef.forEach((e) => juntar(e.empreendimento, e.construtora, "lista"));
+  precos.filter((p) => !p.removido).forEach((p) => {
+    juntar(p.empreendimento, "", "preco");
+    predios.get(normalizarChaveEmpreendimento(p.empreendimento) || p.empreendimento.trim())?.precosAtivos.push(p);
   });
-  precos.forEach((p) => { if (p.empreendimento && !p.removido && !porNome.has(p.empreendimento)) porNome.set(p.empreendimento, ""); });
-  clientes.forEach((c) => {
-    const nome = (c.empreendimento || "").trim();
-    if (nome && !porNome.has(nome)) porNome.set(nome, c.construtora || "");
-  });
+  clientes.forEach((c) => juntar(c.empreendimento, c.construtora, "cliente"));
 
-  const precoPorNome = {};
-  precos.forEach((p) => { precoPorNome[p.empreendimento] = p; });
+  /* O nome da linha é o do preço que vale: é por ele que o servidor grava, e é o que Receitas mostra. */
+  const precoQueVale = indexarPrecos(precos);
+  const todas = [...predios.values()].map((g) => {
+    const preco = precoQueVale[g.chave];
+    const empreendimento = preco && !preco.removido ? preco.empreendimento : g.nomes[0];
+    const vistos = new Set([semAcento(empreendimento)]);
+    /* Só o que é outro nome de verdade: maiúscula e acento não interessam a quem lê. */
+    const outrosNomes = g.nomes.filter((n) => !vistos.has(semAcento(n)) && vistos.add(semAcento(n)));
+    return { ...g, empreendimento, outrosNomes, preco };
+  });
 
   const termo = busca.trim().toLowerCase();
-  const linhas = [...porNome.entries()]
-    .map(([empreendimento, construtora]) => ({ empreendimento, construtora, preco: precoPorNome[empreendimento] }))
-    .filter((l) => !termo || `${l.empreendimento} ${l.construtora}`.toLowerCase().includes(termo))
+  const linhas = todas
+    .filter((l) => !termo || `${l.nomes.join(" ")} ${l.construtora}`.toLowerCase().includes(termo))
     .filter((l) => !soComPreco || temAlgumPreco(l.preco))
     .sort((a, b) => a.empreendimento.localeCompare(b.empreendimento, "pt-BR"));
 
-  const comPreco = [...porNome.keys()].filter((n) => temAlgumPreco(precoPorNome[n])).length;
-  /* O mesmo prédio escrito de dois jeitos: o preço que vale é um só (indexarPrecos), e mexer no outro não
-     muda nada. O servidor já não deixa criar o segundo; aqui aparecem os que existem. */
-  const precoQueVale = indexarPrecos(precos);
-  const nomesPorChave = new Map();
-  [...porNome.keys()].filter((n) => precoPorNome[n]).forEach((n) => {
-    const chave = normalizarChaveEmpreendimento(n);
-    nomesPorChave.set(chave, [...(nomesPorChave.get(chave) || []), n]);
-  });
-  const repetidos = [...nomesPorChave].filter(([, nomes]) => nomes.length > 1);
+  const comPreco = todas.filter((l) => temAlgumPreco(l.preco)).length;
+  /* Dois preços ativos no mesmo prédio: a conta usa um só, e mexer no outro não muda nada. O servidor já não
+     deixa criar o segundo; aqui aparecem os que ficaram de antes, com o botão que tira os que não valem. */
+  const repetidos = todas.filter((l) => l.precosAtivos.length > 1)
+    .map((l) => ({ chave: l.chave, fica: l.preco, saem: l.precosAtivos.filter((p) => p.id !== l.preco.id) }));
+  const valoresDe = (p) => SERVICOS_COM_PRECO.filter(([campo]) => p[campo]).map(([campo, rotulo]) => `${rotulo} ${fmtReal(p[campo])}`).join(" · ") || "sem valor";
+  const diferente = (a, b) => SERVICOS_COM_PRECO.some(([campo]) => b[campo] && a[campo] !== b[campo]);
 
   return (
     <Card icon={DollarSign} titulo="Preços por empreendimento">
@@ -14713,11 +14742,42 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
         com o preço da época. Revistoria sem preço fica em "Falta lançar", na cobrança, até alguém pôr o valor.
       </p>
       {repetidos.length > 0 && (
-        <div style={{ background: "#FFF8E6", border: "1px solid #F0D9A8", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#8a5a00", lineHeight: 1.5, marginBottom: 14 }}>
-          <strong>Empreendimento com dois preços.</strong> Parece o mesmo prédio, escrito de jeitos diferentes. Só um preço vale; remova o outro da lista.
-          {repetidos.map(([chave, nomes]) => (
-            <div key={chave}>• {nomes.map((n) => `"${n}"`).join(" e ")}: vale o de "{precoQueVale[chave]?.empreendimento}".</div>
-          ))}
+        <div style={{ background: "#FFF8E6", border: "1px solid #F0D9A8", borderRadius: 10, padding: "12px 14px", fontSize: 13, color: "#8a5a00", lineHeight: 1.5, marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ flex: "1 1 260px" }}>
+              <strong>{repetidos.length === 1 ? "1 prédio está" : `${repetidos.length} prédios estão`} com preço repetido.</strong> A conta já usa um só; os outros só confundem.
+            </span>
+            {vendoRepetidos
+              ? <button className="btn-ghost" style={{ color: AZUL_MARINHO, background: "#fff" }} onClick={() => setVendoRepetidos(false)}>Fechar</button>
+              : <button className="btn-solid" style={{ width: "auto", padding: "8px 14px" }} onClick={() => setVendoRepetidos(true)}>Conferir e resolver</button>}
+          </div>
+          {vendoRepetidos && (
+            <>
+              <div style={{ display: "grid", gap: 8, margin: "12px 0" }}>
+                {repetidos.map(({ chave, fica, saem }) => (
+                  <div key={chave} style={{ background: "#fff", border: "1px solid #F0D9A8", borderRadius: 8, padding: "8px 12px", color: "#33445a" }}>
+                    <div><strong style={{ color: "#2E7D32" }}>Fica:</strong> {fica.empreendimento} <span style={{ color: "#65758b" }}>({valoresDe(fica)})</span></div>
+                    {saem.map((p) => (
+                      <div key={p.id}><strong style={{ color: "#c62828" }}>Sai:</strong> {p.empreendimento} <span style={{ color: "#65758b" }}>({valoresDe(p)})</span>
+                        {diferente(fica, p) && <strong style={{ color: "#B26A00" }}> · valor diferente</strong>}</div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              <p style={{ margin: "0 0 10px" }}>
+                Nenhum cliente, cobrança ou receita muda: os que saem já não eram usados. Se o valor certo for o de um que sai, corrija o preço na tabela abaixo antes.
+              </p>
+              <button className="btn-solid" style={{ width: "auto", padding: "9px 16px" }} disabled={limpando}
+                onClick={async () => {
+                  setLimpando(true);
+                  const ok = await removerPrecosRepetidos(repetidos.flatMap((x) => x.saem.map((p) => p.id)));
+                  setLimpando(false);
+                  if (ok) setVendoRepetidos(false);
+                }}>
+                {limpando ? <Loader2 size={15} className="spin" /> : <Check size={15} />} Deixar um preço só em cada prédio
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -14737,6 +14797,8 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
           <button className="btn-solid" style={{ width: "auto", padding: "9px 16px" }} disabled={salvandoNovo}
             onClick={async () => {
               if (!novoNome.trim()) { notify("Informe o nome do empreendimento"); return; }
+              const jaTem = predios.get(normalizarChaveEmpreendimento(novoNome))?.naLista[0];
+              if (jaTem) { notify(`Este prédio já está na lista, com o nome "${jaTem}".`); return; }
               setSalvandoNovo(true);
               const ok = await adicionarEmpreendimento(novoNome.trim(), novaConstrutora.trim());
               setSalvandoNovo(false);
@@ -14753,21 +14815,26 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
           <input type="checkbox" checked={soComPreco} onChange={(e) => setSoComPreco(e.target.checked)} />
           Só com preço definido
         </label>
-        <span style={{ fontSize: 12.5, color: "#8593a8" }}>{comPreco} de {porNome.size} com preço</span>
+        <span style={{ fontSize: 12.5, color: "#8593a8" }}>{comPreco} de {predios.size} com preço</span>
       </div>
 
       {carregando && <p style={{ color: "#8593a8", fontSize: 14 }}>Carregando…</p>}
       {!carregando && linhas.length === 0 && (
         <p style={{ color: "#8593a8", fontSize: 14 }}>
-          {porNome.size === 0 ? "A lista de empreendimentos ainda não foi carregada." : "Nenhum empreendimento encontrado com esse filtro."}
+          {predios.size === 0 ? "A lista de empreendimentos ainda não foi carregada." : "Nenhum empreendimento encontrado com esse filtro."}
         </p>
       )}
       <ConfirmModal aberto={!!removendo}
         titulo="Remover da lista de empreendimentos"
         mensagem={removendo
-          ? `Remover "${removendo}" da lista oficial? O preço deixa de valer a partir de hoje, e as tipologias dele também saem. Cadastros de clientes não são apagados e continuam com o preço da época.`
+          ? `Remover "${removendo.empreendimento}"${removendo.outrosNomes.length ? ` (também escrito ${removendo.outrosNomes.join(", ")})` : ""} da lista oficial? O preço deixa de valer a partir de hoje, e as tipologias dele também saem. Cadastros de clientes não são apagados e continuam com o preço da época.`
           : ""}
-        onConfirm={() => { const alvo = removendo; setRemovendo(null); removerEmpreendimento(alvo); }}
+        onConfirm={async () => {
+          const alvo = removendo;
+          setRemovendo(null);
+          /* Todas as grafias que estão na lista ou têm preço: deixar uma traria o prédio de volta. */
+          for (const nome of new Set([...alvo.naLista, ...alvo.precosAtivos.map((p) => p.empreendimento)])) await removerEmpreendimento(nome);
+        }}
         onCancel={() => setRemovendo(null)} />
 
       {linhas.length > 0 && (
@@ -14782,9 +14849,9 @@ function CardPrecoEmpreendimento({ precos, carregando, salvarPreco, empreendimen
             </thead>
             <tbody>
               {linhas.map((l) => (
-                <LinhaPrecoEmpreendimento key={l.empreendimento} empreendimento={l.empreendimento} construtora={l.construtora}
+                <LinhaPrecoEmpreendimento key={l.chave} empreendimento={l.empreendimento} construtora={l.construtora} outrosNomes={l.outrosNomes}
                   preco={l.preco} salvarPreco={salvarPreco} notify={notify}
-                  onRemover={removerEmpreendimento ? (nome) => setRemovendo(nome) : null} />
+                  onRemover={removerEmpreendimento && (l.naLista.length || l.precosAtivos.length) ? () => setRemovendo(l) : null} />
               ))}
             </tbody>
           </table>
@@ -15256,7 +15323,7 @@ function CardReceitaEstimada({ precos, clientes, docs = [], usuarios = [], perio
   );
 }
 
-function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salvarPreco, empreendimentosRef = [], adicionarEmpreendimento, removerEmpreendimento, notify, usuarios = [], token, fin = null }) {
+function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salvarPreco, removerPrecosRepetidos, empreendimentosRef = [], adicionarEmpreendimento, removerEmpreendimento, notify, usuarios = [], token, fin = null }) {
   const custos = useCustosOperacionais({ token, apiFetch });
   /* Mesmo recorte de período do resto da Gerência (ver FiltroPeriodo, na aba Indicadores): sem
      ele a receita, o custo e os pagamentos somavam a base inteira desde o primeiro cadastro, e
@@ -15287,7 +15354,7 @@ function AbaGerenciaFinanceiro({ docs, clientes, precos, precosCarregando, salva
       <CardReceitaEstimada precos={precos} clientes={clientes} docs={docs} usuarios={usuarios} periodo={periodo} custos={custos}
         despesas={fin?.carregado ? fin.despesas : null} />
 
-      <CardPrecoEmpreendimento precos={precos} carregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef} clientes={clientes}
+      <CardPrecoEmpreendimento precos={precos} carregando={precosCarregando} salvarPreco={salvarPreco} removerPrecosRepetidos={removerPrecosRepetidos} empreendimentosRef={empreendimentosRef} clientes={clientes}
         adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} />
     </div>
   );
@@ -19796,7 +19863,7 @@ function AbaGerenciaImportacao({ clientes = [], precos = [], empreendimentosRef 
   );
 }
 
-function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarregarVendas, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
+function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarregarVendas, perfil, usuarioAtual, decidirComissaoItem, importarClientesHistorico, recarregarBase, docs, addDoc, updDoc, delDoc, clientes = [], updCliente, resetarSenhaCliente, prospeccaoParceiros = [], prospeccaoParceirosCarregando, atualizarProspeccaoParceiro, adicionarEmpresaProspeccao, importarEmpresasProspeccao, removerEmpresaProspeccao, meuConvite, padronizarEmpreendimento, excluirCliente, adicionarEmpreendimento, removerEmpreendimento, prospeccao, prospeccaoCarregando, atualizarProspeccao, publicarProspeccaoDrive, carregando, assinatura, salvarAssinatura, removerAssinatura, notify, usuarios, usuariosCarregando, criarUsuario, atualizarUsuario, excluirUsuario, salvarPerfilTecnico, usuarioAtualId, avaliacoes, parceiros, parceirosCarregando, atualizarParceiro, criarParceiroManual, excluirParceiro, salvarItemCatalogo, excluirItemCatalogo, vales, valesCarregando, vendas, vendasCarregando, atualizarVenda, precos, precosCarregando, salvarPreco, removerPrecosRepetidos, empreendimentosRef = [], carregarEmpreendimentosRef, laudosPendentes, laudosPendentesCarregando, aprovarLaudo, devolverLaudo, editarLaudo, reenviarDrive, marcarEmAnalise, painel, painelCarregando, carregarPainel, acessos, acessosCarregando, patologiasBanco, patologiasBancoCarregando, criarPatologia, atualizarPatologia, excluirPatologia, importarPatologiasEstaticas, aoAbrirFnHome, aoAbrirFolha }) {
   if (sub === "painel" || sub === "indicadores") {
     const painelEstrategico = (periodo) => <AbaGerenciaPainelEstrategico dentroDosIndicadores={sub === "indicadores"} token={token} periodo={periodo} clientes={clientes} docs={docs} usuarios={usuarios} precos={precos}
       avaliacoes={avaliacoes} prospeccao={prospeccao} prospeccaoParceiros={prospeccaoParceiros}
@@ -19896,7 +19963,7 @@ function AbaGerencia({ sub = "visao-geral", fin, clientesProntos, token, recarre
   if (sub === "financeiro") {
     return (
       <div style={{ display: "grid", gap: 16 }}>
-        <AbaGerenciaFinanceiro docs={docs} clientes={clientes} precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} empreendimentosRef={empreendimentosRef}
+        <AbaGerenciaFinanceiro docs={docs} clientes={clientes} precos={precos} precosCarregando={precosCarregando} salvarPreco={salvarPreco} removerPrecosRepetidos={removerPrecosRepetidos} empreendimentosRef={empreendimentosRef}
           adicionarEmpreendimento={adicionarEmpreendimento} removerEmpreendimento={removerEmpreendimento} notify={notify} usuarios={usuarios} token={token} fin={fin} />
         {fin && <CardOutrasReceitas fin={fin} notify={notify} />}
       </div>
